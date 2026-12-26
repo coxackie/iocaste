@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Iocaste</title>
+  <defs>
+    <linearGradient id="cover" x2="0.35" y2="1">
+      <stop stop-color="#8072f6"/>
+      <stop offset="1" stop-color="#4230ad"/>
+    </linearGradient>
+    <linearGradient id="paper">
+      <stop stop-color="#968bba"/>
+      <stop offset="0.18" stop-color="#e8e5fb"/>
+      <stop offset="0.9" stop-color="#fff"/>
+      <stop offset="1" stop-color="#c5bfe1"/>
+    </linearGradient>
+    <linearGradient id="wire" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="0.5" stop-color="#e7edff"/>
+      <stop offset="1" stop-color="#98a4cc"/>
+    </linearGradient>
+    <linearGradient id="curve">
+      <stop stop-color="#ff9068"/>
+      <stop offset="1" stop-color="#ffda64"/>
+    </linearGradient>
+    <g id="ring">
+      <circle cx="26" r="6" fill="#251960"/>
+      <rect x="8" y="-3" width="21" height="9" rx="4.5" fill="#231952" fill-opacity="0.55"/>
+      <rect x="8" y="-4" width="21" height="8" rx="4" fill="url(#wire)"/>
+    </g>
+  </defs>
+  <rect x="16" y="16" width="98" height="104" rx="12" fill="#2c1e77"/>
+  <rect x="20" y="82" width="91" height="34" rx="9" fill="url(#paper)"/>
+  <path d="M34 111h70" stroke="#c6c1de" stroke-width="2" stroke-linecap="round"/>
+  <rect x="16" y="10" width="98" height="96" rx="12" fill="#342288"/>
+  <rect x="16" y="8" width="98" height="96" rx="12" fill="url(#cover)"/>
+  <path d="M34 8h-6a12 12 0 0 0-12 12v72a12 12 0 0 0 12 12h6z" fill="#24145f" opacity="0.4"/>
+  <path d="M34 8v96" stroke="#fff" stroke-opacity="0.15" stroke-width="2"/>
+  <use href="#ring" y="28"/>
+  <use href="#ring" y="56"/>
+  <use href="#ring" y="84"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M49 25l14 12-14 12m27 0h16" stroke="#fff" stroke-width="8"/>
+    <path d="M47 87c10 0 11-20 22-14s15 13 28-9" stroke="url(#curve)" stroke-width="6"/>
+  </g>
+  <circle cx="97" cy="64" r="7" fill="#ffda64"/>
+</svg>

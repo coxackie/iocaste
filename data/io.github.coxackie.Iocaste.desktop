@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Iocaste
+GenericName=Jupyter Notebook Editor
+Comment=Edit Jupyter notebooks and run code with local kernels
+Exec=iocaste %F
+Icon=io.github.coxackie.Iocaste
+StartupNotify=true
+DBusActivatable=true
+Terminal=false
+Categories=Development;GTK;
+MimeType=application/x-ipynb+json;
+Keywords=Jupyter;Notebook;IPython;

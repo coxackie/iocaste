@@ -1,0 +1,522 @@
+#include "navigation.h"
+
+#include <gtksourceview/gtksource.h>
+#include <string.h>
+
+static GtkApplication *app;
+
+#define WAIT(condition) G_STMT_START { \
+    gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND; \
+    while (!(condition)) { \
+        if (g_get_monotonic_time() >= deadline) \
+            g_error("Timed out waiting for %s", #condition); \
+        if (!g_main_context_iteration(NULL, FALSE)) \
+            g_usleep(500); \
+    } \
+} G_STMT_END
+
+static IocNotebook *notebook(guint count)
+{
+    IocNotebook *book = ioc_notebook_new();
+    for (guint i = 1; i < count; i++)
+        g_assert_nonnull(ioc_notebook_insert(book, i, "code"));
+    return book;
+}
+
+static void append(IocNotebook *book, const char *kind, const char *source)
+{
+    IocCell *cell = ioc_notebook_insert(book, ioc_notebook_count(book), kind);
+    g_assert_true(ioc_cell_set_source(cell, source, -1, NULL));
+}
+
+static IocWindow *open_book(IocNotebook *book)
+{
+    g_assert_nonnull(book);
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(gtk_widget_get_mapped(GTK_WIDGET(w)));
+    return w;
+}
+
+static GtkTextBuffer *buffer(IocWindow *w, guint i)
+{
+    return gtk_text_view_get_buffer(GTK_TEXT_VIEW(ioc_editor_input(w, i)));
+}
+
+static void action(IocWindow *w, const char *name)
+{
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), name, NULL));
+}
+
+static GtkWidget *lookup(GtkWidget *root, const char *name)
+{
+    if (g_str_equal(gtk_widget_get_name(root), name) || gtk_widget_has_css_class(root, name) ||
+        (GTK_IS_BUTTON(root) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), name)))
+        return root;
+    for (GtkWidget *w = gtk_widget_get_first_child(root); w; w = gtk_widget_get_next_sibling(w)) {
+        GtkWidget *found = lookup(w, name);
+        if (found)
+            return found;
+    }
+    return NULL;
+}
+
+static void focused(IocWindow *w, guint index)
+{
+    g_assert_cmpuint(w->selected, ==, index);
+    g_assert_cmpuint(w->anchor, ==, index);
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, index)));
+}
+
+static void press(IocWindow *w, guint key, GdkModifierType modifiers)
+{
+    GtkWidget *view = gtk_window_get_focus(GTK_WINDOW(w));
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(view);
+    for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+        g_autoptr(GtkEventController) controller = g_list_model_get_item(controllers, i);
+        if (!g_strcmp0(gtk_event_controller_get_name(controller), "iocaste-editor")) {
+            gboolean handled = FALSE;
+            g_signal_emit_by_name(controller, "key-pressed", key, 0u, modifiers, &handled);
+            g_assert_true(handled);
+            return;
+        }
+    }
+    g_error("No editor key controller on the focused widget");
+}
+
+static gboolean visible(IocWindow *w, GtkWidget *target)
+{
+    graphene_rect_t r;
+    return gtk_widget_get_mapped(target) && gtk_widget_compute_bounds(target, w->scroll, &r) &&
+           r.size.height > 0 && r.origin.y >= 0 && r.origin.y + r.size.height <= gtk_widget_get_height(w->scroll);
+}
+
+static void jump(void)
+{
+    IocWindow *w = open_book(notebook(256));
+    guint64 revision = ioc_notebook_revision(w->book);
+    ioc_editor_jump(w, 255);
+    g_assert_cmpuint(w->rows->len, ==, 1);
+    focused(w, 0);
+    WAIT(w->rows->len > 1);
+    g_assert_cmpuint(w->rows->len, <=, 9);
+    focused(w, 0);
+    ioc_editor_jump(w, 124);
+    WAIT(w->selected == 124);
+    focused(w, 124);
+    g_assert_cmpuint(w->rows->len, <, 256);
+    WAIT(!w->build_source);
+    focused(w, 124);
+    ioc_editor_jump(w, G_MAXUINT);
+    focused(w, 124);
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    ioc_editor_reset(w, notebook(128));
+    ioc_editor_jump(w, 127);
+    ioc_editor_select_range(w, 96, 95);
+    g_assert_cmpuint(w->anchor, ==, 96);
+    g_assert_cmpuint(w->selected, ==, 95);
+    WAIT(!w->build_source);
+    g_assert_cmpuint(w->selected, ==, 95);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void go_add(void)
+{
+    IocWindow *w = open_book(notebook(128));
+    guint64 revision = ioc_notebook_revision(w->book);
+    /* Keep the destination unbuilt while the dialog takes focus. */
+    ioc_editor_stop(w);
+    ioc_editor_select_range(w, 1, 2);
+    g_autoptr(GtkBitset) expected = gtk_bitset_new_range(1, 2);
+    action(w, "win.go-cell");
+    AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(w);
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(window));
+    g_assert_nonnull(alert);
+    GtkWidget *field = adw_alert_dialog_get_extra_child(alert);
+    WAIT(gtk_widget_get_mapped(field) && gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), field));
+    g_assert_cmpstr(adw_alert_dialog_get_default_response(alert), ==, "go");
+    g_assert_false(adw_alert_dialog_get_response_enabled(alert, "add"));
+    gtk_editable_set_text(GTK_EDITABLE(field), "1");
+    g_assert_true(adw_alert_dialog_get_response_enabled(alert, "add"));
+    const char *invalid[] = { "0", "129", "2.5", "" };
+    for (guint i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        gtk_editable_set_text(GTK_EDITABLE(field), invalid[i]);
+        g_assert_false(adw_alert_dialog_get_response_enabled(alert, "go"));
+        g_assert_false(adw_alert_dialog_get_response_enabled(alert, "add"));
+    }
+    gtk_editable_set_text(GTK_EDITABLE(field), "96");
+    g_assert_true(adw_alert_dialog_get_response_enabled(alert, "go"));
+    g_assert_true(adw_alert_dialog_get_response_enabled(alert, "add"));
+    GtkWidget *add = lookup(GTK_WIDGET(alert), adw_alert_dialog_get_response_label(alert, "add"));
+    g_assert_true(GTK_IS_BUTTON(add) && gtk_widget_is_sensitive(add));
+
+    g_signal_emit_by_name(add, "clicked");
+    g_assert_cmpuint(w->rows->len, ==, 3);
+    WAIT(w->rows->len > 3);
+    g_assert_cmpuint(w->rows->len, <, 96);
+    g_assert_true(gtk_bitset_equals(w->selection, expected));
+    WAIT(w->selected == 95);
+    g_assert_null(adw_application_window_get_visible_dialog(window));
+    g_assert_cmpuint(w->rows->len, <, 128);
+    focused(w, 95);
+    gtk_bitset_add(expected, 95);
+    g_assert_true(gtk_bitset_equals(w->selection, expected));
+    g_assert_cmpstr(gtk_label_get_text(w->position), ==, "3 of 128 selected");
+
+    WAIT(!w->build_source);
+    g_assert_true(gtk_widget_child_focus(w->toolbar, GTK_DIR_TAB_FORWARD));
+    ioc_editor_refocus(w);
+    focused(w, 95);
+    g_assert_true(gtk_bitset_equals(w->selection, expected));
+    press(w, GDK_KEY_Escape, 0);
+    focused(w, 95);
+    gtk_bitset_remove_range(expected, 1, 2);
+    g_assert_true(gtk_bitset_equals(w->selection, expected));
+    g_assert_cmpstr(gtk_label_get_text(w->position), ==, "Cell 96 of 128");
+    press(w, GDK_KEY_Up, GDK_ALT_MASK);
+    focused(w, 94);
+    g_assert_cmpstr(gtk_label_get_text(w->position), ==, "Cell 95 of 128");
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void cancel(void)
+{
+    IocWindow *w = open_book(notebook(96));
+    ioc_editor_jump(w, 95);
+    ioc_editor_jump(w, 1);
+    focused(w, 1);
+    ioc_editor_jump(w, 94);
+    gtk_text_buffer_insert_at_cursor(buffer(w, 1), "edited", -1);
+    WAIT(!w->build_source);
+    focused(w, 1);
+    g_assert_true(gtk_text_buffer_get_can_undo(buffer(w, 1)));
+
+    ioc_editor_reset(w, notebook(12));
+    ioc_editor_jump(w, 11);
+    WAIT(w->rows->len > 1);
+    g_assert_true(ioc_notebook_remove(w->book, 11));
+    WAIT(!w->build_source);
+    focused(w, 0);
+    g_assert_cmpuint(w->rows->len, ==, 11);
+
+    ioc_editor_reset(w, notebook(96));
+    ioc_editor_jump(w, 95);
+    /* Replace a not-yet-built target without a window update. */
+    g_assert_true(ioc_notebook_remove(w->book, 95));
+    append(w->book, "code", "different cell");
+    WAIT(!w->build_source);
+    focused(w, 0);
+
+    ioc_editor_reset(w, notebook(96));
+    ioc_editor_jump(w, 95);
+    ioc_editor_reset(w, notebook(96));
+    WAIT(!w->build_source);
+    focused(w, 0);
+    ioc_editor_reset(w, notebook(96));
+    ioc_editor_jump(w, 95);
+    ioc_editor_stop(w);
+    g_assert_cmpuint(w->build_source, ==, 0);
+    ioc_editor_jump(w, 90);
+    WAIT(w->rows->len > 1);
+    g_assert_cmpuint(w->selected, ==, 0);
+    g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)&w);
+    gtk_window_destroy(GTK_WINDOW(w));
+    WAIT(w == NULL);
+}
+
+static void outline(void)
+{
+    IocNotebook *book = notebook(1);
+    append(book, "markdown", "# Parent");
+    for (guint i = 2; i < 180; i++)
+        append(book, "code", "value");
+    append(book, "markdown", "## Destination");
+    IocWindow *w = open_book(book);
+    ioc_editor_focus(w, 1);
+    action(w, "win.fold-section");
+    /* Like test-workflow, keep criticals fatal but allow viewerless Broadway's
+     * duplicate frame timing warning when the popover and main surface draw. */
+    GLogLevelFlags fatal = 0;
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    action(w, "win.outline");
+    GtkWidget *entry = gtk_widget_get_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), GTK_TYPE_SEARCH_ENTRY);
+    g_assert_nonnull(entry);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "Destination");
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_cmpuint(w->rows->len, <, 180);
+    g_assert_cmpuint(w->selected, ==, 1);
+    WAIT(w->selected == 180);
+    GtkWidget *parent = g_ptr_array_index(w->rows, 1);
+    g_assert_null(g_object_get_data(G_OBJECT(parent), "outline-expand"));
+    GtkWidget *card = g_ptr_array_index(w->rows, 180);
+    g_assert_true(gtk_widget_is_visible(card));
+    g_assert_true(gtk_widget_is_focus(g_object_get_data(G_OBJECT(card), "markdown-preview")));
+    gtk_window_destroy(GTK_WINDOW(w));
+    if (fatal)
+        g_log_set_always_fatal(fatal);
+}
+
+typedef struct {
+    GtkWidget *bar, *one, *all;
+    GtkEditable *query, *replacement;
+    GtkLabel *count;
+    GtkToggleButton *scope;
+} Search;
+
+static Search search(IocWindow *w)
+{
+    action(w, "win.replace");
+    GtkWidget *bar = lookup(GTK_WIDGET(w), "iocaste-find");
+    GtkWidget *row = gtk_widget_get_first_child(bar);
+    GtkWidget *query = gtk_widget_get_first_child(row);
+    GtkWidget *replacement = gtk_widget_get_first_child(gtk_widget_get_next_sibling(row));
+    return (Search){bar, lookup(bar, "Replace"), lookup(bar, "Replace All"), GTK_EDITABLE(query),
+                    GTK_EDITABLE(replacement), GTK_LABEL(gtk_widget_get_next_sibling(query)),
+                    GTK_TOGGLE_BUTTON(lookup(bar, "Selection"))};
+}
+
+static void count(Search *s, const char *label)
+{
+    WAIT(g_str_equal(gtk_label_get_text(s->count), label));
+}
+
+static void find_jump(void)
+{
+    IocNotebook *book = notebook(100);
+    append(book, "markdown", "# λ needle");
+    append(book, "code", "π needle");
+    IocWindow *w = open_book(book);
+    ioc_editor_stop(w);
+    Search s = search(w);
+    gtk_editable_set_text(s.query, "needle");
+    gtk_editable_set_position(s.query, 2);
+    count(&s, "2 matches");
+    action(w, "win.find-next");
+    g_assert_cmpuint(w->rows->len, ==, 1);
+    g_assert_false(gtk_widget_is_sensitive(s.one));
+    g_assert_false(gtk_widget_is_sensitive(s.all));
+    action(w, "win.find-next");
+    count(&s, "2 / 2");
+    g_assert_cmpuint(w->selected, ==, 101);
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), GTK_WIDGET(s.query)));
+    g_assert_cmpint(gtk_editable_get_position(s.query), ==, 2);
+    GtkTextIter a, b;
+    g_assert_true(gtk_text_buffer_get_selection_bounds(buffer(w, 101), &a, &b));
+    g_assert_cmpint(gtk_text_iter_get_offset(&a), ==, 2);
+    g_assert_cmpint(gtk_text_iter_get_offset(&b), ==, 8);
+    g_assert_true(gtk_widget_is_sensitive(s.one));
+    g_assert_false(gtk_widget_is_visible(ioc_editor_input(w, 100)));
+    action(w, "win.find-previous");
+    count(&s, "1 / 2");
+    g_assert_true(gtk_widget_is_visible(ioc_editor_input(w, 100)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void find_output(void)
+{
+    IocNotebook *book = notebook(120);
+    IocCell *last = ioc_notebook_cell(book, 119);
+    const char output[] = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"setup\"},"
+                          "{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"text/plain\":\"saved result\"}}]";
+    g_assert_true(ioc_cell_set_execution(last, NULL, output, NULL));
+    guint64 revision = ioc_notebook_revision(book);
+    IocWindow *w = open_book(book);
+    ioc_editor_stop(w);
+    action(w, "win.reading");
+    action(w, "win.find");
+    GtkWidget *bar = lookup(GTK_WIDGET(w), "iocaste-find");
+    GtkWidget *query = gtk_widget_get_first_child(gtk_widget_get_first_child(bar));
+    GtkLabel *context = GTK_LABEL(gtk_widget_get_last_child(bar));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lookup(bar, "Outputs")), TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(query), "result");
+    action(w, "win.find-next");
+    WAIT(w->selected == 119);
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), query));
+    g_assert_true(gtk_widget_is_visible(GTK_WIDGET(context)));
+    g_assert_nonnull(strstr(gtk_label_get_text(context), "Cell 120 · Output block 2"));
+    g_assert_nonnull(strstr(gtk_label_get_text(context), "saved result"));
+    g_assert_false(gtk_widget_is_visible(ioc_editor_input(w, 119)));
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void find_cancel(void)
+{
+    IocNotebook *book = notebook(128);
+    append(book, "code", "target");
+    IocWindow *w = open_book(book);
+    ioc_editor_stop(w);
+    Search s = search(w);
+    gtk_editable_set_text(s.query, "target");
+    count(&s, "1 match");
+    action(w, "win.find-next");
+    ioc_editor_jump(w, 72);
+    WAIT(!w->build_source);
+    focused(w, 72);
+    g_assert_false(gtk_text_buffer_get_has_selection(buffer(w, 128)));
+    g_assert_false(gtk_widget_is_sensitive(s.one));
+    ioc_editor_reset(w, notebook(128));
+    ioc_editor_stop(w);
+    gtk_text_buffer_set_text(buffer(w, 0), "new", -1);
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(w->book, 127), "target", -1, NULL));
+    action(w, "win.find");
+    gtk_editable_set_text(s.query, "target");
+    count(&s, "1 match");
+    action(w, "win.find-previous");
+    gtk_editable_set_text(s.query, "new");
+    WAIT(!w->build_source);
+    count(&s, "1 match");
+    g_assert_cmpuint(w->selected, ==, 0);
+    g_assert_false(gtk_text_buffer_get_has_selection(buffer(w, 127)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void scoped(void)
+{
+    const char json[] = "{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{},\"cells\":["
+        "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"hit\"},"
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"hit hit\",\"execution_count\":1,\"outputs\":["
+        "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hit\"}]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{\"editable\":false},\"source\":\"hit\"},"
+        "{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"# hit\"},"
+        "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"hit\"}]}";
+    IocWindow *w = open_book(ioc_notebook_parse(json, strlen(json), NULL));
+    ioc_editor_select_range(w, 3, 1);
+    Search s = search(w);
+    gtk_toggle_button_set_active(s.scope, TRUE);
+    gtk_editable_set_text(s.query, "hit");
+    gtk_editable_set_text(s.replacement, "done");
+    count(&s, "4 matches");
+    action(w, "win.find-previous");
+    count(&s, "4 / 4");
+    g_assert_cmpuint(w->selected, ==, 3);
+    g_assert_cmpuint(w->anchor, ==, 3);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lookup(s.bar, "Outputs")), TRUE);
+    count(&s, "5 matches");
+    action(w, "win.find-next");
+    g_signal_emit_by_name(s.one, "clicked");
+    count(&s, "1 / 4");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 1))->str, ==, "done hit");
+    ioc_editor_focus(w, 4);
+    g_signal_emit_by_name(s.all, "clicked");
+    count(&s, "2 matches");
+    const char *expected[] = {"hit", "done done", "hit", "# done", "hit"};
+    for (guint i = 0; i < G_N_ELEMENTS(expected); i++)
+        g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, i))->str, ==, expected[i]);
+    g_assert_false(gtk_widget_is_sensitive(s.all));
+    gtk_text_buffer_undo(buffer(w, 1));
+    count(&s, "3 matches");
+    g_signal_emit_by_name(s.all, "clicked");
+    action(w, "win.move-up");
+    count(&s, "Selection changed");
+    g_assert_true(gtk_toggle_button_get_active(s.scope));
+    g_assert_false(gtk_widget_is_sensitive(s.all));
+    g_signal_emit_by_name(s.all, "clicked");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 1))->str, ==, "done hit");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 3))->str, ==, "hit");
+    gtk_toggle_button_set_active(s.scope, FALSE);
+    count(&s, "5 matches");
+    gtk_toggle_button_set_active(s.scope, TRUE);
+    count(&s, "1 match");
+    ioc_editor_reset(w, ioc_notebook_new());
+    g_assert_false(gtk_toggle_button_get_active(s.scope));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static gboolean numbered(IocWindow *w, guint i)
+{
+    return gtk_source_view_get_show_line_numbers(GTK_SOURCE_VIEW(ioc_editor_input(w, i)));
+}
+
+static void line_numbers(void)
+{
+    IocWindow *other = open_book(ioc_notebook_new());
+    IocNotebook *book = notebook(24);
+    append(book, "markdown", "# Title");
+    append(book, "raw", "raw");
+    IocWindow *w = open_book(book);
+    gtk_text_buffer_insert_at_cursor(buffer(w, 0), "line 1\nline 2", -1);
+    guint64 revision = ioc_notebook_revision(book);
+    g_assert_false(numbered(w, 0));
+    ioc_editor_line_numbers(w, TRUE);
+    g_assert_cmpuint(w->rows->len, ==, 1);
+    WAIT(!w->build_source);
+    g_assert_true(numbered(w, 0));
+    g_assert_true(numbered(w, 23));
+    g_assert_false(numbered(w, 24));
+    g_assert_false(numbered(w, 25));
+    g_assert_false(numbered(other, 0));
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    g_assert_true(gtk_text_buffer_get_can_undo(buffer(w, 0)));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.insert", "s", "code"));
+    g_assert_true(numbered(w, 1));
+    ioc_editor_reset(w, ioc_notebook_new());
+    g_assert_true(numbered(w, 0));
+    ioc_editor_line_numbers(w, FALSE);
+    g_assert_false(numbered(w, 0));
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    gtk_window_destroy(GTK_WINDOW(other));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void scroll(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs a compositor frame clock");
+        return;
+    }
+    IocWindow *w = open_book(notebook(200));
+    ioc_editor_jump(w, 199);
+    WAIT(w->selected == 199 && !w->scroll_tick);
+    focused(w, 199);
+    g_assert_true(visible(w, ioc_editor_input(w, 199)));
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    gtk_adjustment_set_value(adj, 0);
+    WAIT(!visible(w, ioc_editor_input(w, 199)));
+    ioc_editor_jump(w, 199);
+    WAIT(!w->scroll_tick);
+    g_assert_true(visible(w, ioc_editor_input(w, 199)));
+    IocNotebook *book = notebook(125);
+    g_autofree char *lines = g_strnfill(150, '\n');
+    g_autofree char *source = g_strconcat(lines, "λ target", NULL);
+    append(book, "code", source);
+    ioc_editor_reset(w, book);
+    ioc_editor_stop(w);
+    Search s = search(w);
+    gtk_editable_set_text(s.query, "target");
+    action(w, "win.find-next");
+    count(&s, "1 / 1");
+    GtkWidget *view = ioc_editor_input(w, 125);
+    WAIT(gtk_widget_get_height(view) > gtk_widget_get_height(w->scroll));
+    GtkTextIter a, b;
+    g_assert_true(gtk_text_buffer_get_selection_bounds(buffer(w, 125), &a, &b));
+    GdkRectangle r;
+    gtk_text_view_get_iter_location(GTK_TEXT_VIEW(view), &a, &r);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
+    graphene_point_t p;
+    WAIT(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p) &&
+         p.y >= 0 && p.y + r.height <= gtk_widget_get_height(w->scroll));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
+    app = GTK_APPLICATION(application);
+    g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
+    g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
+    g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
+    g_test_add_func("/navigation/jump", jump);
+    g_test_add_func("/navigation/go-add", go_add);
+    g_test_add_func("/navigation/cancel", cancel);
+    g_test_add_func("/navigation/outline", outline);
+    g_test_add_func("/navigation/find-jump", find_jump);
+    g_test_add_func("/navigation/find-output", find_output);
+    g_test_add_func("/navigation/find-cancel", find_cancel);
+    g_test_add_func("/navigation/scope", scoped);
+    g_test_add_func("/navigation/line-numbers", line_numbers);
+    g_test_add_func("/navigation/scroll", scroll);
+    return g_test_run();
+}

@@ -1,0 +1,147 @@
+# Iocaste user guide
+
+[Iocaste](../README.md) · [Installation](INSTALL.md) · [Markdown, math and results](OUTPUTS.md) · [Development](DEVELOPMENT.md)
+
+- **Read and edit:** [Shortcuts](#keyboard-shortcuts) · [Reading Mode](#reading-without-editing) · [Find and navigate](#finding-and-navigating) · [Edit cells](#editing-cells) · [Save and recover](#saving-and-recovery)
+- **Run code:** [Choose a kernel](#running-code) · [Code assistance](#code-assistance) · [Live controls](OUTPUTS.md#live-controls) · [Export a report](OUTPUTS.md#export-an-html-report)
+
+## Quick start
+
+Open a local `.ipynb` with **Ctrl+O** or pass a filename to `iocaste`. If you’re replacing an older build, [close it first](INSTALL.md#upgrading-from-an-older-build).
+
+Try [Damped oscillations](oscillations.ipynb). The equation and both curves are saved, so you can view them without Python. Press **Ctrl+Shift+R** to read without the code, then press it again to edit. Use **Ctrl+Shift+S** to save a copy under a new name. To try the suggested change, select a trusted Python kernel with NumPy and Matplotlib, edit the value and press **Ctrl+Enter** in the code cell.
+
+**Keep backups.** This beta supports local nbformat 4 notebooks, not remote servers or collaborative editing. Only [run code](#running-code) from notebooks and kernelspecs you trust. Code and callbacks from [live controls](OUTPUTS.md#live-controls) run with your permissions. Renderer isolation does not sandbox the kernel.
+
+## More examples
+
+These examples use the uninstalled desktop and notebooks in the source tree:
+
+```sh
+build/iocaste                              # untitled notebook
+build/iocaste tests/fixtures/wave-6.ipynb # navigation, outputs, reports and optional Python exercises
+build/iocaste tests/fixtures/markdown.ipynb  # native preview with an embedded SVG
+build/iocaste tests/fixtures/math.ipynb    # inline, display and saved math
+build/iocaste tests/fixtures/mixed.ipynb   # open an existing file
+build/iocaste tests/fixtures/three-results.ipynb  # three saved PNGs, no kernel required
+build/iocaste tests/fixtures/animation.ipynb  # saved traveling wave, press Play
+build/iocaste tests/fixtures/m3-formats.ipynb  # four interactive 3D previews and three PNG controls
+build/iocaste tests/fixtures/scene-layout.ipynb  # same surface with and without axes and grids
+```
+
+Use **Save As** to experiment without modifying a fixture. Open accepts multiple local paths from the command line. Each notebook has its own window. Open can reuse a clean, offline untitled window; if a paste arrives during Open, the edited window is kept. Closing a modified notebook prompts to save, discard or cancel. Save As creates a new file and refuses to overwrite an existing one.
+
+## Keyboard shortcuts
+
+| Action | Shortcut |
+|---|---|
+| Search keyboard shortcuts | Ctrl+? or F10 → Keyboard Shortcuts |
+| New / Open / Save / Save As / Close | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+W |
+| Enter / exit Reading Mode | Ctrl+Shift+R |
+| Find / Replace in notebook | Ctrl+F / Ctrl+H |
+| Next / previous match while search is open | F3 / Shift+F3 |
+| Search the notebook outline | Ctrl+Shift+O |
+| Go to cell number / Back | Ctrl+G / Alt+Left |
+| Add a cell by number without losing the selection | Ctrl+G → enter number → Alt+A |
+| Open Cell Actions | Ctrl+F10 or right-click a cell prompt |
+| Insert code / Markdown / raw below selection | Ctrl+Alt+C / M / R |
+| Focus previous / next visible cell | Alt+Up / Down |
+| Extend or shrink a cell range | Alt+Shift+Up / Down, or Shift+click another cell’s editor, prompt or Markdown preview |
+| Toggle a cell / add a range / return to one cell | Ctrl+click / Ctrl+Shift+click / Escape |
+| Move a contiguous selection one position | Ctrl+Alt+Up / Down |
+| Copy / cut / paste whole cells below / duplicate | Ctrl+Shift+C / X / V / D |
+| Undo / redo a cell operation | Ctrl+Alt+Z / Ctrl+Alt+Shift+Z |
+| Run code or preview Markdown / also advance / also insert code below | Ctrl+Enter / Shift+Enter / Alt+Enter |
+| Edit a Markdown preview | Enter or double-click |
+| Switch between notebook and toolbar / open main menu | F6 / F10 |
+
+The stripe marks selected cells. The input prompt **[5]** means execution 5 in the kernel session, not cell 5 in the file. **↳** marks the output area; hover over it for the number of output records. The count is also included in the cell’s accessible description. The title shows a dot while changes are unsaved.
+
+## Reading without editing
+
+Choose **Reading Mode** from the main menu or press **Ctrl+Shift+R**. Markdown renders as prose. Code with visible results folds to **Show Source**; source-only cells stay readable. Open the cell-position menu to **Show or Hide Cell Source**, including Markdown. Find can reveal a matching source read-only. Navigate, select and copy as usual. The floating toolbar and inline Run buttons disappear, spacing tightens and **Ctrl+F10** offers only reading actions. Use **Exit Reading Mode** or repeat the shortcut to return to editing at your current place. The previous Markdown edit/preview choices and hidden rows return; section folds remain as you left them.
+
+Reading Mode belongs to one window. It does not start a kernel, change notebook metadata or erase undo history. It disables source edits, replacement, structural changes, clearing, new executions, kernel selection, assistance and live widget input. Local playback, 3D camera controls and export still work. **It is not a sandbox or a frozen snapshot:** already submitted work can finish and change results. Interrupt and Shut Down remain available for a running kernel. Save still writes the notebook, including any changes made before entering the mode.
+
+**Keyboard:** Alt+Up/Down moves by visible cell. From an editor, Ctrl+Tab moves on without indenting. F6 moves between the notebook and toolbar. After dismissing a header or toolbar popover, press Escape or F6 to return to the selected cell. Use Tab to reach selectable output, playback and plot controls, and Shift+F10 or Menu for available context menus.
+
+## Finding and navigating
+
+**Ctrl+G** takes a cell number, starting at 1 and counting every cell, even folded Markdown and raw cells. **Alt+Left** returns to a previous cell (up to 32 distinct locations). **F10 → Navigate** also offers **Last Edit**, **Running or Queued Cell** and **Last Failed Cell**. These follow cards across moves and forget deleted cards. A distant jump during loading yields to editing and a newer jump supersedes it. Whole-range structural operations can still take time. **Code Line Numbers** in the main menu applies to this window, not the saved file.
+
+Select cells **before** turning on **Selection** in Find or Replace. The search keeps those exact cells as you visit matches, skipping gaps even when searching outputs. If the structure changes, **Selection changed** disables replacement; turn the option off and back on to capture a new selection. Turn it off to search the entire notebook.
+
+**Ctrl+F** searches literal source text across cells, including folded sections and Markdown previews. Use **Aa** for case-sensitive matching, **Word** for whole words, or **Outputs** to include read-only text from committed output previews, not live streams, image pixels or every hidden MIME alternative. Press Enter or Shift+Enter in the query to navigate, wrapping at the ends. A source match opens the editor; an output match shows its context in the bar. Escape closes search.
+
+**Ctrl+H** adds replacement controls. Select a match with Enter before using Replace. Replace All skips read-only cells and outputs. Undo text changes with **Ctrl+Z in each affected editor**. An interrupted Replace All keeps changes already made. Narrow the search if it exceeds 100,000 matches or 8 MiB of replacement insertions.
+
+**Notebook Outline**, next to Open, lists Markdown headings, including underlined headings but not fenced code. Filter by title and press Enter to jump. Fold Section hides the current section’s body; click **Show … folded cells** or choose Unfold All to reveal it. A section ends at the next heading of the same or higher rank. When several headings share a cell they all target that cell; the last one defines its fold and section run. Folds are window-local, not saved. Selecting a range reveals any folded cells in it.
+
+## Editing cells
+
+**Cell actions.** Right-click a prompt (`[ ]`, `[5]`, `↳` or **Raw**), a free cell margin or blank space in a Markdown preview. **Ctrl+F10** opens the same menu for the active cell. In source text, right-click or **Shift+F10** keeps the editor menu with a **Cell Actions** submenu. Results and live controls keep their own menus. The toolbar’s **Cell … of …** menu also has navigation and cell undo/redo.
+
+**Hover** over a cell to see **+ Code**, **+ Markdown**, Duplicate, Move Up/Down, **⋮** and a trash icon below it. Hovering alone never changes the selection. Using the bar or opening the cell menu on a selected cell keeps the group; on an unselected cell it targets that cell alone. The trash tooltip shows how many cells would be deleted for a group. Delete asks for confirmation and is disabled if any target is running, queued or protected from deletion.
+
+**Select cells** by clicking a prompt, editor or Markdown preview. Shift+click another cell selects the range including both ends. Within the active editor Shift+click selects text instead. Ctrl+click toggles individual cells; Ctrl+Shift+click adds the range from the selection anchor. For example, click 2, Ctrl+click 5, then Ctrl+Shift+click 7 to select **2, 5, 6 and 7**. For distant cells use **Ctrl+G → Add to Selection**. Escape in the notebook or a plain click returns to one cell. Ordinary Ctrl+C/X/V stay in the editor. GtkSourceView provides text undo/redo and syntax highlighting where an installed grammar matches.
+
+- **Nonadjacent cells:** Copy, Cut, Duplicate, Delete, Run Selected Cells and Clear Selected Outputs skip the gaps. Insert Above goes before the first member; Insert Below, Paste and Duplicate go after the last. Move, merge and conversion require a contiguous selection; split requires one cell.
+
+- **Copy Cells** puts plain source on the system clipboard. While Iocaste owns that clipboard, **Paste Cells Below** works across its windows with metadata, attachments and committed results. Paste and Duplicate assign fresh IDs where used. Cut is immediate; Delete asks first. No clipboard operation runs code.
+- **Split at Cursor** works in a visible editor. **Merge Selected Cells** joins like types with a newline. Conversion, splitting and merging ask before dropping code results or counts. Operations that cannot preserve attachments, extra fields or later cells’ metadata are refused.
+- **Undo Cell Operation** is separate from text undo. It covers insertion, movement, cut, deletion, paste, duplication, split, merge and conversion, not execution or clearing outputs. Unaffected editors retain their text history. Restored cells get new editors, not live display associations. Removing newer edits or results by undo/redo asks first. A new cell operation clears redo. History survives Save As, not closing or replacing the document. It keeps up to 64 operations with a 64 MiB estimated retention budget; the nearest inverse is kept even if larger.
+- **Metadata:** `editable: false` blocks source edits and transforms; `deletable: false` blocks deletion, cut and merging the cell away. Neither forbids execution. `jupyter.source_hidden` and `jupyter.outputs_hidden` initially hide source and results; use **Show Source**, **Show Outputs**, Markdown **Edit**, or Find to reveal them without changing metadata. These are presentation hints, not security controls. Unknown types and sources that cannot safely be shown as GTK text (including embedded NULs) stay read-only.
+
+## Running code
+
+Install a Jupyter kernelspec for the language you want, for example ipykernel for Python. Check the available IDs with `cyllene list` if you have the Cyllene CLI. Julia (IJulia) and R (IRkernel) are other options; features such as completion, history and widgets depend on the kernel.
+
+1. Choose **Select Kernel** and an installed kernel, or keep the notebook's saved selection. The menu and toolbar use the same short name, such as **Python 3**. If dropping a trailing parenthetical qualifier would make two names identical, both keep their full names. Identical full names also show IDs. Hover over the selector for the full name and ID. An unavailable ID stays visible and is never silently substituted. Selecting a kernel updates `metadata.kernelspec` and highlighting, but does not start a process. Revert to Saved Selection undoes an unsaved choice.
+2. Enter `6 * 7` and press **Ctrl+Enter**, or click **▶** beside the code. This button appears on hover or selection and runs only that cell. Run starts the kernel on demand. **Shift+Enter** advances to the next visible cell, adding a code cell at the end. **Alt+Enter** always inserts code immediately below the active cell. Both preview Markdown locally and skip raw content. These shortcuts act on the active cell; use **Run Selected Cells** for a group.
+3. Open the **Run** dropdown for Selected Cells, Section (including nested headings), Cells Above (excluding the active cell), From Here to End (including it), or All Code Cells. Once loading finishes, these commands queue nonblank, displayable code in document order, **including folded, hidden and read-only code**. **Restart Kernel and Run All** needs a running session; confirmation discards its variables and pending work. The captured batch runs only after a successful restart. Only run notebooks and kernelspecs you trust: kernel code runs as your user.
+4. Use the toolbar to interrupt. The kernel menu has Start, Restart and Shut Down actions. Shut down before changing kernels. Under **Cell … of … → Clear Outputs**, choose current, selected or all cells. All requires confirmation and is available once all cells are loaded and the kernel is offline or idle. Clearing removes results and counts, not source or variables. Save to persist the change.
+
+Each window owns an independent execution queue (`src/execution.c`) and at most one session. The kernel starts in the notebook directory (the application working directory for untitled notebooks). Save As does not move a running process; restart to use the new directory. Cyllene uses signed messages over IPv4 loopback TCP, **not encryption**. This works with TCP-only kernels; ipykernel may print a warning. Startup uses Cyllene's 60-second default. By default, input requests are off and there is no execution deadline.
+
+**While running:** a spinner beside the kernel selector means startup or restart. Beside visible code, a clock means queued, a spinner means running (including while output streams), and a red badge marks a failed run. Hover or select the failed cell to run it again. Click the busy/queued title to jump to the active cell or first queued cell. The timer starts at dispatch, not while waiting in the queue. Indicators, elapsed labels and the last failure target are local to this window, not notebook metadata. A kernel error does not move focus. Clearing or deleting a failed cell, completing a retry, restarting or shutting down retires its old failure target. A skipped retry keeps the previous result and badge.
+
+**Interactive input is opt-in.** In the kernel menu, turn on **Allow Input Prompts** before running trusted code. This limits **every** interactive execution to five minutes, including up to two minutes per prompt. Turn it off for longer jobs. Enter one line (up to 16 KiB) and press Enter or Send. Cancel requests an interrupt, not an empty answer. A prompt that cannot be shown safely, including while reading, saving or using another dialog, is cancelled. A timeout or failed interrupt can end the session. Replacing the notebook resets permission.
+
+Iocaste masks password requests and does not append answers to source, outputs or drafts. **Masking is not encryption.** The kernel and notebook code receive the answer and can display, save or transmit it. Avoid secrets. Test only with dummy values.
+
+**Kernel History…** requires an idle session and one editable, visible code editor. Nothing is fetched until **Load Recent**. The last ten raw inputs may include other notebooks or sessions using the same profile. Outputs are not requested. Choose a row to preview it. **Insert** replaces selected text or inserts at the caret, as one undoable edit without running it. Inserted text becomes ordinary notebook content, including in recovery drafts. Kernels may not support input or history.
+
+If an idle kernel exits unexpectedly, Cyllene reaps it and cleans up its connection files. Iocaste switches to **Offline**, dismisses code assistance and shows an error without waiting for another cell. Your edits and completed outputs remain intact. **Run** or **Start** opens a fresh session; variables from the old process are gone. A hung but still-running kernel does not trigger an exit notification.
+
+- Each submission captures source and stable cell identity. Moving cells or editing code does not change pending requests. Deletion, transformation and clearing are disabled for pending cells. An execution error stops the remainder of that batch, not later independent submissions. Interrupt clears unsent work and requests a recoverable interrupt; interrupt during startup cancels the launch. If a widget callback is interrupted, a cell already submitted behind it can still run. Restart waits for shutdown before starting a fresh session.
+- Output handling (`src/output.c`) keeps live previews separate from committed results. Completion, including a normal cell error, replaces outputs and execution count together. Shutdown, restart or transport failure discards unfinished output and restores the previous results. Editing code while its results are retained can show **Output from earlier source**. Restore the source, rerun or clear the output to remove the warning. This is a local comparison, not proof that saved results match reopened code.
+- `clear_output` supports immediate and deferred clearing. `update_display_data` can also update earlier cells in the same live session. Earlier results change on completion of the updating request, retaining their order, result types and counts. Save keeps the updated data and metadata, not the transient IDs. Rerunning, clearing or deleting the target retires it. Restart, shutdown and reopening discard live associations.
+
+## Code assistance
+
+Select a kernel, choose **Start Kernel** or run a cell, and wait for **Idle**. Focus an editable code cell. Use the main menu’s **Code Assistance** submenu or these shortcuts:
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+Space | Show completions in kernel order. Use ↑/↓ and Enter, or click a match. Ctrl+Z undoes the entire replacement. |
+| Ctrl+I / Ctrl+Shift+I | Quick / full inspection. Click the plain-text help or press F6 to select and copy it. |
+| Ctrl+Alt+Enter | Insert Indented Newline. With no selection, insert a newline and the exact suggested spaces/tabs at the caret only if the kernel reports incomplete code with nonempty indentation within two seconds. Otherwise leave the text alone. |
+| Escape | Dismiss pending or visible assistance and return to editing. |
+
+For example, with Python, define `def square(x): return x * x` in one cell. In another, type `squa`, press Ctrl+Space, choose `square`, then press Ctrl+I. Suggestions depend on the running kernel and its current definitions.
+
+The editor integration (`src/assist.c`) sends the **whole unchanged cell** to the existing session, including text after the caret. A completion can replace part of a token on either side of the caret. Help is selectable literal text, not executable markup. Lookups wait up to 20 seconds without blocking GTK. Editing, moving the caret or selection, leaving the editor, starting another query, running, saving or restarting invalidates previous replies. The actions never launch a kernel, run a cell or change outputs and counts. Only accepted edits modify the source. Ordinary Enter, Tab and Shift+Tab stay local; Enter accepts a visible completion. The Ctrl+Space and Ctrl+Shift+I overrides are scoped to code cells, not Markdown or raw cells.
+
+## Saving and recovery
+
+**Ctrl+S works during execution.** Save captures the source and last completed outputs at the time of the request, not a partial stream, pending code or live widget state. If new results or a delayed paste arrive during the write, the dot stays on: save again to include them. Editing pauses during the file write, but the kernel continues and Interrupt remains available. Close asks before stopping active work even in a clean notebook. Save on close waits for shutdown; it does not finish a queue.
+
+Even with no edits, **Save** checks the file against the last opened or saved bytes. It won’t recreate a deleted file or overwrite a detected outside change. Use **Save As** with a new filename to keep your copy before comparing versions.
+
+When replacing a notebook, Iocaste preserves its owner, group and ordinary permissions or refuses the save. This includes refusing files with extended POSIX access lists (ACLs) or a replacement that would inherit one. If the filesystem cannot stage an unnamed file, Iocaste also refuses to replace a notebook with group or other permissions. Use **Save As** to create a private copy instead. A process killed during a save can leave a hidden plaintext `.iocaste-*` staging file in the destination directory.
+
+**Recovery drafts are not backups or autosaves of your original.** In a normal Linux login Iocaste keeps a separate draft after about two seconds without edits and targets a checkpoint every 15 seconds during continuous edits. Work since the last completed checkpoint can be lost. Saving to a clean state, undoing back to clean or explicitly discarding changes removes the draft.
+
+- After a crash, relaunch **during the same login**. **Recover Copy** opens an unsaved offline notebook. Use Save As to a **new** filename. **Later** keeps the draft for another launch; **Discard Draft** deletes it. The displayed origin is a label only, not a destination or a comparison with current disk contents. A crash immediately after a save can leave a duplicate.
+- Drafts contain plaintext notebook contents, including outputs, in private directories under `/run/user/<uid>/iocaste-drafts/`. They are accessible to programs running as you and may disappear on logout or reboot. There is no fallback to the notebook folder, home or shared temporary storage. Turn off **Keep Recovery Drafts** in the main menu to remove the current window’s draft. A recovered copy keeps its draft until saved or discarded. Start the application with `IOCASTE_DISABLE_RECOVERY=1` to skip both scanning and writing for that process.
+- Limits: 32 MiB per record including its header, 128 MiB total including temporary writes, 32 records. Conservative size checks may skip a smaller notebook. An unavailable runtime directory or a failed checkpoint does not prevent manual Save. If warned, **save manually**; drafts that fail to update are retried after about a minute.

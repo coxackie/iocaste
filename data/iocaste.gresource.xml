@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/coxackie/Iocaste">
+    <file>io.github.coxackie.Iocaste.metainfo.xml</file>
+    <file alias="icons/scalable/apps/io.github.coxackie.Iocaste.svg">io.github.coxackie.Iocaste.svg</file>
+    <file>bakoma/LICENSE_BAKOMA</file>
+  </gresource>
+</gresources>

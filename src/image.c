@@ -1,0 +1,985 @@
+#include "image.h"
+#include "animation.h"
+#include "results.h"
+#include "nbjson.h"
+#include "tex.h"
+
+#include <adwaita.h>
+#include <glycin-gtk4.h>
+#include <string.h>
+
+#define MAX_ENCODED (16 * 1024 * 1024)
+
+#define MAX_SIDE 8192u
+#define MAX_PIXELS (16 * 1024 * 1024)
+#define MAX_BUFFERED (128 * 1024 * 1024)
+#define MAX_RETAINED (256 * 1024 * 1024)
+#define MAX_ANIMATION_BYTES (64 * 1024 * 1024)
+#define MAX_FRAMES 100u
+#define MAX_DECODERS 2
+#define MAX_PENDING 1024
+#define TIMEOUT_MS 10000
+
+#define TRIM_AFTER_MS 3500
+#define TRIM_PRESSURE (64 * 1024 * 1024)
+#define MIN_LARGE_PNG (2 * 1024 * 1024)
+#define MAX_PNG_COST (1024 * 1024)
+#define MAX_SAVED_PNGS 128
+#define MAX_SAVED_BYTES (16 * 1024 * 1024)
+
+/* M2: preference is independent of the order of keys in the MIME bundle. */
+typedef enum { SVG, PNG, APNG, GIF, JPEG, TEX } Format;
+static const char *const mime[] = {
+    [SVG] = "image/svg+xml", [PNG] = "image/png", [APNG] = "image/apng",
+    [GIF] = "image/gif", [JPEG] = "image/jpeg", [TEX] = "text/latex"
+};
+
+typedef struct {
+    Format format;
+    GString *encoded;
+    guint width, height;
+    guint apng_frames;
+    guint inline_em, start;
+    IocTexSize size;
+} Source;
+
+typedef struct {
+    GtkWidget *slot;  /* Weak, GTK thread only. The queue or the current callback owns the job. */
+    char *fallback;
+    char *plain;
+    GArray *spans;
+    gboolean notice, notify_parent;
+    Source sources[G_N_ELEMENTS(mime)];
+    guint current, count;
+    gsize cost;
+    GCancellable *cancel;
+    gulong on_map;
+    guint timeout;
+    GArray *frames;
+    guint frame_bytes;  /* Animation total, saved PNG charge or in-flight restore estimate. */
+    enum { DECODE, SAVED_RESULT, RESTORE_PNG } kind;
+    GBytes *png;
+} Job;
+
+static GQueue pending = G_QUEUE_INIT;
+static guint active;
+static gsize buffered;
+/* A texture's last reference may be dropped off the GTK thread. */
+static gint retained, non_evictable, waiting_for_pixels;
+
+static void restore_nearby(void);
+
+static GString *payload(yyjson_val *value, gsize limit)
+{
+    if (yyjson_is_str(value)) {
+        gsize len = yyjson_get_len(value);
+        return len && len <= limit ? g_string_new_len(yyjson_get_str(value), len) : NULL;
+    }
+    if (!yyjson_is_arr(value) || yyjson_arr_size(value) > limit)
+        return NULL;
+    g_autoptr(GString) text = g_string_new(NULL);
+    size_t i, n;
+    yyjson_val *part;
+    yyjson_arr_foreach(value, i, n, part) {
+        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit - text->len)
+            return NULL;
+        g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
+    }
+    return text->len ? g_steal_pointer(&text) : NULL;
+}
+
+static guint hint(yyjson_val *size, const char *key)
+{
+    guint64 n;
+    return unsigned_field(yyjson_obj_get(size, key), &n) && n && n <= MAX_SIDE ? n : MAX_SIDE;
+}
+
+static gboolean valid_size(guint width, guint height)
+{
+    return width && height && width <= MAX_SIDE && height <= MAX_SIDE && width * height <= MAX_PIXELS;
+}
+
+static guint32 read_be32(const guint8 *p)
+{
+    guint32 word;
+    memcpy(&word, p, sizeof word);
+    return GUINT32_FROM_BE(word);
+}
+
+/* Only inspect PNG control chunks here. The sandboxed loader decodes the
+ * image. Chunk names inside arbitrary compressed bytes must not count. */
+static gboolean check_png(Source *source, const guint8 *bytes, gsize len)
+{
+    if (len < 33 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) ||
+        read_be32(bytes + 8) != 13 || memcmp(bytes + 12, "IHDR", 4))
+        return FALSE;
+    guint depth = bytes[24], declared = 0, controls = 0;
+    gboolean idat = FALSE, previous = FALSE, over = FALSE;
+    for (gsize pos = 33; len - pos >= 12;) {
+        guint32 size = read_be32(bytes + pos);
+        if (size > len - pos - 12)
+            return FALSE;
+        const guint8 *tag = bytes + pos + 4, *data = tag + 4;
+        pos += 12 + size;
+        if (!memcmp(tag, "IHDR", 4)) {
+            return FALSE;
+        } else if (!memcmp(tag, "acTL", 4)) {
+            if (idat || declared || size != 8 || depth == 16)
+                return FALSE;
+            declared = read_be32(data);
+            if (!declared || declared > MAX_FRAMES)
+                return FALSE;
+        } else if (!memcmp(tag, "fcTL", 4)) {
+            if (++controls > declared || size != 26 || data[24] > 2 || data[25] > 1)
+                return FALSE;
+            /* Glycin 2.2.6 can leave stale pixels when PREVIOUS disposal
+             * and OVER blending occur even on different frames (M2.5b). */
+            previous |= data[24] == 2;
+            over |= data[25] == 1;
+            if (previous && over)
+                return FALSE;
+        } else if (!memcmp(tag, "IDAT", 4)) {
+            idat = TRUE;
+        } else if (!memcmp(tag, "fdAT", 4)) {
+            if (!idat || !controls || size < 4)
+                return FALSE;
+        } else if (!memcmp(tag, "IEND", 4)) {
+            if (!idat || size || pos != len || controls != declared || (source->format == APNG && !declared))
+                return FALSE;
+            source->apng_frames = declared;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean validate(Source *source, GString *text)
+{
+    char *s = text->str;
+    if (memchr(s, 0, text->len))
+        return FALSE;
+    if (source->format == SVG) {
+        if (g_str_has_prefix(s, "\xef\xbb\xbf"))
+            s += 3;
+        return s[strspn(s, " \t\r\n")] == '<';
+    }
+
+    /* GLib skips invalid characters. Check the alphabet, padding and unused
+     * low bits of the final digit before decoding in the owned buffer. */
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    gsize len = 0;
+    for (gsize i = 0; i < text->len; i++) {
+        if (!g_ascii_isspace(s[i]))
+            s[len++] = s[i];
+    }
+    s[len] = 0;
+    gsize body = len;
+    while (body && s[body - 1] == '=')
+        body--;
+    gsize pad = len - body;
+    if (!body || len % 4 || pad > 2 || strspn(s, alphabet) != body)
+        return FALSE;
+    guint last = strchr(alphabet, s[body - 1]) - alphabet;
+    if (last & ((1u << (2 * pad)) - 1))
+        return FALSE;
+
+    g_base64_decode_inplace(s, &len);
+    g_string_truncate(text, len);
+    if (source->format == PNG || source->format == APNG)
+        return check_png(source, (const guint8 *)s, len);
+    if (source->format == GIF)
+        return len >= 6 && (!memcmp(s, "GIF87a", 6) || !memcmp(s, "GIF89a", 6));
+    return len >= 3 && !memcmp(s, "\xff\xd8\xff", 3);
+}
+
+GBytes *ioc_image_bytes(yyjson_val *data, const char *type)
+{
+    for (guint i = PNG; i <= JPEG; i++) {
+        if (g_strcmp0(type, mime[i]))
+            continue;
+        g_autoptr(GString) text = payload(yyjson_obj_get(data, type), MAX_ENCODED);
+        Source source = { .format = i };
+        if (!text || !validate(&source, text))
+            return NULL;
+        /* Reject header-only or obviously incomplete files. This is an
+         * original-byte export, not a second in-process image decoder. */
+        if (i == JPEG && (text->len < 12 || memcmp(text->str + text->len - 2, "\xff\xd9", 2)))
+            return NULL;
+        if (i == GIF && (text->len < 14 || text->str[text->len - 1] != ';'))
+            return NULL;
+        return g_string_free_to_bytes(g_steal_pointer(&text));
+    }
+    return NULL;
+}
+
+static void prepare(GTask *task, gpointer object, gpointer data, GCancellable *cancel)
+{
+    (void)object;
+    Source *source = data;
+    if (source->format == TEX) {
+        GBytes *pixels = ioc_tex_render(source->encoded, !source->inline_em,
+                                       source->inline_em ? source->inline_em : 20, &source->size, cancel);
+        g_task_return_pointer(task, pixels, (GDestroyNotify)g_bytes_unref);
+        return;
+    }
+    g_autoptr(GString) text = g_steal_pointer(&source->encoded);
+    GBytes *bytes = NULL;
+    if (!g_cancellable_is_cancelled(cancel) && validate(source, text))
+        bytes = g_string_free_to_bytes(g_steal_pointer(&text));
+    g_task_return_pointer(task, bytes, (GDestroyNotify)g_bytes_unref);
+}
+
+static void pixels_available(gpointer data)
+{
+    (void)data;
+    restore_nearby();
+}
+
+static void release_pixels(gpointer data)
+{
+    g_atomic_int_add(&retained, -GPOINTER_TO_INT(data));
+    /* The last renderer reference can outlive both layout and paint. Wake
+     * the GTK thread only for a blocked restore, never capture a slot. */
+    if (g_atomic_int_compare_and_exchange(&waiting_for_pixels, TRUE, FALSE))
+        g_idle_add_once(pixels_available, NULL);
+}
+
+static gboolean fits_pixels(guint64 bytes)
+{
+    return bytes && bytes <= (guint64)(MAX_RETAINED - g_atomic_int_get(&retained));
+}
+
+static void release_fixed_pixels(gpointer data)
+{
+    g_atomic_int_add(&non_evictable, -GPOINTER_TO_INT(data));
+    release_pixels(data);
+}
+
+static GdkTexture *retain(GdkTexture *texture, guint bytes, gboolean evictable)
+{
+    if (texture) {
+        g_atomic_int_add(&retained, (gint)bytes);
+        if (!evictable)
+            g_atomic_int_add(&non_evictable, (gint)bytes);
+        g_object_set_data_full(G_OBJECT(texture), "ioc-image-bytes", GINT_TO_POINTER((gint)bytes),
+                               evictable ? release_pixels : release_fixed_pixels);
+    }
+    return texture;
+}
+
+static void show_fallback(AdwClamp *slot, const char *fallback, GArray *spans, const char *plain)
+{
+    adw_clamp_set_child(slot, ioc_result_text(*fallback ? fallback : "[Image unavailable]", spans, plain, NULL));
+}
+
+static void show_picture(AdwClamp *slot, GdkPaintable *image, guint width, const char *fallback, GArray *frames)
+{
+    GtkWidget *picture = gtk_picture_new_for_paintable(image);
+    gtk_picture_set_can_shrink(GTK_PICTURE(picture), TRUE);
+    gtk_picture_set_content_fit(GTK_PICTURE(picture), GTK_CONTENT_FIT_SCALE_DOWN);
+    gtk_picture_set_alternative_text(GTK_PICTURE(picture), *fallback ? fallback : "Notebook image");
+    if (frames && frames->len > 1) {
+        ioc_animation_show(slot, picture, width, frames);
+        return;
+    }
+    adw_clamp_set_maximum_size(slot, width);
+    adw_clamp_set_tightening_threshold(slot, width);
+    adw_clamp_set_child(slot, picture);
+}
+
+/* A saved slot owns its validated PNG, never the notebook or a texture.
+ * The queue is just a bounded index of those slots, not work to decode. */
+typedef struct {
+    GtkWidget *slot;
+    GBytes *png;
+    gsize cost;
+    guint pixels;
+    enum { RESIDENT, EVICTED, RESTORING } state;
+} Saved;
+
+static GQueue saved = G_QUEUE_INIT;
+static gsize saved_bytes;
+static guint trim_source, evicted, restoring_pixels;
+
+static GtkPicture *picture_of(Saved *item)
+{
+    return GTK_PICTURE(adw_clamp_get_child(ADW_CLAMP(item->slot)));
+}
+
+/* GtkViewport maps even very distant children. Keep a wider margin on
+ * eviction than on prefetch so a boundary never causes decode churn. */
+static double pages_away(GtkWidget *slot)
+{
+    GtkWidget *view = gtk_widget_get_ancestor(slot, GTK_TYPE_VIEWPORT);
+    if (!view || !gtk_widget_get_mapped(view))
+        return 0;
+    if (!gtk_widget_get_mapped(slot))
+        return G_MAXDOUBLE;
+    graphene_rect_t bounds;
+    int height = gtk_widget_get_height(view);
+    if (!height || !gtk_widget_compute_bounds(slot, view, &bounds))
+        return 0;
+    return MAX(bounds.origin.y - height, -bounds.origin.y - bounds.size.height) / height;
+}
+
+static gboolean current(GtkWidget *slot)
+{
+    /* results.c can stage a live replacement behind the displayed slot. */
+    return !g_object_get_data(G_OBJECT(slot), "revision") && !ioc_result_pending(slot);
+}
+
+static void evict(Saved *item)
+{
+    GtkPicture *picture = picture_of(item);
+    GdkPaintable *p = gtk_picture_get_paintable(picture);
+    g_autoptr(GdkPaintable) empty = gdk_paintable_new_empty(gdk_paintable_get_intrinsic_width(p),
+                                                           gdk_paintable_get_intrinsic_height(p));
+    item->state = EVICTED;
+    evicted++;
+    gtk_picture_set_paintable(picture, empty);
+}
+
+/* Prefer the far end, not the next row in a scroll. Bound the trim by
+ * bytes detached, but count only actual texture releases for admission. */
+static gboolean make_room(guint bytes)
+{
+    if (bytes > (guint)(MAX_RETAINED - g_atomic_int_get(&non_evictable)))
+        return FALSE;
+    guint room = MAX_RETAINED - g_atomic_int_get(&retained);
+    while (room < bytes) {
+        Saved *victim = NULL;
+        double farthest = 2;
+        for (GList *l = saved.head; l; l = l->next) {
+            Saved *item = l->data;
+            if (item->state != RESIDENT || !current(item->slot))
+                continue;
+            double distance = pages_away(item->slot);
+            if (distance > farthest) {
+                farthest = distance;
+                victim = item;
+            }
+        }
+        if (!victim)
+            break;
+        room += victim->pixels;
+        evict(victim);
+    }
+    return fits_pixels(bytes);
+}
+
+static void trim_images(gpointer data)
+{
+    (void)data;
+    trim_source = 0;
+    if (g_atomic_int_get(&retained) <= TRIM_PRESSURE)
+        return;
+    for (GList *l = saved.head; l; l = l->next) {
+        Saved *item = l->data;
+        if (item->state == RESIDENT && current(item->slot) && pages_away(item->slot) > 2)
+            evict(item);
+    }
+}
+
+static void delay_trim(void)
+{
+    g_clear_handle_id(&trim_source, g_source_remove);
+    if (saved.length && g_atomic_int_get(&retained) > TRIM_PRESSURE)
+        trim_source = g_timeout_add_once(TRIM_AFTER_MS, trim_images, NULL);
+}
+
+static void view_changed(GtkAdjustment *adj, GtkWidget *view)
+{
+    (void)adj;
+    (void)view;
+    delay_trim();
+}
+
+static void after_layout(GdkFrameClock *clock, GtkWidget *view)
+{
+    (void)clock;
+    /* Reordering rows can move an empty picture into view without changing
+     * either adjustment. Observe allocations, not every paint or a timer. */
+    if (evicted && gtk_widget_get_mapped(view))
+        restore_nearby();
+}
+
+static void watch_view(GtkWidget *slot, Saved *item)
+{
+    (void)item;
+    if (!gtk_widget_get_mapped(slot)) {
+        delay_trim();
+        return;
+    }
+    GtkWidget *view = gtk_widget_get_ancestor(slot, GTK_TYPE_VIEWPORT);
+    if (!view)
+        return;
+    GtkAdjustment *adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    if (!g_object_get_data(G_OBJECT(view), "ioc-png-watch")) {
+        g_signal_connect_object(adj, "value-changed", G_CALLBACK(view_changed), view, 0);
+        g_signal_connect_object(adj, "changed", G_CALLBACK(view_changed), view, 0);
+        g_signal_connect_object(gtk_widget_get_frame_clock(view), "layout", G_CALLBACK(after_layout), view, G_CONNECT_AFTER);
+        g_object_set_data(G_OBJECT(view), "ioc-png-watch", GINT_TO_POINTER(1));
+    }
+    delay_trim();
+}
+
+static void saved_free(gpointer data)
+{
+    Saved *item = data;
+    g_queue_remove(&saved, item);
+    if (!saved.length) {
+        g_clear_handle_id(&trim_source, g_source_remove);
+        g_atomic_int_set(&waiting_for_pixels, FALSE);
+    }
+    if (item->state == EVICTED)
+        evicted--;
+    saved_bytes -= item->cost;
+    g_bytes_unref(item->png);
+    g_free(item);
+}
+
+static void forget_png(Saved *item)
+{
+    g_signal_handlers_disconnect_by_data(item->slot, item);
+    g_object_set_data(G_OBJECT(item->slot), "ioc-saved-png", NULL);
+}
+
+static void saved_parent(GtkWidget *slot, GParamSpec *spec, Saved *item)
+{
+    (void)spec;
+    if (!gtk_widget_get_parent(slot))
+        forget_png(item);
+}
+
+static gboolean cacheable_png(Job *job, guint64 bytes)
+{
+    /* A placeholder cannot help if even releasing every cached PNG would
+     * leave too little room. Keep the normal MIME fallback in that case. */
+    if (!job->png || bytes < MIN_LARGE_PNG || bytes > (guint64)(MAX_RETAINED - g_atomic_int_get(&non_evictable)))
+        return FALSE;
+    if (job->kind == RESTORE_PNG)
+        return current(job->slot);
+    /* Charge the full original allocation, not the shorter decoded length:
+     * g_string_free_to_bytes can keep base64 padding and spare capacity. */
+    return saved.length < MAX_SAVED_PNGS && job->cost <= MAX_PNG_COST && job->cost <= MAX_SAVED_BYTES - saved_bytes;
+}
+
+static void remember_png(Job *job, GdkPaintable *image)
+{
+    if (!job->png || !job->frame_bytes)
+        return;
+    GtkWidget *slot = job->slot;
+    Saved *item = g_new0(Saved, 1);
+    item->slot = slot;
+    item->png = g_steal_pointer(&job->png);
+    item->cost = job->cost;
+    item->pixels = job->frame_bytes;
+    if (!GDK_IS_TEXTURE(image)) {
+        item->state = EVICTED;
+        evicted++;
+    }
+    saved_bytes += item->cost;
+    g_queue_push_tail(&saved, item);
+    g_object_set_data_full(G_OBJECT(slot), "ioc-saved-png", item, saved_free);
+    g_signal_connect(slot, "notify::parent", G_CALLBACK(saved_parent), item);
+    g_signal_connect(slot, "map", G_CALLBACK(watch_view), item);
+    g_signal_connect(slot, "unmap", G_CALLBACK(watch_view), item);
+    watch_view(slot, item);
+}
+
+static void restored(GtkWidget *slot, GdkPaintable *image)
+{
+    Saved *item = g_object_get_data(G_OBJECT(slot), "ioc-saved-png");
+    if (!current(slot)) {
+        forget_png(item);
+        return;
+    }
+    GtkPicture *picture = picture_of(item);
+    if (GDK_IS_TEXTURE(image)) {
+        item->state = RESIDENT;
+        gtk_picture_set_paintable(picture, image);
+        delay_trim();
+    } else if (image) {
+        /* Another decoder used the available pixels while we were running. */
+        item->state = EVICTED;
+        evicted++;
+    } else {
+        /* Keep the empty picture measuring the result even on failure. */
+        GtkWidget *overlay = gtk_overlay_new();
+        g_object_ref(picture);
+        adw_clamp_set_child(ADW_CLAMP(slot), overlay);
+        gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(picture));
+        g_object_unref(picture);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), gtk_label_new("[Image unavailable]"));
+        forget_png(item);
+    }
+}
+
+static void job_free(Job *job)
+{
+    buffered -= job->cost;
+    for (guint i = 0; i < job->count; i++) {
+        if (job->sources[i].encoded)
+            g_string_free(job->sources[i].encoded, TRUE);
+    }
+    g_clear_pointer(&job->frames, g_array_unref);
+    g_clear_pointer(&job->png, g_bytes_unref);
+    g_free(job->fallback);
+    g_free(job->plain);
+    g_clear_pointer(&job->spans, g_array_unref);
+    g_free(job);
+}
+
+static void slot_gone(gpointer data, GObject *object)
+{
+    (void)object;
+    Job *job = data;
+    job->slot = NULL;
+    if (job->cancel) {
+        g_cancellable_cancel(job->cancel);
+    } else {
+        g_queue_remove(&pending, job);
+        job_free(job);
+    }
+}
+
+static void detach(Job *job)
+{
+    if (job->on_map)
+        g_object_set_data(G_OBJECT(job->slot), "ioc-deferred-image", NULL);
+    g_object_weak_unref(G_OBJECT(job->slot), slot_gone, job);
+    g_signal_handlers_disconnect_by_data(job->slot, job);
+}
+
+static void parent_changed(GtkWidget *slot, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    /* A removed output may still have other owners. Don't wait for disposal. */
+    if (!gtk_widget_get_parent(slot)) {
+        detach(data);
+        slot_gone(data, G_OBJECT(slot));
+    }
+}
+
+static void dispatch(void);
+
+static void complete(Job *job, GdkPaintable *image)
+{
+    g_clear_handle_id(&job->timeout, g_source_remove);
+    g_clear_object(&job->cancel);
+    active--;
+    if (job->kind == RESTORE_PNG)
+        restoring_pixels -= job->frame_bytes;
+    if (job->slot && !image && ++job->current < job->count) {
+        g_clear_pointer(&job->frames, g_array_unref);
+        g_clear_pointer(&job->png, g_bytes_unref);
+        job->frame_bytes = 0;
+        g_queue_push_tail(&pending, job);
+    } else {
+        if (job->slot) {
+            g_autoptr(GtkWidget) slot = g_object_ref(job->slot);
+            detach(job);
+            if (job->kind == RESTORE_PNG) {
+                restored(slot, image);
+            } else if (!image) {
+                if (ADW_IS_CLAMP(slot))
+                    show_fallback(ADW_CLAMP(slot), job->fallback, job->spans, job->plain);
+            } else {
+                Source *source = &job->sources[job->current];
+                if (source->format == TEX)
+                    ioc_tex_show(slot, GDK_TEXTURE(image), source->encoded->str, g_steal_pointer(&job->plain),
+                                 source->start, source->size);
+                else {
+                    show_picture(ADW_CLAMP(slot), image, source->width, job->notice ? "" : job->fallback, job->frames);
+                    remember_png(job, image);
+                }
+            }
+            if (job->kind != RESTORE_PNG)
+                ioc_result_ready(job->notify_parent ? gtk_widget_get_parent(slot) : slot);
+        }
+        job_free(job);
+    }
+    dispatch();
+    restore_nearby();
+}
+
+static void frame_ready(GObject *object, GAsyncResult *result, gpointer data);
+
+static void request_frame(Job *job, GlyImage *image, guint scale)
+{
+    g_autoptr(GlyFrameRequest) request = gly_frame_request_new();
+    gly_frame_request_set_loop_animation(request, FALSE);
+    if (scale > 1)
+        gly_frame_request_set_scale(request, gly_image_get_width(image) * scale, gly_image_get_height(image) * scale);
+    gly_image_get_specific_frame_async(image, request, job->cancel, frame_ready, job);
+}
+
+static void release_frame(gpointer data)
+{
+    IocFrame *frame = data;
+    g_object_unref(frame->texture);
+}
+
+static gboolean cache_frame(Job *job, GlyImage *image, GlyFrame *frame, guint64 bytes)
+{
+    guint w = gly_image_get_width(image), h = gly_image_get_height(image);
+    gint64 delay = gly_frame_get_delay(frame);
+    if (job->frames->len >= MAX_FRAMES || bytes > MAX_ANIMATION_BYTES - job->frame_bytes ||
+        gly_frame_get_width(frame) != w || gly_frame_get_height(frame) != h ||
+        gly_frame_get_memory_format(frame) != GLY_MEMORY_R8G8B8A8 || gly_frame_get_stride(frame) < w * 4 ||
+        delay < 0 || delay > (gint64)G_MAXUINT * 1000)
+        return FALSE;
+    GBytes *buf = gly_frame_get_buf_bytes(frame);
+    if (!buf || g_bytes_get_size(buf) < bytes)
+        return FALSE;
+    IocFrame item = { retain(gly_gtk_frame_get_texture(frame), bytes, FALSE), MAX(20, (delay + 999) / 1000) };
+    if (!item.texture)
+        return FALSE;
+    g_array_append_val(job->frames, item);
+    job->frame_bytes += bytes;
+    return TRUE;
+}
+
+static GdkPaintable *still_frame(Job *job, GlyFrame *frame, guint64 bytes)
+{
+    if (!frame || gly_frame_get_delay(frame) || !valid_size(gly_frame_get_width(frame), gly_frame_get_height(frame)))
+        return NULL;
+    gboolean saved_png = cacheable_png(job, bytes);
+    if (saved_png) {
+        if (job->kind == SAVED_RESULT)
+            job->frame_bytes = bytes;
+        /* No allocation yet, or GTK still holds the detached pixels. Keep
+         * the validated source and geometry, not a permanent fallback. */
+        if (!make_room(bytes))
+            return gdk_paintable_new_empty(gly_frame_get_width(frame), gly_frame_get_height(frame));
+    } else if (!fits_pixels(bytes)) {
+        return NULL;
+    }
+    return GDK_PAINTABLE(retain(gly_gtk_frame_get_texture(frame), bytes, saved_png));
+}
+
+static void frame_ready(GObject *object, GAsyncResult *result, gpointer data)
+{
+    Job *job = data;
+    GlyImage *image = GLY_IMAGE(object);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GlyFrame) frame = gly_image_get_specific_frame_finish(image, result, &error);
+    if (g_cancellable_is_cancelled(job->cancel)) {
+        complete(job, NULL);
+        return;
+    }
+    guint64 bytes = frame ? (guint64)gly_frame_get_stride(frame) * gly_frame_get_height(frame) : 0;
+    if (!job->frames) {
+        g_autoptr(GdkPaintable) picture = still_frame(job, frame, bytes);
+        complete(job, picture);
+        return;
+    }
+    if (frame) {
+        if (!fits_pixels(bytes) || !cache_frame(job, image, frame, bytes)) {
+            complete(job, NULL);
+            return;
+        }
+        /* A still GIF has zero delay. Otherwise request EOF even after
+         * frame 100: never publish a truncated or partially decoded loop. */
+        if (job->frames->len != 1 || gly_frame_get_delay(frame)) {
+            request_frame(job, image, 1);
+            return;
+        }
+    } else if (!g_error_matches(error, GLY_LOADER_ERROR, GLY_LOADER_ERROR_NO_MORE_FRAMES)) {
+        complete(job, NULL);
+        return;
+    }
+    guint declared = job->sources[job->current].apng_frames;
+    gboolean valid = job->frames->len && (!declared || declared == job->frames->len);
+    complete(job, valid ? GDK_PAINTABLE(g_array_index(job->frames, IocFrame, 0).texture) : NULL);
+}
+
+static void image_ready(GObject *object, GAsyncResult *result, gpointer data)
+{
+    Job *job = data;
+    Source *source = &job->sources[job->current];
+    g_autoptr(GlyImage) image = gly_loader_load_finish(GLY_LOADER(object), result, NULL);
+    const char *detected = image ? gly_image_get_mime_type(image) : NULL;
+    gboolean matched = !g_strcmp0(detected, mime[source->format]);
+    if (source->format == PNG || source->format == APNG)
+        matched = !g_strcmp0(detected, mime[PNG]) || !g_strcmp0(detected, mime[APNG]);
+    if (!matched || g_cancellable_is_cancelled(job->cancel)) {
+        complete(job, NULL);
+        return;
+    }
+    guint w = gly_image_get_width(image), h = gly_image_get_height(image);
+    /* Reject impossible caches before requesting any frames. Still account
+     * for the actual stride of each texture as it arrives. */
+    if (!valid_size(w, h) || (guint64)w * h * 4 * source->apng_frames > MAX_ANIMATION_BYTES) {
+        complete(job, NULL);
+        return;
+    }
+    source->width = MIN(source->width, (w * MIN(h, source->height) + h - 1) / h);
+    guint scale = CLAMP(gtk_widget_get_scale_factor(GTK_WIDGET(job->slot)), 1, 4);
+    request_frame(job, image, source->format == SVG && valid_size(w * scale, h * scale) ? scale : 1);
+}
+
+static void timed_out(gpointer data)
+{
+    Job *job = data;
+    job->timeout = 0;
+    g_cancellable_cancel(job->cancel);
+}
+
+static void load_image(Job *job, GBytes *bytes)
+{
+    Source *source = &job->sources[job->current];
+    g_autoptr(GlyLoader) loader = gly_loader_new_for_bytes(bytes);
+    gly_loader_set_sandbox_selector(loader, GLY_SANDBOX_SELECTOR_BWRAP);
+    if (source->format == GIF || source->apng_frames) {
+        gly_loader_set_accepted_memory_formats(loader, GLY_MEMORY_SELECTION_R8G8B8A8);
+        job->frames = g_array_new(FALSE, FALSE, sizeof(IocFrame));
+        g_array_set_clear_func(job->frames, release_frame);
+    }
+    job->timeout = g_timeout_add_once(TIMEOUT_MS, timed_out, job);
+    gly_loader_load_async(loader, job->cancel, image_ready, job);
+}
+
+static void bytes_ready(GObject *object, GAsyncResult *result, gpointer data)
+{
+    if (object)
+        g_application_release(G_APPLICATION(object));
+    Job *job = data;
+    g_autoptr(GBytes) bytes = g_task_propagate_pointer(G_TASK(result), NULL);
+    if (!bytes) {
+        complete(job, NULL);
+        return;
+    }
+    Source *source = &job->sources[job->current];
+    if (source->format == TEX) {
+        guint width = source->size.width * IOC_TEX_SCALE;
+        guint height = source->size.height * IOC_TEX_SCALE;
+        gsize cost = g_bytes_get_size(bytes);
+        /* The picture owns both the texture and the optional copy payload.
+         * Never reject an otherwise renderable formula just for plain text. */
+        gsize total = job->plain ? cost + strlen(job->plain) + 1 : cost;
+        gboolean with_plain = fits_pixels(total);
+        g_autoptr(GdkTexture) texture = NULL;
+        if (fits_pixels(cost))
+            texture = retain(gdk_memory_texture_new(width, height, GDK_MEMORY_DEFAULT, bytes, width * 4),
+                             with_plain ? total : cost, FALSE);
+        if (texture && !with_plain)
+            g_clear_pointer(&job->plain, g_free);
+        complete(job, GDK_PAINTABLE(texture));
+        return;
+    }
+    if (job->kind == SAVED_RESULT && source->format == PNG && !source->apng_frames)
+        job->png = g_bytes_ref(bytes);
+    load_image(job, bytes);
+}
+
+static void dispatch(void)
+{
+    while (active < MAX_DECODERS && !g_queue_is_empty(&pending)) {
+        Job *job = g_queue_pop_head(&pending);
+        active++;
+        job->cancel = g_cancellable_new();
+        if (job->kind == RESTORE_PNG) {
+            load_image(job, job->png);
+            continue;
+        }
+        /* Closing the last window must not interrupt a math sandbox launch.
+         * Only dispatched jobs hold the application, never queued formulas. */
+        GApplication *app = job->sources[job->current].format == TEX ? g_application_get_default() : NULL;
+        if (app)
+            g_application_hold(app);
+        g_autoptr(GTask) task = g_task_new(app, job->cancel, bytes_ready, job);
+        g_task_set_task_data(task, &job->sources[job->current], NULL);
+        g_task_run_in_thread(task, prepare);
+    }
+}
+
+static void start_alternative(GtkWidget *slot, Job *job)
+{
+    if (job->on_map) {
+        g_object_set_data(G_OBJECT(slot), "ioc-deferred-image", NULL);
+        g_clear_signal_handler(&job->on_map, slot);
+    }
+    g_queue_push_tail(&pending, job);
+    dispatch();
+}
+
+gboolean ioc_image_start_alternative(GtkWidget *slot, gboolean notify_parent)
+{
+    Job *job = g_object_get_data(G_OBJECT(slot), "ioc-deferred-image");
+    if (!job)
+        return FALSE;
+    job->notify_parent = notify_parent;
+    start_alternative(slot, job);
+    return TRUE;
+}
+
+static void enqueue(Job *job, GtkWidget *slot, const char *fallback, gboolean defer)
+{
+    job->slot = slot;
+    job->fallback = g_strdup(fallback);
+    buffered += job->cost;
+    g_object_weak_ref(G_OBJECT(slot), slot_gone, job);
+    g_signal_connect(slot, "notify::parent", G_CALLBACK(parent_changed), job);
+    /* Reserve the encoded bytes now, but don't start an image sandbox for
+     * a hidden alternative that might never be requested. */
+    if (defer) {
+        g_object_set_data(G_OBJECT(slot), "ioc-deferred-image", job);
+        job->on_map = g_signal_connect(slot, "map", G_CALLBACK(start_alternative), job);
+    } else {
+        start_alternative(slot, job);
+    }
+}
+
+/* Only fill free decoder slots. Recheck the current viewport on completion
+ * instead of building a backlog for positions scrolled past. */
+static void restore_nearby(void)
+{
+    if (!evicted || active == MAX_DECODERS || pending.length)
+        return;
+    for (GList *l = saved.head; l; l = l->next) {
+        Saved *item = l->data;
+        if (item->state != EVICTED || !gtk_widget_get_mapped(item->slot) || !gtk_widget_get_height(item->slot) ||
+            !current(item->slot) || pages_away(item->slot) > 1 || item->cost > MAX_BUFFERED - buffered)
+            continue;
+        /* Don't launch two decodes for the same free space. Recheck after
+         * arming the wakeup in case a renderer released pixels concurrently. */
+        guint needed = restoring_pixels + item->pixels;
+        if (!make_room(needed)) {
+            g_atomic_int_set(&waiting_for_pixels, TRUE);
+            if (!fits_pixels(needed))
+                continue;
+        }
+        item->state = RESTORING;
+        evicted--;
+        Job *job = g_new0(Job, 1);
+        job->cost = item->cost;
+        job->kind = RESTORE_PNG;
+        job->frame_bytes = item->pixels;
+        restoring_pixels += item->pixels;
+        job->png = g_bytes_ref(item->png);
+        job->sources[job->count++] = (Source){ .format = PNG };
+        enqueue(job, item->slot, NULL, FALSE);
+        if (active == MAX_DECODERS)
+            break;
+    }
+}
+
+static GtkWidget *display_slot(void)
+{
+    GtkWidget *slot = adw_clamp_new();
+    adw_clamp_set_unit(ADW_CLAMP(slot), ADW_LENGTH_UNIT_PX);
+    return slot;
+}
+
+static void queue_formula(GtkWidget *slot, const char *tex, guint len, guint start, int inline_em)
+{
+    g_autoptr(GString) text = len <= IOC_TEX_LIMIT ? g_string_new_len(tex, len) : NULL;
+    gsize cost = sizeof(Job) + sizeof(GString) + (inline_em ? 0 : len + 1);
+    if (!text || pending.length >= MAX_PENDING || cost + text->allocated_len > MAX_BUFFERED - buffered) {
+        if (!inline_em)
+            show_fallback(ADW_CLAMP(slot), tex, NULL, NULL);
+        return;
+    }
+    Job *job = g_new0(Job, 1);
+    job->cost = cost + text->allocated_len;
+    job->sources[job->count++] = (Source){ .format = TEX, .encoded = g_steal_pointer(&text),
+                                           .inline_em = inline_em, .start = start };
+    enqueue(job, slot, inline_em ? NULL : tex, FALSE);
+}
+
+GtkWidget *ioc_display_math(const char *tex)
+{
+    GtkWidget *slot = display_slot();
+    queue_formula(slot, tex, strlen(tex), 0, 0);
+    return slot;
+}
+
+void ioc_inline_math(GtkOverlay *overlay, guint start, guint len)
+{
+    GtkWidget *label = gtk_overlay_get_child(overlay);
+    const char *text = gtk_label_get_text(GTK_LABEL(label));
+    if (len < 3 || start + len > strlen(text) || text[start] != '$' || text[start + len - 1] != '$')
+        return;
+    g_autoptr(PangoLayout) sample = gtk_widget_create_pango_layout(label, "M");
+    int height;
+    pango_layout_get_pixel_size(sample, NULL, &height);
+    queue_formula(GTK_WIDGET(overlay), text + start, len, start, CLAMP(height, 12, 64));
+}
+
+static GtkWidget *image_new(const IocBlock *block, const char *fallback, const char *plain,
+                            gboolean notice, IocImageMode mode, const char *only)
+{
+    yyjson_val *data = block->data, *metadata = block->metadata;
+    GArray *spans = block->spans;
+    g_autofree Job *job = g_new0(Job, 1);
+    job->notice = notice;
+    if (mode == IOC_IMAGE_RESULT && !block->revision)
+        job->kind = SAVED_RESULT;
+    job->cost = sizeof *job + strlen(fallback) + 1;
+    if (spans)
+        job->cost += sizeof(GArray) + spans->len * sizeof(IocSpan);
+    gboolean found = FALSE;
+    for (guint i = 0; i < G_N_ELEMENTS(mime); i++) {
+        if (i == TEX && mode == IOC_IMAGE_ATTACHMENT)
+            break;
+        if (only && (i < PNG || i > JPEG || !g_str_equal(only, mime[i])))
+            continue;
+        yyjson_val *value = yyjson_obj_get(data, mime[i]);
+        if (!value)
+            continue;
+        found = TRUE;
+        if (pending.length >= MAX_PENDING || job->cost + sizeof(GString) >= MAX_BUFFERED - buffered)
+            continue;
+        gsize room = MAX_BUFFERED - buffered - job->cost - sizeof(GString);
+        g_autoptr(GString) text = payload(value, MIN(room, i == TEX ? IOC_TEX_LIMIT : MAX_ENCODED));
+        if (!text || text->allocated_len > room)
+            continue;
+        job->cost += sizeof(GString) + text->allocated_len;
+        yyjson_val *size = yyjson_obj_get(metadata, mime[i]);
+        job->sources[job->count++] = (Source){
+            .format = i, .encoded = g_steal_pointer(&text), .width = hint(size, "width"), .height = hint(size, "height")
+        };
+
+    }
+    if (!found)
+        return NULL;
+
+    GtkWidget *slot = display_slot();
+    if (!job->count)
+        show_fallback(ADW_CLAMP(slot), fallback, spans, plain);
+    else {
+        /* No borrowed JSON survives submission. Both math success and the
+         * last-resort literal view may need the original plain sibling. */
+        if (plain && strlen(plain) < MAX_BUFFERED - buffered - job->cost) {
+            job->plain = g_strdup(plain);
+            job->cost += strlen(plain) + 1;
+        }
+        job->spans = spans ? g_array_ref(spans) : NULL;
+        if (mode == IOC_IMAGE_RESULT)
+            ioc_result_loading(slot);
+        enqueue(g_steal_pointer(&job), slot, fallback, mode == IOC_IMAGE_ALTERNATIVE);
+    }
+    return slot;
+}
+
+GtkWidget *ioc_image_new(yyjson_val *data, yyjson_val *metadata, const char *fallback, IocImageMode mode)
+{
+    IocBlock block = { .data = data, .metadata = metadata };
+    g_autofree char *plain = mode == IOC_IMAGE_ATTACHMENT ? NULL : ioc_output_copy_plain(data);
+    return image_new(&block, fallback, plain, FALSE, mode, NULL);
+}
+
+GtkWidget *ioc_image_result(const IocBlock *block, const char *plain, const char *notice, IocImageMode mode)
+{
+    return image_new(block, notice ? notice : block->text, plain, notice != NULL, mode, NULL);
+}
+
+GtkWidget *ioc_image_selected(const IocBlock *block, const char *type)
+{
+    if (!type)
+        return NULL;
+    g_autofree char *plain = ioc_output_copy_plain(block->data);
+    return image_new(block, *block->text ? block->text : "[Image unavailable]", plain,
+                     !*block->text, IOC_IMAGE_RESULT, type);
+}

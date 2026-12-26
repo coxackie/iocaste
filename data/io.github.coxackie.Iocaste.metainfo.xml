@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.coxackie.Iocaste</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Iocaste</name>
+  <summary>Edit Jupyter notebooks and run code with local kernels</summary>
+  <developer id="io.github.coxackie">
+    <name>Iocaste contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/coxackie/iocaste</url>
+  <url type="bugtracker">https://github.com/coxackie/iocaste/issues</url>
+  <content_rating type="oars-1.1"/>
+  <description>
+    <p>Open a Jupyter notebook to read saved results, edit code and Markdown,
+    preview equations and plots, or export a standalone HTML report. You can
+    work offline without starting a kernel or running a Jupyter server.</p>
+    <p>Choose a local kernel to run trusted code, inspect results and explore
+    interactive plots. Kernels run with your user account's permissions.</p>
+  </description>
+  <launchable type="desktop-id">io.github.coxackie.Iocaste.desktop</launchable>
+  <provides><binary>iocaste</binary></provides>
+  <supports><control>pointing</control><control>keyboard</control></supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-26" type="development">
+      <description><p>First public beta.</p></description>
+    </release>
+  </releases>
+</component>

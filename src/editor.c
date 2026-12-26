@@ -1,0 +1,1234 @@
+#include "window.h"
+#include "cell-menu.h"
+#include "quick-bar.h"
+#include "markdown.h"
+#include "navigation.h"
+#include "find.h"
+#include "outline.h"
+
+#include <gtksourceview/gtksource.h>
+#include <string.h>
+
+static GtkWidget *card_at(IocWindow *self, guint index)
+{
+    return index < self->rows->len ? g_ptr_array_index(self->rows, index) : NULL;
+}
+
+GtkWidget *ioc_editor_input(IocWindow *self, guint index)
+{
+    GtkWidget *card = card_at(self, index);
+    return card ? g_object_get_data(G_OBJECT(card), "input") : NULL;
+}
+
+void ioc_editor_selection(IocWindow *self, guint *first, guint *end)
+{
+    if (gtk_bitset_is_empty(self->selection)) {
+        *first = *end = 0;
+        return;
+    }
+    *first = gtk_bitset_get_minimum(self->selection);
+    *end = gtk_bitset_get_maximum(self->selection) + 1;
+}
+
+static void mark_cells(IocWindow *self, const GtkBitset *set)
+{
+    GtkBitsetIter iter;
+    guint i;
+    for (gboolean valid = gtk_bitset_iter_init_first(&iter, set, &i); valid;
+         valid = gtk_bitset_iter_next(&iter, &i)) {
+        GtkWidget *card = card_at(self, i);
+        if (gtk_bitset_contains(self->selection, i))
+            gtk_widget_add_css_class(card, "selected");
+        else
+            gtk_widget_remove_css_class(card, "selected");
+    }
+}
+
+static void clear_selection(IocWindow *self)
+{
+    GtkWidget *active = card_at(self, self->selected);
+    if (active)
+        gtk_widget_remove_css_class(active, "active-cell");
+    g_autoptr(GtkBitset) old = self->selection;
+    self->selection = gtk_bitset_new_empty();
+    mark_cells(self, old);
+}
+
+static void select_set(IocWindow *self, const GtkBitset *set, guint anchor, guint last)
+{
+    GtkWidget *destination = card_at(self, last);
+    if (destination != self->visited) {
+        g_queue_remove(&self->back, destination);
+        if (self->visited)
+            g_queue_push_head(&self->back, self->visited);
+        if (self->back.length > 32)
+            g_queue_pop_tail(&self->back);
+        self->visited = destination;
+    }
+    GtkWidget *active = card_at(self, self->selected);
+    if (active && active != destination)
+        gtk_widget_remove_css_class(active, "active-cell");
+    self->anchor = anchor;
+    self->selected = last;
+    if (set != self->selection) {
+        g_autoptr(GtkBitset) changed = self->selection;
+        self->selection = gtk_bitset_copy(set);
+        gtk_bitset_difference(changed, set);
+        mark_cells(self, changed);
+    }
+    if (destination)
+        gtk_widget_add_css_class(destination, "active-cell");
+    guint first, end;
+    ioc_editor_selection(self, &first, &end);
+    if (end > first + 1) {
+        if (gtk_bitset_get_size(set) == end - first) {
+            ioc_outline_reveal_range(self, first, end);
+        } else {
+            /* Reapply folds after undo before trusting a new card's visibility.
+             * Do not expand a section merely because it lies in a gap. */
+            ioc_outline_reveal(self, first);
+            GtkBitsetIter iter;
+            guint i;
+            for (gboolean valid = gtk_bitset_iter_init_first(&iter, set, &i); valid;
+                 valid = gtk_bitset_iter_next(&iter, &i)) {
+                if (!gtk_widget_get_visible(card_at(self, i)))
+                    ioc_outline_reveal(self, i);
+            }
+        }
+    }
+    ioc_window_update(self);
+}
+
+static void select_cells(IocWindow *self, guint anchor, guint last)
+{
+    guint first = MIN(anchor, last);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(first, self->rows->len ? MAX(anchor, last) - first + 1 : 0);
+    select_set(self, set, anchor, last);
+}
+
+static GtkWidget *preview_for(GtkWidget *card)
+{
+    return g_object_get_data(G_OBJECT(card), "markdown-preview");
+}
+
+typedef struct {
+    GtkWidget *target;
+    guint frames, stable;
+    gboolean preserve;
+    double offset, last_y, value;
+} ScrollTarget;
+
+static void cancel_scroll(IocWindow *self)
+{
+    if (self->scroll_tick) {
+        gtk_widget_remove_tick_callback(self->scroll, self->scroll_tick);
+        self->scroll_tick = 0;
+    }
+}
+
+typedef struct {
+    IocNotebook *book;
+    IocCell *cell;
+    guint64 revision;
+    guint index;
+    IocJumpReady ready;
+} Jump;
+
+static Jump *pending_jump(IocWindow *self)
+{
+    return g_object_get_data(G_OBJECT(self), "iocaste-jump");
+}
+
+void ioc_editor_cancel_jump(IocWindow *self)
+{
+    if (pending_jump(self))
+        g_object_set_data(G_OBJECT(self), "iocaste-jump", NULL);
+    cancel_scroll(self);
+    ioc_find_interrupt_navigation(self);
+}
+
+/* GtkViewport scrolls on focus, but newly constructed targets have no
+ * bounds yet. Allow the initial allocation and the text views' subsequent
+ * height-for-width pass before setting the final scroll position. */
+static gboolean finish_scroll(GtkWidget *scroll, GdkFrameClock *clock, gpointer data)
+{
+    (void)clock;
+    ScrollTarget *pending = data;
+    if (++pending->frames < 3)
+        return G_SOURCE_CONTINUE;
+    IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(scroll, IOC_TYPE_WINDOW));
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+    double value = gtk_adjustment_get_value(adj);
+    graphene_rect_t bounds;
+    if (!pending->target || !gtk_widget_get_mapped(pending->target) ||
+        (!pending->preserve && !gtk_widget_is_focus(pending->target)) ||
+        (pending->frames > 3 && value != pending->value) ||
+        !gtk_widget_compute_bounds(pending->target, scroll, &bounds)) {
+        self->scroll_tick = 0;
+        return G_SOURCE_REMOVE;
+    }
+    double y = value + bounds.origin.y;
+    if (pending->preserve) {
+        double offset = MAX(pending->offset, 1 - bounds.size.height);
+        gtk_adjustment_set_value(adj, y - offset);
+    } else {
+        double page = gtk_adjustment_get_page_size(adj);
+        double height = MIN(bounds.size.height, page - 24);
+        gtk_adjustment_set_value(adj, CLAMP(value, y + height + 12 - page, y - 12));
+    }
+    /* Images above the target can finish in batches after the editors.
+     * Follow briefly while layout is changing, never after a user scroll. */
+    pending->stable = y == pending->last_y ? pending->stable + 1 : 0;
+    pending->last_y = y;
+    pending->value = gtk_adjustment_get_value(adj);
+    if (pending->stable < 3 && pending->frames < 16)
+        return G_SOURCE_CONTINUE;
+    self->scroll_tick = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void free_scroll(gpointer data)
+{
+    ScrollTarget *pending = data;
+    g_clear_weak_pointer(&pending->target);
+    g_free(pending);
+}
+
+static void defer_scroll(IocWindow *self, GtkWidget *target, gboolean preserve, double offset)
+{
+    cancel_scroll(self);
+    ScrollTarget *pending = g_new0(ScrollTarget, 1);
+    g_set_weak_pointer(&pending->target, target);
+    pending->preserve = preserve;
+    pending->offset = offset;
+    self->scroll_tick = gtk_widget_add_tick_callback(self->scroll, finish_scroll, pending, free_scroll);
+}
+
+static GtkWidget *focus_target(IocWindow *self, guint index)
+{
+    GtkWidget *card = card_at(self, index);
+    GtkWidget *preview = preview_for(card);
+    GtkWidget *reveal = g_object_get_data(G_OBJECT(card), "show-source");
+    if (reveal)
+        return reveal;
+    return preview && gtk_widget_get_visible(preview) ? preview : ioc_editor_input(self, index);
+}
+
+static gboolean focus_without_scroll(IocWindow *self, GtkWidget *target)
+{
+    GtkViewport *view = GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
+    gtk_viewport_set_scroll_to_focus(view, FALSE);
+    gboolean focused = gtk_widget_grab_focus(target);
+    gtk_viewport_set_scroll_to_focus(view, TRUE);
+    return focused;
+}
+
+void ioc_editor_select_range(IocWindow *self, guint anchor, guint last)
+{
+    ioc_editor_cancel_jump(self);
+    guint count = ioc_notebook_count(self->book);
+    if (!count) {
+        select_cells(self, 0, 0);
+        return;
+    }
+    if (MAX(anchor, last) >= count)
+        return;
+    ioc_editor_ensure(self, MAX(anchor, last));
+    select_cells(self, anchor, last);
+    ioc_editor_refocus(self);
+}
+
+void ioc_editor_select_set(IocWindow *self, const GtkBitset *set, guint anchor, guint last)
+{
+    if (!gtk_bitset_contains(set, anchor) || !gtk_bitset_contains(set, last) ||
+        gtk_bitset_get_maximum(set) >= ioc_notebook_count(self->book))
+        return;
+    ioc_editor_cancel_jump(self);
+    ioc_editor_ensure(self, gtk_bitset_get_maximum(set));
+    select_set(self, set, anchor, last);
+    ioc_editor_refocus(self);
+}
+
+void ioc_editor_context(IocWindow *self, guint index)
+{
+    if (!card_at(self, index))
+        return;
+    ioc_editor_cancel_jump(self);
+    if (!gtk_bitset_contains(self->selection, index))
+        select_cells(self, index, index);
+    else if (index != self->selected)
+        select_set(self, self->selection, self->anchor, index);
+    focus_without_scroll(self, focus_target(self, index));
+}
+
+void ioc_editor_refocus(IocWindow *self)
+{
+    guint last = self->selected;
+    if (!card_at(self, last))
+        return;
+    GtkWidget *target = focus_target(self, last);
+    if (gtk_widget_get_width(target)) {
+        gtk_widget_grab_focus(target);
+    } else {
+        GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scroll));
+        if (focus_without_scroll(self, target) && (last || gtk_adjustment_get_value(adj) > 0))
+            defer_scroll(self, target, FALSE, 0);
+    }
+}
+
+void ioc_editor_focus(IocWindow *self, guint index)
+{
+    ioc_editor_select_range(self, index, index);
+}
+
+static IocWindow *locate(GtkWidget *card, guint *index)
+{
+    IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(card, IOC_TYPE_WINDOW));
+    if (!self || self->busy || !self->rows || !g_ptr_array_find(self->rows, card, index))
+        return NULL;
+    return self;
+}
+
+static void focus_enter(GtkEventControllerFocus *controller, GtkWidget *card)
+{
+    (void)controller;
+    guint index;
+    IocWindow *self = locate(card, &index);
+    if (!self)
+        return;
+    if (index != self->selected || pending_jump(self))
+        ioc_editor_cancel_jump(self);
+    if (index != self->selected)
+        select_cells(self, index, index);
+    ioc_cell_menu_focus(self, card);
+}
+
+
+static void show_markdown(GtkWidget *preview, IocCell *cell)
+{
+    ioc_markdown_show(GTK_BOX(preview), cell);
+    /* Limit the reading measure of paragraphs, not tables or attachments. */
+    for (GtkWidget *w = gtk_widget_get_first_child(preview); w; w = gtk_widget_get_next_sibling(w)) {
+        GtkWidget *label = GTK_IS_OVERLAY(w) ? gtk_overlay_get_child(GTK_OVERLAY(w)) : w;
+        if (GTK_IS_LABEL(label) && !gtk_widget_has_css_class(label, "markdown-code")) {
+            gtk_label_set_max_width_chars(GTK_LABEL(label), 96);
+            gtk_widget_set_halign(w, GTK_ALIGN_START);
+        }
+    }
+}
+
+static void markdown_mode(GtkWidget *card, IocCell *cell, gboolean render)
+{
+    GtkWidget *preview = preview_for(card);
+    GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
+    GtkButton *toggle = g_object_get_data(G_OBJECT(card), "markdown-toggle");
+    gtk_widget_set_visible(input, !render);
+    gtk_widget_set_visible(preview, render);
+    show_markdown(preview, render ? cell : NULL);
+    gtk_button_set_label(toggle, render ? "Edit" : "Preview");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(toggle), render ? "Edit Markdown (Enter)" : "Preview Markdown (Ctrl+Enter)");
+}
+
+static void toggle_markdown(GtkButton *button, GtkWidget *card)
+{
+    (void)button;
+    guint index;
+    IocWindow *self = locate(card, &index);
+    if (!self || self->reading)
+        return;
+    markdown_mode(card, ioc_notebook_cell(self->book, index), !gtk_widget_get_visible(preview_for(card)));
+    ioc_editor_focus(self, index);
+}
+
+void ioc_editor_preview(IocWindow *self)
+{
+    guint index = self->selected;
+    GtkWidget *card = card_at(self, index);
+    GtkWidget *preview = preview_for(card);
+    if (preview && !gtk_widget_get_visible(preview))
+        markdown_mode(card, ioc_notebook_cell(self->book, index), TRUE);
+    ioc_editor_focus(self, index);
+}
+
+static void toggle_cell(IocWindow *self, guint index, gboolean extend)
+{
+    g_autoptr(GtkBitset) set = gtk_bitset_copy(self->selection);
+    guint anchor = self->anchor, last = index;
+    if (extend) {
+        gtk_bitset_add_range_closed(set, MIN(anchor, index), MAX(anchor, index));
+    } else if (gtk_bitset_add(set, index)) {
+        anchor = index;
+    } else if (gtk_bitset_get_size(set) > 1) {
+        gtk_bitset_remove(set, index);
+        last = self->selected;
+        if (last == index) {
+            GtkBitsetIter iter;
+            if (!gtk_bitset_iter_init_at(&iter, set, index, &last))
+                last = gtk_bitset_get_maximum(set);
+        }
+        if (index == anchor)
+            anchor = last;
+    }
+    select_set(self, set, anchor, last);
+    focus_without_scroll(self, focus_target(self, last));
+}
+
+static void cell_clicked(GtkGestureClick *gesture, int presses, double x, double y, GtkWidget *card)
+{
+    (void)x;
+    (void)y;
+    guint index;
+    IocWindow *self = locate(card, &index);
+    if (!self)
+        return;
+    ioc_editor_cancel_jump(self);
+    GtkEventController *controller = GTK_EVENT_CONTROLLER(gesture);
+    GtkWidget *target = gtk_event_controller_get_widget(controller);
+    gboolean editor = target == ioc_editor_input(self, index);
+    GdkModifierType state = gtk_event_controller_get_current_event_state(controller);
+    gboolean extend = state & GDK_SHIFT_MASK;
+    if (state & GDK_CONTROL_MASK) {
+        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        toggle_cell(self, index, extend);
+        return;
+    }
+    /* Claim a cross-cell Shift+click before GtkTextView moves focus and
+     * resets the anchor. Within the active editor leave text selection alone. */
+    if (extend && (!editor || index != self->selected)) {
+        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        ioc_editor_select_range(self, self->anchor, index);
+    } else if (editor) {
+        if (!extend && index == self->selected && gtk_bitset_get_size(self->selection) > 1)
+            select_cells(self, index, index);
+    } else if (target == preview_for(card) && presses == 2) {
+        toggle_markdown(NULL, card);
+    } else {
+        ioc_editor_focus(self, index);
+    }
+}
+
+static void selection_changed(GtkTextBuffer *buffer, GParamSpec *property, GtkWidget *card)
+{
+    (void)buffer;
+    (void)property;
+    guint index;
+    IocWindow *self = locate(card, &index);
+    if (self && self->selected == index)
+        ioc_window_update(self);
+}
+
+static void source_changed(GtkTextBuffer *buffer, GtkWidget *card)
+{
+    IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(card, IOC_TYPE_WINDOW));
+    if (!self || !self->rows)
+        return;
+    ioc_editor_cancel_jump(self);
+    /* A paste already requested before a save may complete while the editor
+     * is insensitive. Replay it against the new baseline, not on the worker. */
+    if (self->busy) {
+        g_object_set_data(G_OBJECT(card), "pending-edit", GINT_TO_POINTER(1));
+        return;
+    }
+    guint index;
+    if (!g_ptr_array_find(self->rows, card, &index))
+        return;
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    g_autofree char *text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+    g_autoptr(GError) error = NULL;
+    IocCell *cell = ioc_notebook_cell(self->book, index);
+    GtkWidget *preview = preview_for(card);
+    /* For saved outputs we only know the source as opened, not what ran. */
+    if (ioc_cell_output_count(cell) && !g_object_get_data(G_OBJECT(card), "output-source"))
+        ioc_editor_result_source(card, cell, ioc_cell_source(cell)->str);
+    if (!ioc_cell_set_source(cell, text, -1, &error)) {
+        ioc_window_error(self, "Cannot Edit Cell", error->message);
+    } else {
+        self->last_edit = card;
+        if (preview && gtk_widget_get_visible(preview))
+            show_markdown(preview, cell);
+        else if (g_object_get_data(G_OBJECT(card), "output-source") && !ioc_execution_pending(self, card))
+            ioc_editor_status(card, "");
+    }
+    ioc_window_update(self);
+}
+
+void ioc_editor_flush(IocWindow *self)
+{
+    for (guint i = 0; i < self->rows->len; i++) {
+        GtkWidget *card = card_at(self, i);
+        if (g_object_steal_data(G_OBJECT(card), "pending-edit")) {
+            GtkTextView *input = GTK_TEXT_VIEW(ioc_editor_input(self, i));
+            source_changed(gtk_text_view_get_buffer(input), card);
+        }
+    }
+}
+
+static void apply_scheme(AdwStyleManager *manager, GParamSpec *property, GtkSourceBuffer *buffer)
+{
+    (void)property;
+    const char *id = adw_style_manager_get_dark(manager) ? "Adwaita-dark" : "Adwaita";
+    GtkSourceStyleSchemeManager *schemes = gtk_source_style_scheme_manager_get_default();
+    gtk_source_buffer_set_style_scheme(buffer, gtk_source_style_scheme_manager_get_scheme(schemes, id));
+}
+
+static GtkSourceLanguage *language(IocNotebook *book, const char *kind)
+{
+    const char *name = NULL;
+    if (g_str_equal(kind, "markdown"))
+        name = "markdown";
+    else if (g_str_equal(kind, "code"))
+        name = ioc_notebook_language(book);
+    if (!name)
+        return NULL;
+    g_autofree char *id = g_ascii_strdown(name, -1);
+    return gtk_source_language_manager_get_language(gtk_source_language_manager_get_default(),
+                                                   g_str_equal(id, "python") ? "python3" : id);
+}
+
+void ioc_editor_line_numbers(IocWindow *self, gboolean enabled)
+{
+    g_object_set_data(G_OBJECT(self), "iocaste-line-numbers", GINT_TO_POINTER(enabled));
+    for (guint i = 0; i < self->rows->len; i++) {
+        GtkWidget *input = ioc_editor_input(self, i);
+        if (GTK_SOURCE_IS_VIEW(input) && g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, i)), "code"))
+            gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(input), enabled);
+    }
+}
+
+void ioc_editor_highlight(IocWindow *self)
+{
+    GtkSourceLanguage *syntax = language(self->book, "code");
+    for (guint i = 0; i < self->rows->len; i++) {
+        GtkWidget *input = ioc_editor_input(self, i);
+        if (GTK_SOURCE_IS_VIEW(input) && g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, i)), "code")) {
+            GtkTextBuffer *text = gtk_text_view_get_buffer(GTK_TEXT_VIEW(input));
+            gtk_source_buffer_set_language(GTK_SOURCE_BUFFER(text), syntax);
+        }
+    }
+}
+
+
+/* Capture before GtkTextView can turn Shift+Enter into a literal newline. */
+static gboolean editor_key(GtkEventControllerKey *key, guint keyval, guint keycode,
+                           GdkModifierType state, gpointer data)
+{
+    (void)keycode;
+    GtkWidget *input = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(key));
+    state &= gtk_accelerator_get_default_mod_mask();
+    if (GPOINTER_TO_INT(data) && ioc_assist_key(input, keyval, state))
+        return TRUE;
+    /* GtkSourceView can consume Alt+arrows as line moves. Even at a cell
+     * boundary the notebook shortcut must not modify the buffer instead. */
+    if ((keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) && (state & GDK_ALT_MASK)) {
+        gboolean up = keyval == GDK_KEY_Up;
+        const char *action = NULL;
+        if (state == GDK_ALT_MASK)
+            action = up ? "win.previous" : "win.next";
+        else if (state == (GDK_ALT_MASK | GDK_SHIFT_MASK))
+            action = up ? "win.extend-up" : "win.extend-down";
+        else if (state == (GDK_ALT_MASK | GDK_CONTROL_MASK))
+            action = up ? "win.move-up" : "win.move-down";
+        if (action) {
+            gtk_widget_activate_action(input, action, NULL);
+            return TRUE;
+        }
+    }
+    if (keyval == GDK_KEY_Escape && !state) {
+        IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(input, IOC_TYPE_WINDOW));
+        if (self && gtk_bitset_get_size(self->selection) > 1) {
+            ioc_editor_focus(self, self->selected);
+            return TRUE;
+        }
+    }
+    if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter)
+        return FALSE;
+    if (!state && GTK_IS_BOX(input)) {
+        GtkWidget *focus = gtk_root_get_focus(gtk_widget_get_root(input));
+        if (GTK_IS_LABEL(focus) && gtk_label_get_current_uri(GTK_LABEL(focus)))
+            return FALSE;
+        toggle_markdown(NULL, gtk_widget_get_parent(input));
+        return TRUE;
+    }
+    if (state != GDK_CONTROL_MASK && state != GDK_SHIFT_MASK && state != GDK_ALT_MASK)
+        return FALSE;
+    const char *action = state == GDK_CONTROL_MASK ? "win.run" : state == GDK_ALT_MASK ? "win.run-insert" : "win.run-next";
+    gtk_widget_activate_action(input, action, NULL);
+    return TRUE;
+}
+
+static void add_editor_keys(GtkWidget *widget, gboolean code)
+{
+    GtkEventController *key = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
+    g_signal_connect(key, "key-pressed", G_CALLBACK(editor_key), GINT_TO_POINTER(code));
+    gtk_event_controller_set_name(key, "iocaste-editor");
+    gtk_widget_add_controller(widget, key);
+}
+
+static GtkWidget *make_input(IocNotebook *book, IocCell *cell, GtkWidget *card)
+{
+    const GString *source = ioc_cell_source(cell);
+    const char *kind = ioc_cell_kind(cell);
+    if (!source || source->len > G_MAXINT || memchr(source->str, '\0', source->len)) {
+        const char *reason = !source ? "Unknown cell type" : "Source cannot be displayed safely";
+        g_autofree char *message = g_strdup_printf("%s. Preserved read-only.", reason);
+        GtkWidget *label = gtk_label_new(message);
+        gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        gtk_widget_add_css_class(label, "read-only");
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        /* GtkLabel only accepts keyboard focus for selectable text or links. */
+        gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+        return label;
+    }
+
+    g_autoptr(GtkSourceBuffer) buffer = gtk_source_buffer_new(NULL);
+    GtkTextBuffer *text = GTK_TEXT_BUFFER(buffer);
+    gtk_source_buffer_set_implicit_trailing_newline(buffer, FALSE);
+    gtk_source_buffer_set_language(buffer, language(book, kind));
+    AdwStyleManager *style = adw_style_manager_get_default();
+    apply_scheme(style, NULL, buffer);
+    g_signal_connect_object(style, "notify::dark", G_CALLBACK(apply_scheme), buffer, 0);
+    gtk_text_buffer_set_text(text, source->str, (int)source->len);
+    GtkTextIter start;
+    gtk_text_buffer_get_start_iter(text, &start);
+    gtk_text_buffer_place_cursor(text, &start);
+
+    GtkWidget *input = gtk_source_view_new_with_buffer(buffer);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(input), ioc_cell_editable(cell));
+    gboolean code = g_str_equal(kind, "code");
+    add_editor_keys(input, code);
+    GtkSourceView *view = GTK_SOURCE_VIEW(input);
+    gtk_source_view_set_auto_indent(view, code);
+    gtk_source_view_set_tab_width(view, 4);
+    gtk_source_view_set_insert_spaces_instead_of_tabs(view, TRUE);
+    gtk_source_view_set_indent_on_tab(view, code);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(view), 12);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(view), 12);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(view), 9);
+    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(view), 9);
+    /* A platform input method can retain the text buffer after its card is gone. */
+    g_signal_connect_object(text, "changed", G_CALLBACK(source_changed), card, 0);
+    if (code)
+        g_signal_connect_object(text, "notify::has-selection", G_CALLBACK(selection_changed), card, 0);
+    return input;
+}
+
+static void select_on_click(GtkWidget *widget, GtkWidget *card)
+{
+    GtkGesture *click = gtk_gesture_click_new();
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+    g_signal_connect_object(click, "pressed", G_CALLBACK(cell_clicked), card, 0);
+    gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
+}
+
+static GtkWidget *rail_row(GtkWidget *card, GtkWidget *content, const char *style, const char *key)
+{
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(row, style);
+    GtkWidget *rail = gtk_label_new(NULL);
+    gtk_widget_add_css_class(rail, "cell-rail");
+    gtk_widget_add_css_class(rail, key);
+
+    gtk_label_set_yalign(GTK_LABEL(rail), 0);
+    select_on_click(rail, card);
+    g_object_set_data(G_OBJECT(card), key, rail);
+    gtk_box_append(GTK_BOX(row), rail);
+    gtk_widget_set_hexpand(content, TRUE);
+    gtk_box_append(GTK_BOX(row), content);
+    gtk_box_append(GTK_BOX(card), row);
+    return row;
+}
+
+/* An execution count identifies a run. The number of output records is
+ * descriptive only and can change without a new execution. */
+void ioc_editor_update_prompt(GtkWidget *card, IocCell *cell)
+{
+    GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
+    GtkLabel *prompt = g_object_get_data(G_OBJECT(card), "prompt");
+    GtkLabel *status = g_object_get_data(G_OBJECT(card), "status");
+    GtkLabel *in = g_object_get_data(G_OBJECT(card), "input-rail");
+    GtkLabel *out = g_object_get_data(G_OBJECT(card), "output-rail");
+    guint64 count = 0;
+    gboolean counted = ioc_cell_execution_count(cell, &count);
+    guint n = ioc_cell_output_count(cell);
+    const char *state = gtk_label_get_text(status);
+    gboolean stacked = count > 999;
+    /* The fixed gutter carries activity; keep its text for accessibility
+     * without shifting every cell vertically when a batch is queued. */
+    gboolean transient = g_object_get_data(G_OBJECT(card), "cell-indicator") &&
+                         (g_str_equal(state, "Queued") || g_str_equal(state, "Running…"));
+    gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(prompt)), stacked || (*state && !transient));
+    gtk_widget_set_visible(GTK_WIDGET(prompt), stacked);
+    gtk_widget_set_visible(GTK_WIDGET(in), !stacked);
+
+    g_autofree char *number = counted ? g_strdup_printf("[%" G_GUINT64_FORMAT "]", count) : NULL;
+    gtk_label_set_text(in, number ? number : "[ ]");
+    gtk_label_set_text(prompt, number ? number : "[ ]");
+    gtk_label_set_text(out, "↳");
+    g_autofree char *execution = counted ? g_strdup_printf("Execution %" G_GUINT64_FORMAT, count) : NULL;
+    g_autofree char *summary = g_strdup_printf("%u output%s", n, n == 1 ? "" : "s");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(in), execution ? execution : "No execution count");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(out), summary);
+    g_autofree char *description = g_strdup_printf("%s, %s%s%s", execution ? execution : "No execution count",
+                                                   summary, *state ? ", " : "", state);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(card), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description, -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(input), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description, -1);
+}
+
+static void prompt_changed(GtkLabel *label, GParamSpec *property, GtkWidget *card)
+{
+    (void)property;
+    guint index;
+    IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(card, IOC_TYPE_WINDOW));
+    if (!self || !self->rows || !g_ptr_array_find(self->rows, card, &index))
+        return;
+    ioc_editor_update_prompt(card, ioc_notebook_cell(self->book, index));
+    /* Don't read out the whole queue or announce individual stream updates. */
+    const char *state = gtk_label_get_text(label);
+    if (self->selected == index && *state) {
+        g_autofree char *message = g_strdup_printf("Cell %u: %s", index + 1, state);
+        gtk_accessible_announce(GTK_ACCESSIBLE(card), message, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_MEDIUM);
+    }
+}
+
+void ioc_editor_result_source(GtkWidget *card, IocCell *cell, const char *source)
+{
+    g_object_set_data_full(G_OBJECT(card), "output-source",
+                           ioc_cell_output_count(cell) ? g_strdup(source) : NULL, g_free);
+}
+
+void ioc_editor_status(GtkWidget *card, const char *status)
+{
+    GtkLabel *label = g_object_get_data(G_OBJECT(card), "status");
+    const char *source = g_object_get_data(G_OBJECT(card), "output-source");
+    if (!*status && source) {
+        IocWindow *self = IOC_WINDOW(gtk_widget_get_ancestor(card, IOC_TYPE_WINDOW));
+        guint index;
+        if (self && self->rows && g_ptr_array_find(self->rows, card, &index) &&
+            !g_str_equal(source, ioc_cell_source(ioc_notebook_cell(self->book, index))->str))
+            status = "Output from earlier source";
+    }
+    if (g_strcmp0(gtk_label_get_text(label), status))
+        gtk_label_set_text(label, status);
+}
+
+static void outputs_changed(GtkWidget *output, GParamSpec *property, GtkWidget *card)
+{
+    (void)property;
+    GtkWidget *button = g_object_get_data(G_OBJECT(card), "show-outputs");
+    gboolean visible = gtk_widget_get_visible(output);
+    gtk_widget_set_visible(gtk_widget_get_parent(output), visible && !button);
+    if (button)
+        gtk_widget_set_visible(button, visible);
+}
+
+static void reveal_row(GtkWidget *card, gboolean outputs)
+{
+    GtkWidget *button = g_object_steal_data(G_OBJECT(card), outputs ? "show-outputs" : "show-source");
+    if (!button)
+        return;
+    if (outputs)
+        outputs_changed(g_object_get_data(G_OBJECT(card), "output"), NULL, card);
+    else
+        gtk_widget_set_visible(g_object_get_data(G_OBJECT(card), "input"), TRUE);
+    gtk_box_remove(GTK_BOX(gtk_widget_get_parent(button)), button);
+}
+
+static void show_part(IocWindow *self, guint index, gboolean outputs)
+{
+    ioc_editor_ensure(self, index);
+    GtkWidget *card = card_at(self, index);
+    reveal_row(card, outputs);
+    GtkWidget *preview = preview_for(card);
+    if (!outputs && preview && gtk_widget_get_visible(preview))
+        markdown_mode(card, ioc_notebook_cell(self->book, index), FALSE);
+}
+
+void ioc_editor_show_source(IocWindow *self, guint index)
+{
+    show_part(self, index, FALSE);
+    ioc_editor_focus(self, index);
+}
+
+void ioc_editor_show_outputs(IocWindow *self, guint index)
+{
+    show_part(self, index, TRUE);
+    ioc_editor_focus(self, index);
+}
+
+void ioc_editor_reveal_match(IocWindow *self, guint index, gboolean outputs, gboolean focus)
+{
+    show_part(self, index, outputs);
+    select_cells(self, index, index);
+    if (focus)
+        focus_without_scroll(self, focus_target(self, index));
+}
+
+static void show_clicked(GtkWidget *button, GtkWidget *card)
+{
+    guint index;
+    IocWindow *self = locate(card, &index);
+    if (self && button == g_object_get_data(G_OBJECT(card), "show-source"))
+        ioc_editor_show_source(self, index);
+    else if (self && button == g_object_get_data(G_OBJECT(card), "show-outputs"))
+        ioc_editor_show_outputs(self, index);
+}
+
+/* Notebook metadata supplies an initial view, not a persistent UI toggle. */
+static void hide_part(GtkWidget *card, GtkWidget *part, gboolean outputs)
+{
+    GtkWidget *button = gtk_button_new_with_label(outputs ? "Show Outputs" : "Show Source");
+    gtk_widget_set_halign(button, GTK_ALIGN_START);
+    gtk_widget_add_css_class(button, "flat");
+    g_object_set_data(G_OBJECT(card), outputs ? "show-outputs" : "show-source", button);
+    g_signal_connect_object(button, "clicked", G_CALLBACK(show_clicked), card, 0);
+    gtk_box_insert_child_after(GTK_BOX(gtk_widget_get_parent(part)), button, part);
+    gtk_widget_set_visible(part, FALSE);
+}
+
+static void name_cells(IocWindow *self, guint first, guint end);
+
+void ioc_editor_toggle_outputs(IocWindow *self)
+{
+    guint index = self->selected;
+    GtkWidget *card = card_at(self, index);
+    GtkWidget *output = card ? g_object_get_data(G_OBJECT(card), "output") : NULL;
+    if (!output || !gtk_widget_get_visible(output))
+        return;
+    if (g_object_get_data(G_OBJECT(card), "show-outputs")) {
+        ioc_editor_show_outputs(self, index);
+        return;
+    }
+    hide_part(card, gtk_widget_get_parent(output), TRUE);
+    name_cells(self, index, index + 1);
+    ioc_editor_focus(self, index);
+}
+
+void ioc_editor_toggle_source(IocWindow *self)
+{
+    guint index = self->selected;
+    GtkWidget *card = card_at(self, index);
+    if (!card || !self->reading)
+        return;
+    GtkWidget *input = ioc_editor_input(self, index);
+    if (!gtk_widget_get_visible(input)) {
+        ioc_editor_show_source(self, index);
+        return;
+    }
+    if (preview_for(card))
+        markdown_mode(card, ioc_notebook_cell(self->book, index), TRUE);
+    else
+        hide_part(card, input, FALSE);
+    name_cells(self, index, index + 1);
+    ioc_editor_focus(self, index);
+}
+
+static void add_code(GtkWidget *card, GtkWidget *input, IocCell *cell)
+{
+    GtkBox *state = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    gtk_widget_add_css_class(GTK_WIDGET(state), "cell-state");
+    select_on_click(GTK_WIDGET(state), card);
+    GtkWidget *prompt = gtk_label_new(NULL);
+    GtkWidget *status = gtk_label_new(NULL);
+    gtk_label_set_wrap(GTK_LABEL(prompt), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(prompt), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_wrap(GTK_LABEL(status), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(status), PANGO_WRAP_WORD_CHAR);
+    gtk_widget_add_css_class(status, "heading");
+    g_object_set_data(G_OBJECT(card), "prompt", prompt);
+    g_object_set_data(G_OBJECT(card), "status", status);
+    gtk_box_append(state, prompt);
+    gtk_box_append(state, status);
+    gtk_box_append(GTK_BOX(card), GTK_WIDGET(state));
+    GtkWidget *source = rail_row(card, input, "source-row", "input-rail");
+    ioc_execution_add_indicator(card, source);
+
+    /* Reserve the same slot container for both restored and live results.
+     * Only results.c changes its children and visibility. */
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    g_object_set(box, "accessible-role", GTK_ACCESSIBLE_ROLE_GROUP, NULL);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(box), GTK_ACCESSIBLE_PROPERTY_LABEL, "Cell results", -1);
+    gtk_widget_add_css_class(box, "output");
+    g_object_set_data(G_OBJECT(card), "output", box);
+    GtkWidget *row = rail_row(card, box, "result-row", "output-rail");
+    if (ioc_cell_outputs_hidden(cell))
+        hide_part(card, row, TRUE);
+    g_signal_connect_object(box, "notify::visible", G_CALLBACK(outputs_changed), card, 0);
+    ioc_results_show(card, cell, NULL);
+    outputs_changed(box, NULL, card);
+
+    g_signal_connect_object(status, "notify::label", G_CALLBACK(prompt_changed), card, 0);
+}
+
+static void release_input(gpointer data)
+{
+    /* GTK 4.24 + IBus 1.5.35 can keep the text view and its IM context
+     * alive through each other. Only detach when the owning card is gone. */
+    if (GTK_IS_TEXT_VIEW(data) && !gtk_widget_get_parent(data))
+        g_object_set(data, "im-module", "gtk-im-context-none", NULL);
+    g_object_unref(data);
+}
+
+static void add_markdown(GtkWidget *card, IocCell *cell, gboolean inserted)
+{
+    /* Only the selected cell lends its button to the window toolbar. */
+    GtkWidget *toggle = gtk_button_new();
+    g_signal_connect_object(toggle, "clicked", G_CALLBACK(toggle_markdown), card, 0);
+    g_object_set_data_full(G_OBJECT(card), "markdown-toggle", g_object_ref_sink(toggle), g_object_unref);
+
+    GtkWidget *preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    g_object_set(preview, "accessible-role", GTK_ACCESSIBLE_ROLE_GROUP, NULL);
+    gtk_widget_add_css_class(preview, "markdown-preview");
+    gtk_widget_set_focusable(preview, TRUE);
+
+    add_editor_keys(preview, FALSE);
+    select_on_click(preview, card);
+    gtk_box_append(GTK_BOX(card), preview);
+    g_object_set_data(G_OBJECT(card), "markdown-preview", preview);
+    markdown_mode(card, cell, !inserted);
+}
+
+static void name_cells(IocWindow *self, guint first, guint end)
+{
+    guint total = ioc_notebook_count(self->book);
+    for (guint i = first; i < end; i++) {
+        GtkWidget *card = card_at(self, i);
+        GtkWidget *input = ioc_editor_input(self, i);
+        GtkWidget *preview = preview_for(card);
+        const char *kind = ioc_cell_kind(ioc_notebook_cell(self->book, i));
+        const char *type = g_str_equal(kind, "code") ? "Code" : g_str_equal(kind, "markdown") ? "Markdown" :
+                           g_str_equal(kind, "raw") ? "Raw" : "Unknown";
+        g_autofree char *name = g_strdup_printf("%s cell %u of %u%s", type, i + 1, total,
+                                               GTK_IS_TEXT_VIEW(input) && gtk_text_view_get_editable(GTK_TEXT_VIEW(input))
+                                                   ? "" : ", read-only");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(card), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(input), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+        GtkWidget *source = g_object_get_data(G_OBJECT(card), "show-source");
+        GtkWidget *outputs = g_object_get_data(G_OBJECT(card), "show-outputs");
+        if (source)
+            gtk_accessible_update_property(GTK_ACCESSIBLE(source), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, name, -1);
+        if (outputs)
+            gtk_accessible_update_property(GTK_ACCESSIBLE(outputs), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, name, -1);
+        if (preview) {
+            g_autofree char *label = g_strconcat(name, ", preview", NULL);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(preview), GTK_ACCESSIBLE_PROPERTY_LABEL, label,
+                                           GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, self->reading ? "Markdown preview" :
+                                           ioc_cell_editable(ioc_notebook_cell(self->book, i)) ? "Press Enter to edit Markdown" :
+                                           "Press Enter to view Markdown source", -1);
+        }
+    }
+}
+
+/* Only presentation flags are saved. Keep the same editors, their undo
+ * histories, output widgets and any in-flight execution throughout. */
+static void reading_row(IocWindow *self, guint index)
+{
+    enum { EDITING = 1, SOURCE_HIDDEN = 2, OUTPUTS_HIDDEN = 4 };
+    GtkWidget *card = card_at(self, index);
+    IocCell *cell = ioc_notebook_cell(self->book, index);
+    GtkWidget *input = ioc_editor_input(self, index);
+    GtkWidget *preview = preview_for(card);
+    GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
+    gboolean source_hidden = g_object_get_data(G_OBJECT(card), "show-source") != NULL;
+    gboolean outputs_hidden = g_object_get_data(G_OBJECT(card), "show-outputs") != NULL;
+    ioc_execution_indicator_reading(card, self->reading);
+    if (GTK_IS_TEXT_VIEW(input)) {
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(input), !self->reading && ioc_cell_editable(cell));
+        gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(input), !self->reading);
+    }
+    if (self->reading) {
+        guint flags = (source_hidden ? SOURCE_HIDDEN : 0) | (outputs_hidden ? OUTPUTS_HIDDEN : 0);
+        if (preview && !gtk_widget_get_visible(preview)) {
+            flags |= EDITING;
+            markdown_mode(card, cell, TRUE);
+        } else if (!source_hidden && !outputs_hidden && output && gtk_widget_get_visible(output)) {
+            hide_part(card, input, FALSE);
+        }
+        g_object_set_data(G_OBJECT(card), "reading-state", GUINT_TO_POINTER(flags));
+    } else {
+        guint flags = GPOINTER_TO_UINT(g_object_steal_data(G_OBJECT(card), "reading-state"));
+        if (preview) {
+            gboolean render = !(flags & EDITING);
+            if (gtk_widget_get_visible(preview) != render)
+                markdown_mode(card, cell, render);
+        } else if (!(flags & SOURCE_HIDDEN)) {
+            reveal_row(card, FALSE);
+        } else if (!source_hidden) {
+            hide_part(card, input, FALSE);
+        }
+        if ((flags & OUTPUTS_HIDDEN) && !outputs_hidden) {
+            hide_part(card, gtk_widget_get_parent(output), TRUE);
+            outputs_changed(output, NULL, card);
+        } else if (!(flags & OUTPUTS_HIDDEN) && outputs_hidden) {
+            reveal_row(card, TRUE);
+        }
+    }
+}
+
+void ioc_editor_reading(IocWindow *self, gboolean reading)
+{
+    ioc_assist_dismiss(self);
+    ioc_editor_cancel_jump(self);
+    /* The user may have scrolled well past the keyboard selection. Anchor
+     * the visible page, rather than jumping back to a distant editor. */
+    for (guint i = 0; i < self->rows->len; i++) {
+        GtkWidget *card = card_at(self, i);
+        graphene_rect_t bounds;
+        if (gtk_widget_get_mapped(card) && gtk_widget_compute_bounds(card, self->scroll, &bounds) &&
+            bounds.origin.y + bounds.size.height > 0 && bounds.origin.y < gtk_widget_get_height(self->scroll)) {
+            defer_scroll(self, card, TRUE, bounds.origin.y);
+            break;
+        }
+    }
+    GtkViewport *view = GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
+    gtk_viewport_set_scroll_to_focus(view, FALSE);
+    self->reading = reading;
+    ioc_quick_bar_layout(self);
+    for (guint i = 0; i < self->rows->len; i++)
+        reading_row(self, i);
+    name_cells(self, 0, self->rows->len);
+    ioc_window_update(self);
+    if (self->rows->len)
+        gtk_widget_grab_focus(focus_target(self, self->selected));
+    else
+        gtk_widget_child_focus(self->toolbar, GTK_DIR_TAB_FORWARD);
+    gtk_viewport_set_scroll_to_focus(view, TRUE);
+}
+
+static void build_row(IocWindow *self, guint index, gboolean inserted)
+{
+    IocCell *cell = ioc_notebook_cell(self->book, index);
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    g_object_set(card, "accessible-role", GTK_ACCESSIBLE_ROLE_GROUP, NULL);
+    gtk_widget_add_css_class(card, "notebook-cell");
+    gtk_widget_set_overflow(card, GTK_OVERFLOW_HIDDEN);
+    GtkWidget *input = make_input(self->book, cell, card);
+    select_on_click(input, card);
+    gtk_widget_add_css_class(input, "cell-input");
+    g_object_set_data_full(G_OBJECT(card), "input", g_object_ref(input), release_input);
+    const char *kind = ioc_cell_kind(cell);
+    if (g_str_equal(kind, "markdown") && GTK_IS_TEXT_VIEW(input)) {
+        gtk_box_append(GTK_BOX(card), input);
+        add_markdown(card, cell, inserted);
+    } else {
+        gtk_widget_add_css_class(card, "card");
+        if (g_str_equal(kind, "code")) {
+            if (GTK_SOURCE_IS_VIEW(input) && g_object_get_data(G_OBJECT(self), "iocaste-line-numbers"))
+                gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(input), TRUE);
+            add_code(card, input, cell);
+        } else {
+            rail_row(card, input, "source-row", "input-rail");
+            GtkLabel *rail = g_object_get_data(G_OBJECT(card), "input-rail");
+            gtk_label_set_text(rail, g_str_equal(kind, "raw") ? "Raw" : g_str_equal(kind, "markdown") ? "MD" : "?");
+        }
+    }
+
+    if (!preview_for(card) && ioc_cell_source_hidden(cell))
+        hide_part(card, input, FALSE);
+
+    GtkEventController *focus = gtk_event_controller_focus_new();
+    g_signal_connect_object(focus, "enter", G_CALLBACK(focus_enter), card, 0);
+    gtk_widget_add_controller(card, focus);
+    GtkWidget *previous = index ? card_at(self, index - 1) : NULL;
+    g_ptr_array_insert(self->rows, index, card);
+    if (self->reading)
+        reading_row(self, index);
+    name_cells(self, index, index + 1);
+    gtk_box_insert_child_after(self->column, card, previous);
+    ioc_cell_menu_attach(self, card);
+}
+
+/* Use idle priority, not frame ticks: compositors may throttle even a mapped
+ * window. Edits to the visible prefix shift the unbuilt cells with it. */
+static void build_batch(IocWindow *self, guint end)
+{
+    gint64 until = g_get_monotonic_time() + 4000;
+    for (guint i = 0; i < 8 && self->rows->len < end; i++) {
+        build_row(self, self->rows->len, FALSE);
+        if (g_get_monotonic_time() >= until || g_source_is_destroyed(g_main_current_source()))
+            break;
+    }
+}
+
+static gboolean build_more(gpointer data)
+{
+    IocWindow *self = data;
+    if (self->busy)
+        return G_SOURCE_CONTINUE;
+    guint count = ioc_notebook_count(self->book);
+    build_batch(self, count);
+    if (g_source_is_destroyed(g_main_current_source()))
+        return G_SOURCE_REMOVE;
+    if (self->rows->len == count)
+        self->build_source = 0;
+    ioc_window_update(self);
+    return self->build_source ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static void schedule_build(IocWindow *self)
+{
+    self->build_source = g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, 8, build_more, self, NULL);
+}
+
+static gboolean jump_valid(IocWindow *self, const Jump *jump)
+{
+    return !self->busy && !self->closing && !self->picker && jump->book == self->book &&
+           jump->revision == ioc_notebook_revision(self->book) &&
+           jump->cell == ioc_notebook_cell(self->book, jump->index) &&
+           !adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self));
+}
+
+/* Keep a single builder. Skip the inter-batch delay on the way to a user
+ * destination, but still yield to input, layout and paint between batches. */
+static gboolean build_to_jump(gpointer data)
+{
+    IocWindow *self = data;
+    Jump *jump = pending_jump(self);
+    if (jump && jump_valid(self, jump)) {
+        build_batch(self, jump->index + 1);
+        /* GTK signals during construction may have superseded this request. */
+        if (g_source_is_destroyed(g_main_current_source()))
+            return G_SOURCE_REMOVE;
+        jump = pending_jump(self);
+    }
+    if (jump && !jump_valid(self, jump)) {
+        ioc_editor_cancel_jump(self);
+        jump = NULL;
+    }
+    if (jump && self->rows->len <= jump->index) {
+        ioc_window_update(self);
+        return G_SOURCE_CONTINUE;
+    }
+    self->build_source = 0;
+    if (self->rows->len < ioc_notebook_count(self->book))
+        schedule_build(self);
+    g_autofree Jump *arrived = g_object_steal_data(G_OBJECT(self), "iocaste-jump");
+    if (arrived)
+        arrived->ready(self, arrived->index);
+    else if (!self->busy)
+        ioc_window_update(self);
+    return G_SOURCE_REMOVE;
+}
+
+gboolean ioc_editor_defer_jump(IocWindow *self, guint index, IocJumpReady ready)
+{
+    ioc_editor_cancel_jump(self);
+    /* Keep nearby moves synchronous, even with the background builder stopped. */
+    if (index < self->rows->len || index - self->rows->len < 4)
+        return FALSE;
+    Jump *jump = g_new(Jump, 1);
+    *jump = (Jump){self->book, ioc_notebook_cell(self->book, index),
+                   ioc_notebook_revision(self->book), index, ready};
+    g_object_set_data_full(G_OBJECT(self), "iocaste-jump", jump, g_free);
+    g_clear_handle_id(&self->build_source, g_source_remove);
+    self->build_source = g_idle_add(build_to_jump, self);
+    return TRUE;
+}
+
+static void jump_ready(IocWindow *self, guint index)
+{
+    ioc_editor_ensure(self, index);
+    select_cells(self, index, index);
+    /* An already allocated editor may still be offscreen, even focused, or
+     * have stale coordinates just after revealing a folded ancestor. */
+    GtkWidget *target = focus_target(self, index);
+    if (focus_without_scroll(self, target))
+        defer_scroll(self, target, FALSE, 0);
+}
+
+void ioc_editor_jump(IocWindow *self, guint index)
+{
+    if (!self->book || self->busy || self->closing || self->picker || !ioc_notebook_cell(self->book, index))
+        return;
+    if (!ioc_editor_defer_jump(self, index, jump_ready))
+        jump_ready(self, index);
+}
+
+void ioc_editor_stop(IocWindow *self)
+{
+    ioc_editor_cancel_jump(self);
+    ioc_assist_dismiss(self);
+    g_clear_handle_id(&self->build_source, g_source_remove);
+}
+
+void ioc_editor_reset(IocWindow *self, IocNotebook *book)
+{
+    g_return_if_fail(self->phase == IOC_OFF);
+    ioc_editor_stop(self);
+    ioc_quick_bar_clear(self);
+    clear_selection(self);
+    ioc_find_reset(self);
+    ioc_outline_reset(self);
+    ioc_structure_reset(self);
+    self->visited = self->last_edit = NULL;
+    g_queue_clear(&self->back);
+    gtk_window_set_focus(GTK_WINDOW(self), NULL);
+    while (self->rows->len) {
+        GtkWidget *card = g_ptr_array_steal_index(self->rows, self->rows->len - 1);
+        gtk_box_remove(self->column, card);
+    }
+    ioc_notebook_free(self->book);
+    self->book = book;
+    self->recovered = FALSE;
+    guint count = ioc_notebook_count(book);
+    if (count)
+        build_row(self, 0, FALSE);
+    if (count > 1)
+        schedule_build(self);
+    ioc_editor_focus(self, 0);
+}
+
+void ioc_editor_ensure(IocWindow *self, guint index)
+{
+    guint count = ioc_notebook_count(self->book);
+    while (self->rows->len <= index && self->rows->len < count)
+        build_row(self, self->rows->len, FALSE);
+    if (self->rows->len == count && !pending_jump(self))
+        g_clear_handle_id(&self->build_source, g_source_remove);
+}
+
+void ioc_editor_splice(IocWindow *self, guint first, guint remove, guint insert, gboolean edit)
+{
+    ioc_editor_cancel_jump(self);
+    ioc_assist_dismiss(self);
+    ioc_quick_bar_clear(self);
+    clear_selection(self);
+    for (guint i = remove; i; i--) {
+        GtkWidget *card = g_ptr_array_steal_index(self->rows, first + i - 1);
+        if (self->last_edit == card)
+            self->last_edit = NULL;
+        if (self->visited == card)
+            self->visited = NULL;
+        g_queue_remove(&self->back, card);
+        ioc_execution_forget(self, card);
+        gtk_box_remove(self->column, card);
+    }
+    for (guint i = 0; i < insert; i++)
+        build_row(self, first + i, edit);
+    name_cells(self, 0, self->rows->len);
+}
+
+void ioc_editor_reorder(IocWindow *self, guint from, guint to)
+{
+    ioc_editor_cancel_jump(self);
+    ioc_quick_bar_clear(self);
+    clear_selection(self);
+    GtkWidget *card = g_ptr_array_steal_index(self->rows, from);
+    g_ptr_array_insert(self->rows, to, card);
+    gtk_box_reorder_child_after(self->column, card, to ? card_at(self, to - 1) : NULL);
+    name_cells(self, MIN(from, to), MAX(from, to) + 1);
+}
+
+void ioc_editor_advance(IocWindow *self)
+{
+    guint next = ioc_outline_neighbor(self, self->selected, FALSE);
+    if (next != G_MAXUINT) {
+        ioc_editor_focus(self, next);
+    } else {
+        ioc_editor_focus(self, ioc_notebook_count(self->book) - 1);
+        gtk_widget_activate_action(GTK_WIDGET(self), "win.insert", "s", "code");
+    }
+}

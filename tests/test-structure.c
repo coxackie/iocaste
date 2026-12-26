@@ -1,0 +1,981 @@
+/* Offline: python3 -B tests/broadway.py build/test-structure */
+#include "window.h"
+
+#include <glib/gstdio.h>
+#include <string.h>
+
+static GtkApplication *app;
+
+#define WAIT_UNTIL(condition) G_STMT_START { \
+    gint64 deadline = g_get_monotonic_time() + 8 * G_TIME_SPAN_SECOND; \
+    while (!(condition)) { \
+        if (g_get_monotonic_time() >= deadline) \
+            g_error("Timed out waiting for %s", #condition); \
+        if (!g_main_context_iteration(NULL, FALSE)) \
+            g_usleep(500); \
+    } \
+} G_STMT_END
+
+static const char sample[] =
+    "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+    "{\"id\":\"a\",\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"# Notes\"},"
+    "{\"id\":\"b\",\"cell_type\":\"code\",\"metadata\":{},\"source\":\"first()\",\"outputs\":[],\"execution_count\":null},"
+    "{\"id\":\"c\",\"cell_type\":\"code\",\"metadata\":{},\"source\":\"a🌍β\",\"execution_count\":7,"
+    "\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"saved\\n\"}]},"
+    "{\"id\":\"d\",\"cell_type\":\"code\",\"metadata\":{},\"source\":\"last()\",\"outputs\":[],\"execution_count\":null},"
+    "{\"id\":\"e\",\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"end\"}]}";
+
+static AdwDialog *dialog(IocWindow *w)
+{
+    return adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
+}
+
+static gboolean enabled(IocWindow *w, const char *name)
+{
+    if (!g_action_group_has_action(G_ACTION_GROUP(w), name))
+        g_error("Missing win.%s", name);
+    return g_action_group_get_action_enabled(G_ACTION_GROUP(w), name);
+}
+
+static IocWindow *open_book(const char *json)
+{
+    IocNotebook *book = ioc_notebook_parse(json, strlen(json), NULL);
+    g_assert_nonnull(book);
+    IocWindow *w = ioc_window_new(app, NULL);
+    WAIT_UNTIL(gtk_widget_get_mapped(GTK_WIDGET(w)) && !w->busy);
+    ioc_editor_reset(w, book);
+    WAIT_UNTIL(!w->build_source);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_null(dialog(w));
+    return w;
+}
+
+static void action(IocWindow *w, const char *name)
+{
+    g_assert_null(dialog(w));
+    if (!enabled(w, name))
+        g_error("win.%s disabled at cell %u", name, w->selected);
+    g_action_group_activate_action(G_ACTION_GROUP(w), name, NULL);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+}
+
+static void convert(IocWindow *w, const char *kind)
+{
+    g_assert_true(enabled(w, "convert"));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.convert", "s", kind));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+}
+
+static IocCell *cell(IocWindow *w, guint i)
+{
+    return ioc_notebook_cell(w->book, i);
+}
+
+static GtkTextBuffer *buffer(IocWindow *w, guint i)
+{
+    GtkWidget *input = ioc_editor_input(w, i);
+    g_assert_true(GTK_IS_TEXT_VIEW(input));
+    return gtk_text_view_get_buffer(GTK_TEXT_VIEW(input));
+}
+
+typedef struct {
+    IocCell *cell;
+    GtkTextBuffer *buffer;
+} Row;
+
+static Row row(IocWindow *w, guint i)
+{
+    return (Row){ cell(w, i), buffer(w, i) };
+}
+
+static void same_row(IocWindow *w, guint i, Row before)
+{
+    g_assert_true(cell(w, i) == before.cell);
+    g_assert_true(buffer(w, i) == before.buffer);
+}
+
+/* Single-letter fixture IDs in display order; '+' is a fresh ID, even after Cut. */
+static void order(IocWindow *w, const char *ids)
+{
+    g_assert_null(dialog(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_cmpuint(ioc_notebook_count(w->book), ==, strlen(ids));
+    g_assert_cmpuint(w->rows->len, ==, strlen(ids));
+    for (guint i = 0; ids[i]; i++) {
+        const char *id = ioc_cell_id(cell(w, i));
+        g_assert_nonnull(id);
+        if (ids[i] == '+') {
+            g_assert_cmpstr(id, !=, "");
+            if (strlen(id) == 1)
+                g_assert_null(strchr("abcde", *id));
+            for (guint j = 0; j < i; j++)
+                g_assert_cmpstr(id, !=, ioc_cell_id(cell(w, j)));
+        } else {
+            char expected[] = { ids[i], 0 };
+            g_assert_cmpstr(id, ==, expected);
+        }
+        GtkWidget *card = g_ptr_array_index(w->rows, i);
+        if (i)
+            g_assert_true(gtk_widget_get_prev_sibling(card) == g_ptr_array_index(w->rows, i - 1));
+        g_assert_false(ioc_execution_pending(w, card));
+        GtkTextBuffer *text = buffer(w, i);
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(text, &start, &end);
+        g_autofree char *actual = gtk_text_buffer_get_text(text, &start, &end, TRUE);
+        g_assert_cmpstr(actual, ==, ioc_cell_source(cell(w, i))->str);
+    }
+}
+
+static void content(IocWindow *w, guint i, const char *kind, const char *source)
+{
+    g_assert_cmpstr(ioc_cell_kind(cell(w, i)), ==, kind);
+    g_assert_cmpstr(ioc_cell_source(cell(w, i))->str, ==, source);
+}
+
+static void saved_result(IocWindow *w, guint i)
+{
+    content(w, i, "code", "a🌍β");
+    guint64 count;
+    g_assert_true(ioc_cell_execution_count(cell(w, i), &count));
+    g_assert_cmpuint(count, ==, 7);
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, i)), ==, 1);
+    yyjson_val *stream = yyjson_arr_get_first(ioc_cell_outputs(cell(w, i)));
+    g_assert_cmpstr(yyjson_get_str(yyjson_obj_get(stream, "text")), ==, "saved\n");
+}
+
+static void no_result(IocWindow *w, guint i)
+{
+    guint64 count;
+    g_assert_false(ioc_cell_execution_count(cell(w, i), &count));
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, i)), ==, 0);
+}
+
+static void selection(IocWindow *w, guint first, guint end)
+{
+    guint a, b;
+    ioc_editor_selection(w, &a, &b);
+    g_assert_cmpuint(a, ==, first);
+    g_assert_cmpuint(b, ==, end);
+}
+
+static void assert_set(IocWindow *w, const GtkBitset *expected, guint anchor, guint last)
+{
+    g_assert_true(gtk_bitset_equals(w->selection, expected));
+    g_assert_cmpuint(w->anchor, ==, anchor);
+    g_assert_cmpuint(w->selected, ==, last);
+    selection(w, gtk_bitset_get_minimum(expected), gtk_bitset_get_maximum(expected) + 1);
+}
+
+static void assert_clipboard(IocWindow *w, const char *expected)
+{
+    GdkClipboard *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(w));
+    g_auto(GValue) value = G_VALUE_INIT;
+    g_value_init(&value, G_TYPE_STRING);
+    g_assert_true(gdk_content_provider_get_value(gdk_clipboard_get_content(clipboard), &value, NULL));
+    g_assert_cmpstr(g_value_get_string(&value), ==, expected);
+}
+
+static GtkWidget *find_button(GtkWidget *widget, const char *label)
+{
+    if (GTK_IS_BUTTON(widget) && (label ? !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label)
+                                        : gtk_widget_has_css_class(widget, "destructive-action")))
+        return widget;
+    for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *button = find_button(c, label);
+        if (button)
+            return button;
+    }
+    return NULL;
+}
+
+static void respond(IocWindow *w, const char *response)
+{
+    WAIT_UNTIL(dialog(w));
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog(w));
+    const char *label = NULL;
+    if (response) {
+        label = adw_alert_dialog_get_response_label(alert, response);
+        g_assert_nonnull(label);
+    } else {
+        /* A transform must not discard the old result before confirmation. */
+        saved_result(w, 2);
+    }
+    GtkWidget *button = find_button(GTK_WIDGET(alert), label);
+    g_assert_nonnull(button);
+    g_signal_emit_by_name(button, "clicked");
+    WAIT_UNTIL(!dialog(w));
+}
+
+static void collect_menu(GMenuModel *menu, GHashTable *items)
+{
+    for (int i = 0; menu && i < g_menu_model_get_n_items(menu); i++) {
+        g_autofree char *name = NULL;
+        if (g_menu_model_get_item_attribute(menu, i, G_MENU_ATTRIBUTE_ACTION, "s", &name)) {
+            g_autoptr(GVariant) target = g_menu_model_get_item_attribute_value(menu, i, G_MENU_ATTRIBUTE_TARGET, NULL);
+            g_hash_table_add(items, g_action_print_detailed_name(name, target));
+        }
+        g_autoptr(GMenuLinkIter) links = g_menu_model_iterate_item_links(menu, i);
+        while (g_menu_link_iter_next(links)) {
+            g_autoptr(GMenuModel) child = g_menu_link_iter_get_value(links);
+            collect_menu(child, items);
+        }
+    }
+}
+
+static void collect_menus(GtkWidget *widget, GHashTable *items)
+{
+    if (GTK_IS_MENU_BUTTON(widget))
+        collect_menu(gtk_menu_button_get_menu_model(GTK_MENU_BUTTON(widget)), items);
+    for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c))
+        collect_menus(c, items);
+}
+
+static void menus(void)
+{
+    IocWindow *w = open_book(sample);
+    g_autoptr(GHashTable) items = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    collect_menus(GTK_WIDGET(w), items);
+    const char *names[] = {
+        "win.previous", "win.next", "win.move-up", "win.move-down", "win.delete",
+        "win.undo-cells", "win.redo-cells", "win.copy-cells", "win.cut-cells", "win.paste-cells",
+        "win.duplicate", "win.split", "win.merge", "win.convert::code", "win.convert::raw", "win.convert::markdown",
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
+        if (!g_hash_table_contains(items, names[i]))
+            g_error("Missing menu item for %s", names[i]);
+    }
+    const GVariantType *type = g_action_group_get_action_parameter_type(G_ACTION_GROUP(w), "convert");
+    g_assert_nonnull(type);
+    g_assert_true(g_variant_type_equal(type, G_VARIANT_TYPE_STRING));
+    g_assert_false(enabled(w, "undo-cells"));
+    g_assert_false(enabled(w, "redo-cells"));
+    g_assert_false(enabled(w, "merge"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void navigation(void)
+{
+    IocWindow *w = open_book(sample);
+    selection(w, 0, 1);
+    g_assert_false(enabled(w, "previous"));
+    g_assert_false(enabled(w, "extend-up"));
+    action(w, "next");
+    selection(w, 1, 2);
+    action(w, "extend-down");
+    selection(w, 1, 3);
+    g_assert_true(enabled(w, "merge"));
+    action(w, "extend-down");
+    selection(w, 1, 4);
+    action(w, "extend-up");
+    selection(w, 1, 3);
+    action(w, "extend-down");
+    action(w, "next");
+    selection(w, 4, 5);
+    g_assert_false(enabled(w, "next"));
+    g_assert_false(enabled(w, "extend-down"));
+    action(w, "previous");
+    action(w, "extend-up");
+    selection(w, 2, 4);
+    action(w, "previous");
+    selection(w, 1, 2);
+    order(w, "abcde");
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    g_assert_false(enabled(w, "undo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void click_timeout(void *data)
+{
+    (void)data;
+    g_error("No Broadway acknowledgement for click");
+}
+
+static void click_at(IocWindow *w, GSubprocess *driver, GMainLoop *loop, GtkWidget *target, GdkModifierType state)
+{
+    graphene_rect_t bounds;
+    g_assert_true(gtk_widget_compute_bounds(target, GTK_WIDGET(w), &bounds));
+    double dx, dy;
+    gtk_native_get_surface_transform(GTK_NATIVE(w), &dx, &dy);
+    int x = dx + bounds.origin.x + MIN(24, bounds.size.width / 2);
+    int y = dy + bounds.origin.y + bounds.size.height / 2;
+    GOutputStream *stream = g_subprocess_get_stdin_pipe(driver);
+    g_assert_true(g_output_stream_printf(stream, NULL, NULL, NULL, "click %d %d %u\n", x, y, state));
+    guint timeout = g_timeout_add_once(5000, click_timeout, NULL);
+    g_main_loop_run(loop);
+    g_source_remove(timeout);
+}
+
+static void pointer_selection(void)
+{
+    IocWindow *w = open_book(sample);
+    gtk_test_widget_wait_for_draw(GTK_WIDGET(w));
+
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect_swapped(keys, "key-released", G_CALLBACK(g_main_loop_quit), loop);
+    gtk_widget_add_controller(GTK_WIDGET(w), keys);
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL,
+                                                     "python3", "-B", "tests/control-pointer.py", NULL);
+    g_assert_nonnull(driver);
+    GtkWidget *card = g_ptr_array_index(w->rows, 2);
+    GtkWidget *rail = g_object_get_data(G_OBJECT(card), "input-rail");
+    GtkWidget *out = g_object_get_data(G_OBJECT(card), "output-rail");
+    GtkWidget *preview = g_object_get_data(G_OBJECT(g_ptr_array_index(w->rows, 0)), "markdown-preview");
+
+    click_at(w, driver, loop, ioc_editor_input(w, 1), 0);
+    selection(w, 1, 2);
+    click_at(w, driver, loop, rail, GDK_SHIFT_MASK);
+    selection(w, 1, 3);
+    click_at(w, driver, loop, preview, GDK_SHIFT_MASK);
+    selection(w, 0, 2);
+    click_at(w, driver, loop, out, GDK_SHIFT_MASK);
+    selection(w, 1, 3);
+    click_at(w, driver, loop, ioc_editor_input(w, 1), 0);
+    selection(w, 1, 2);
+    click_at(w, driver, loop, ioc_editor_input(w, 2), GDK_SHIFT_MASK);
+    selection(w, 1, 3);
+    g_assert_false(gtk_text_buffer_get_has_selection(buffer(w, 2)));
+    click_at(w, driver, loop, ioc_editor_input(w, 4), GDK_SHIFT_MASK);
+    selection(w, 1, 5);
+    click_at(w, driver, loop, ioc_editor_input(w, 4), 0);
+    selection(w, 4, 5);
+
+    /* Add a range without replacing the previous selection or filling the gap. */
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(4, 1);
+    click_at(w, driver, loop, preview, GDK_CONTROL_MASK);
+    gtk_bitset_add(set, 0);
+    assert_set(w, set, 0, 0);
+    click_at(w, driver, loop, rail, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+    gtk_bitset_add_range(set, 1, 2);
+    assert_set(w, set, 0, 2);
+    click_at(w, driver, loop, preview, GDK_CONTROL_MASK);
+    gtk_bitset_remove(set, 0);
+    assert_set(w, set, 2, 2);
+
+    /* Within the active editor Shift still extends a text selection. */
+    ioc_editor_focus(w, 1);
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(buffer(w, 1), &end);
+    gtk_text_buffer_place_cursor(buffer(w, 1), &end);
+    click_at(w, driver, loop, ioc_editor_input(w, 1), GDK_SHIFT_MASK);
+    selection(w, 1, 2);
+    g_assert_true(gtk_text_buffer_get_has_selection(buffer(w, 1)));
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    g_assert_true(g_output_stream_close(g_subprocess_get_stdin_pipe(driver), NULL, NULL));
+    g_assert_true(g_subprocess_wait_check(driver, NULL, NULL));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void moves(void)
+{
+    IocWindow *w = open_book(sample);
+    Row heading = row(w, 0), middle = row(w, 2), tail = row(w, 4);
+    ioc_editor_select_range(w, 3, 1);
+    selection(w, 1, 4);
+    action(w, "move-up");
+    selection(w, 0, 3);
+    order(w, "bcdae");
+    same_row(w, 1, middle);
+    same_row(w, 3, heading);
+    same_row(w, 4, tail);
+    g_assert_false(enabled(w, "move-up"));
+    action(w, "move-down");
+    selection(w, 1, 4);
+    order(w, "abcde");
+    action(w, "move-down");
+    selection(w, 2, 5);
+    order(w, "aebcd");
+    g_assert_false(enabled(w, "move-down"));
+    same_row(w, 1, tail);
+    same_row(w, 3, middle);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    same_row(w, 2, middle);
+    same_row(w, 4, tail);
+    action(w, "redo-cells");
+    order(w, "aebcd");
+    saved_result(w, 3);
+    same_row(w, 3, middle);
+    g_assert_false(enabled(w, "redo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void delete_edit(void)
+{
+    IocWindow *w = open_book(sample);
+    Row heading = row(w, 0), following = row(w, 3);
+    ioc_editor_focus(w, 1);
+    action(w, "delete");
+    respond(w, "cancel");
+    order(w, "abcde");
+    g_assert_false(enabled(w, "undo-cells"));
+    ioc_editor_select_range(w, 1, 2);
+    action(w, "delete");
+    respond(w, "delete");
+    order(w, "ade");
+    same_row(w, 1, following);
+    ioc_editor_focus(w, 1);
+    GtkTextIter start;
+    gtk_text_buffer_get_start_iter(following.buffer, &start);
+    gtk_text_buffer_insert(following.buffer, &start, "# edit\n", -1);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    same_row(w, 0, heading);
+    same_row(w, 3, following);
+    content(w, 3, "code", "# edit\nlast()");
+    saved_result(w, 2);
+    g_assert_true(ioc_notebook_is_dirty(w->book));
+    gtk_text_buffer_undo(following.buffer);
+    content(w, 3, "code", "last()");
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void delete_save_as(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-structure-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *path = g_build_filename(dir, "deleted.ipynb", NULL);
+    IocWindow *w = open_book(sample);
+    Row tail = row(w, 4);
+    ioc_editor_focus(w, 2);
+    action(w, "delete");
+    respond(w, "delete");
+    order(w, "abde");
+    ioc_window_save(w, path);
+    WAIT_UNTIL(!w->busy);
+    g_assert_cmpstr(ioc_notebook_path(w->book), ==, path);
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    same_row(w, 3, tail);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    same_row(w, 4, tail);
+    saved_result(w, 2);
+    g_assert_true(ioc_notebook_is_dirty(w->book));
+    g_autoptr(IocNotebook) disk = ioc_notebook_open(path, NULL);
+    g_assert_nonnull(disk);
+    g_assert_cmpuint(ioc_notebook_count(disk), ==, 4);
+    g_assert_cmpstr(ioc_cell_id(ioc_notebook_cell(disk, 2)), ==, "d");
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void paste(IocWindow *w)
+{
+    guint before = ioc_notebook_count(w->book);
+    WAIT_UNTIL(enabled(w, "paste-cells"));
+    action(w, "paste-cells");
+    WAIT_UNTIL(dialog(w) || ioc_notebook_count(w->book) != before);
+}
+
+static void clipboard(void)
+{
+    IocWindow *source = open_book(sample);
+    IocWindow *w = open_book(sample);
+    Row following = row(w, 3);
+    ioc_editor_select_range(source, 2, 0);
+    action(source, "copy-cells");
+    order(source, "abcde");
+    g_assert_false(ioc_notebook_is_dirty(source->book));
+    g_assert_false(enabled(source, "undo-cells"));
+    ioc_editor_select_range(w, 2, 1);
+    paste(w);
+    order(w, "abc+++de");
+    content(w, 3, "markdown", "# Notes");
+    content(w, 4, "code", "first()");
+    saved_result(w, 5);
+    same_row(w, 6, following);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    same_row(w, 3, following);
+    ioc_editor_select_range(w, 1, 2);
+    action(w, "cut-cells");
+    order(w, "ade");
+    g_assert_false(enabled(w, "redo-cells"));
+    same_row(w, 1, following);
+    ioc_editor_focus(w, 1);
+    paste(w);
+    order(w, "ad++e");
+    content(w, 2, "code", "first()");
+    saved_result(w, 3);
+    action(w, "undo-cells");
+    order(w, "ade");
+    action(w, "undo-cells");
+    order(w, "abcde");
+    saved_result(w, 2);
+    same_row(w, 3, following);
+    gtk_window_destroy(GTK_WINDOW(source));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void duplicate(void)
+{
+    IocWindow *w = open_book(sample);
+    Row following = row(w, 2);
+    ioc_editor_select_range(w, 0, 1);
+    action(w, "duplicate");
+    order(w, "ab++cde");
+    content(w, 2, "markdown", "# Notes");
+    content(w, 3, "code", "first()");
+    same_row(w, 4, following);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    action(w, "redo-cells");
+    order(w, "ab++cde");
+    same_row(w, 4, following);
+    saved_result(w, 4);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void disjoint_actions(void)
+{
+    IocWindow *w = open_book(sample);
+    Row gap = row(w, 2), tail = row(w, 4);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 3);
+    gtk_bitset_add(set, 1);
+    ioc_editor_select_set(w, set, 3, 1);
+    const char *disabled[] = { "move-up", "move-down", "merge", "convert", "split" };
+    for (guint i = 0; i < G_N_ELEMENTS(disabled); i++)
+        g_assert_false(enabled(w, disabled[i]));
+    action(w, "duplicate");
+    order(w, "abcd++e");
+    selection(w, 4, 6);
+    content(w, 4, "code", "first()");
+    content(w, 5, "code", "last()");
+    same_row(w, 2, gap);
+    same_row(w, 6, tail);
+    action(w, "undo-cells");
+    assert_set(w, set, 3, 1);
+    action(w, "redo-cells");
+    order(w, "abcd++e");
+    action(w, "undo-cells");
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.insert-above", "s", "markdown"));
+    order(w, "a+bcde");
+    content(w, 1, "markdown", "");
+    selection(w, 1, 2);
+    same_row(w, 3, gap);
+    action(w, "undo-cells");
+    assert_set(w, set, 3, 1);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.insert", "s", "raw"));
+    order(w, "abcd+e");
+    content(w, 4, "raw", "");
+    action(w, "undo-cells");
+    assert_set(w, set, 3, 1);
+    action(w, "extend-down");
+    selection(w, 2, 4);
+    g_assert_true(enabled(w, "merge"));
+    g_assert_true(enabled(w, "move-up"));
+    same_row(w, 2, gap);
+    same_row(w, 4, tail);
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void disjoint_clipboard(void)
+{
+    IocWindow *source = open_book(sample);
+    IocWindow *w = open_book(sample);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 4);
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 2);
+    ioc_editor_select_set(source, set, 2, 0);
+    action(source, "copy-cells");
+    assert_clipboard(source, "# Notes\na🌍β\nend");
+    g_assert_false(enabled(source, "undo-cells"));
+    g_autoptr(GtkBitset) dest = gtk_bitset_new_empty();
+    gtk_bitset_add(dest, 1);
+    gtk_bitset_add(dest, 3);
+    ioc_editor_select_set(w, dest, 3, 1);
+    paste(w);
+    order(w, "abcd+++e");
+    content(w, 4, "markdown", "# Notes");
+    saved_result(w, 5);
+    content(w, 6, "raw", "end");
+    action(w, "undo-cells");
+    assert_set(w, dest, 3, 1);
+    Row gap = row(w, 2);
+    action(w, "cut-cells");
+    order(w, "ace");
+    same_row(w, 1, gap);
+    assert_clipboard(w, "first()\nlast()");
+    action(w, "undo-cells");
+    order(w, "abcde");
+    assert_set(w, dest, 3, 1);
+    same_row(w, 2, gap);
+    gtk_text_buffer_set_text(gap.buffer, "unrelated", -1);
+    action(w, "redo-cells");
+    order(w, "ace");
+    same_row(w, 1, gap);
+    content(w, 1, "code", "unrelated");
+    assert_clipboard(w, "first()\nlast()");
+    paste(w);
+    order(w, "ac++e");
+    content(w, 2, "code", "first()");
+    content(w, 3, "code", "last()");
+    gtk_window_destroy(GTK_WINDOW(source));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void disjoint_delete(void)
+{
+    IocWindow *w = open_book(sample);
+    Row gap = row(w, 1), tail = row(w, 4);
+    IocCell *result = cell(w, 2);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(2, 2);
+    gtk_bitset_add(set, 0);
+    ioc_editor_select_set(w, set, 3, 0);
+    action(w, "delete");
+    g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog(w))), ==, "Delete 3 Cells?");
+    respond(w, "cancel");
+    order(w, "abcde");
+    g_assert_false(enabled(w, "undo-cells"));
+    action(w, "delete");
+    gtk_text_buffer_set_text(buffer(w, 2), "late paste", -1);
+    ioc_editor_focus(w, 1);
+    respond(w, "delete");
+    order(w, "be");
+    same_row(w, 0, gap);
+    same_row(w, 1, tail);
+    gtk_text_buffer_set_text(gap.buffer, "gap edit", -1);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    assert_set(w, set, 3, 0);
+    g_assert_false(enabled(w, "undo-cells"));
+    g_assert_true(cell(w, 2) == result);
+    content(w, 2, "code", "late paste");
+    GtkWidget *card = g_ptr_array_index(w->rows, 2);
+    GtkLabel *status = g_object_get_data(G_OBJECT(card), "status");
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "Output from earlier source");
+    gtk_text_buffer_set_text(buffer(w, 3), "newest", -1);
+    action(w, "redo-cells");
+    respond(w, "cancel");
+    order(w, "abcde");
+    action(w, "redo-cells");
+    gtk_text_buffer_set_text(buffer(w, 3), "newer still", -1);
+    respond(w, "redo");
+    order(w, "abcde");
+    action(w, "redo-cells");
+    respond(w, "redo");
+    order(w, "be");
+    action(w, "undo-cells");
+    assert_set(w, set, 3, 0);
+    same_row(w, 1, gap);
+    same_row(w, 4, tail);
+    content(w, 1, "code", "gap edit");
+    content(w, 3, "code", "newer still");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void disjoint_stale_delete(void)
+{
+    IocWindow *w = open_book(sample);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 1);
+    gtk_bitset_add(set, 3);
+    ioc_editor_select_set(w, set, 1, 3);
+    action(w, "delete");
+    g_assert_true(ioc_notebook_move(w->book, 3, 4));
+    ioc_editor_reorder(w, 3, 4);
+    ioc_editor_focus(w, 1);
+    respond(w, "delete");
+    order(w, "abced");
+    g_assert_false(enabled(w, "undo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void split_utf8(void)
+{
+    IocWindow *w = open_book(sample);
+    Row following = row(w, 3);
+    ioc_editor_focus(w, 2);
+    GtkTextIter cursor;
+    gtk_text_buffer_get_iter_at_offset(buffer(w, 2), &cursor, 2); /* byte 5, after 🌍 */
+    gtk_text_buffer_place_cursor(buffer(w, 2), &cursor);
+    action(w, "split");
+    respond(w, NULL);
+    order(w, "abc+de");
+    content(w, 2, "code", "a🌍");
+    content(w, 3, "code", "β");
+    no_result(w, 2);
+    no_result(w, 3);
+    same_row(w, 4, following);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    saved_result(w, 2);
+    same_row(w, 3, following);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void merge(void)
+{
+    IocWindow *w = open_book(sample);
+    Row tail = row(w, 4);
+    ioc_editor_focus(w, 1);
+    g_assert_false(enabled(w, "merge"));
+    ioc_editor_select_range(w, 3, 1);
+    g_assert_false(enabled(w, "split"));
+    action(w, "merge");
+    respond(w, NULL);
+    order(w, "abe");
+    content(w, 1, "code", "first()\na🌍β\nlast()");
+    no_result(w, 1);
+    same_row(w, 2, tail);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    saved_result(w, 2);
+    same_row(w, 4, tail);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void conversion(void)
+{
+    IocWindow *w = open_book(sample);
+    Row following = row(w, 3);
+    ioc_editor_select_range(w, 1, 2);
+    convert(w, "markdown");
+    respond(w, NULL);
+    order(w, "abcde");
+    content(w, 1, "markdown", "first()");
+    content(w, 2, "markdown", "a🌍β");
+    no_result(w, 2);
+    action(w, "undo-cells");
+    order(w, "abcde");
+    saved_result(w, 2);
+    content(w, 1, "code", "first()");
+    same_row(w, 3, following);
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    ioc_editor_focus(w, 1);
+    convert(w, "raw");
+    content(w, 1, "raw", "first()");
+    convert(w, "code");
+    content(w, 1, "code", "first()");
+    no_result(w, 1);
+    action(w, "undo-cells");
+    content(w, 1, "raw", "first()");
+    action(w, "redo-cells");
+    order(w, "abcde");
+    content(w, 1, "code", "first()");
+    same_row(w, 3, following);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void stale_result(IocWindow *w, guint i)
+{
+    content(w, i, "code", "edited");
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, i)), ==, 1);
+    GtkWidget *card = g_ptr_array_index(w->rows, i);
+    GtkLabel *status = g_object_get_data(G_OBJECT(card), "status");
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "Output from earlier source");
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(card), "output-source"), ==, "a🌍β");
+}
+
+static void mixed_code_conversion(void)
+{
+    IocWindow *w = open_book(sample);
+    gtk_text_buffer_set_text(buffer(w, 2), "edited", -1);
+    stale_result(w, 2);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(1, 4);
+    ioc_editor_select_set(w, set, 4, 2);
+    convert(w, "code");
+    order(w, "abcde");
+    assert_set(w, set, 1, 4);
+    content(w, 4, "code", "end");
+    no_result(w, 4);
+    stale_result(w, 2);
+
+    action(w, "undo-cells");
+    assert_set(w, set, 4, 2);
+    content(w, 4, "raw", "end");
+    stale_result(w, 2);
+    action(w, "redo-cells");
+    assert_set(w, set, 1, 4);
+    content(w, 4, "code", "end");
+    stale_result(w, 2);
+    gtk_text_buffer_set_text(buffer(w, 2), "a🌍β", -1);
+    saved_result(w, 2);
+    GtkWidget *card = g_ptr_array_index(w->rows, 2);
+    GtkLabel *status = g_object_get_data(G_OBJECT(card), "status");
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "");
+
+    action(w, "undo-cells");
+    respond(w, "undo");
+    assert_set(w, set, 4, 2);
+    stale_result(w, 2);
+    action(w, "redo-cells");
+    assert_set(w, set, 1, 4);
+    saved_result(w, 2);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void edited_inverse(void)
+{
+    IocWindow *w = open_book(sample);
+    ioc_editor_focus(w, 1);
+    action(w, "duplicate");
+    gtk_text_buffer_set_text(buffer(w, 2), "newer", -1);
+    action(w, "undo-cells");
+    respond(w, "cancel");
+    order(w, "ab+cde");
+    content(w, 2, "code", "newer");
+    action(w, "undo-cells");
+    respond(w, "undo");
+    order(w, "abcde");
+    action(w, "redo-cells");
+    content(w, 2, "code", "newer");
+    action(w, "delete");
+    gtk_text_buffer_set_text(buffer(w, 2), "last paste", -1);
+    respond(w, "delete");
+    order(w, "abcde");
+    action(w, "undo-cells");
+    content(w, 2, "code", "last paste");
+    ioc_editor_reset(w, ioc_notebook_new());
+    g_assert_false(enabled(w, "undo-cells"));
+    g_assert_false(enabled(w, "redo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void stale_transform(void)
+{
+    IocWindow *w = open_book(sample);
+    ioc_editor_focus(w, 2);
+    convert(w, "raw");
+    gtk_text_buffer_set_text(buffer(w, 2), "late edit", -1);
+    respond(w, "transform");
+    order(w, "abcde");
+    content(w, 2, "code", "late edit");
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, 2)), ==, 1);
+    g_assert_false(enabled(w, "undo-cells"));
+    action(w, "delete");
+    respond(w, "delete");
+    action(w, "undo-cells");
+    GtkWidget *card = g_ptr_array_index(w->rows, 2);
+    GtkLabel *status = g_object_get_data(G_OBJECT(card), "status");
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "Output from earlier source");
+    gtk_text_buffer_set_text(buffer(w, 2), "a🌍β", -1);
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void history_limit(void)
+{
+    IocWindow *w = open_book(sample);
+    for (guint i = 0; i < 66; i++)
+        action(w, i % 2 ? "move-up" : "move-down");
+    for (guint i = 0; i < 64; i++)
+        action(w, "undo-cells");
+    g_assert_false(enabled(w, "undo-cells"));
+    order(w, "abcde");
+    action(w, "select-cells");
+    selection(w, 0, 5);
+    action(w, "cut-cells");
+    order(w, "");
+    selection(w, 0, 0);
+    g_assert_false(enabled(w, "redo-cells"));
+    action(w, "undo-cells");
+    selection(w, 0, 5);
+    order(w, "abcde");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void permissions(void)
+{
+    static const char json[] =
+        "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"id\":\"a\",\"cell_type\":\"code\",\"metadata\":{},\"source\":\"1\",\"outputs\":[],\"execution_count\":null},"
+        "{\"id\":\"b\",\"cell_type\":\"code\",\"metadata\":{\"deletable\":false},\"source\":\"2\",\"outputs\":[],\"execution_count\":null},"
+        "{\"id\":\"c\",\"cell_type\":\"code\",\"metadata\":{\"editable\":false},\"source\":\"3\",\"outputs\":[],\"execution_count\":null}]}";
+    IocWindow *w = open_book(json);
+    /* Choose a locally discovered spec, if any. Never activate Run or Start. */
+    WAIT_UNTIL(enabled(w, "kernel"));
+    g_autoptr(GHashTable) items = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    collect_menus(GTK_WIDGET(w), items);
+    GHashTableIter iter;
+    gpointer key;
+    g_hash_table_iter_init(&iter, items);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        if (!g_str_has_prefix(key, "win.kernel"))
+            continue;
+        g_autofree char *name = NULL;
+        g_autoptr(GVariant) target = NULL;
+        g_assert_true(g_action_parse_detailed_name(key, &name, &target, NULL));
+        if (!g_str_equal(name, "win.kernel") || !target || !*g_variant_get_string(target, NULL))
+            continue;
+        g_assert_true(gtk_widget_activate_action_variant(GTK_WIDGET(w), name, target));
+        g_assert_true(enabled(w, "start"));
+        break;
+    }
+    gboolean runnable = enabled(w, "start");
+    if (!runnable)
+        g_test_message("No local kernelspec; checking offline Run parity only");
+    g_assert_cmpint(enabled(w, "run"), ==, runnable);
+    ioc_editor_focus(w, 1);
+    g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(ioc_editor_input(w, 1))));
+    g_assert_cmpint(enabled(w, "run"), ==, runnable);
+    g_assert_false(enabled(w, "delete"));
+    g_assert_false(enabled(w, "cut-cells"));
+    ioc_editor_focus(w, 2);
+    g_assert_false(gtk_text_view_get_editable(GTK_TEXT_VIEW(ioc_editor_input(w, 2))));
+    g_assert_false(enabled(w, "split"));
+    g_assert_false(enabled(w, "convert"));
+    g_assert_cmpint(enabled(w, "run"), ==, runnable);
+    ioc_editor_select_range(w, 2, 0);
+    g_assert_false(enabled(w, "delete"));
+    g_assert_false(enabled(w, "cut-cells"));
+    action(w, "copy-cells");
+    order(w, "abc");
+    g_assert_false(enabled(w, "undo-cells"));
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 2);
+    ioc_editor_select_set(w, set, 2, 0);
+    g_assert_true(enabled(w, "delete"));
+    Row locked = row(w, 1);
+    action(w, "duplicate");
+    order(w, "abc++");
+    g_assert_false(ioc_cell_editable(cell(w, 4)));
+    action(w, "undo-cells");
+    action(w, "cut-cells");
+    order(w, "b");
+    same_row(w, 0, locked);
+    action(w, "undo-cells");
+    assert_set(w, set, 2, 0);
+    same_row(w, 1, locked);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
+    app = GTK_APPLICATION(application);
+    g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
+    g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
+    g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
+    if (g_getenv("IOC_CELL_POINTER"))
+        g_test_add_func("/structure/pointer", pointer_selection);
+    g_test_add_func("/structure/menus", menus);
+    g_test_add_func("/structure/navigation", navigation);
+    g_test_add_func("/structure/moves", moves);
+    g_test_add_func("/structure/delete-edit", delete_edit);
+    g_test_add_func("/structure/delete-save-as", delete_save_as);
+    g_test_add_func("/structure/clipboard", clipboard);
+    g_test_add_func("/structure/duplicate", duplicate);
+    g_test_add_func("/structure/disjoint-actions", disjoint_actions);
+    g_test_add_func("/structure/disjoint-clipboard", disjoint_clipboard);
+    g_test_add_func("/structure/disjoint-delete", disjoint_delete);
+    g_test_add_func("/structure/disjoint-stale-delete", disjoint_stale_delete);
+    g_test_add_func("/structure/split-utf8", split_utf8);
+    g_test_add_func("/structure/merge", merge);
+    g_test_add_func("/structure/conversion", conversion);
+    g_test_add_func("/structure/mixed-code-conversion", mixed_code_conversion);
+    g_test_add_func("/structure/permissions", permissions);
+    g_test_add_func("/structure/edited-inverse", edited_inverse);
+    g_test_add_func("/structure/stale-transform", stale_transform);
+    g_test_add_func("/structure/history-limit", history_limit);
+    return g_test_run();
+}
