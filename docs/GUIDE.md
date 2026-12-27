@@ -94,7 +94,7 @@ Select cells **before** turning on **Selection** in Find or Replace. The search 
 
 ## Running code
 
-Install a Jupyter kernelspec for the language you want, for example ipykernel for Python. Check the available IDs with `cyllene list` if you have the Cyllene CLI. Julia (IJulia) and R (IRkernel) are other options; features such as completion, history and widgets depend on the kernel.
+Install a Jupyter kernelspec for the language you want, for example ipykernel for Python, IJulia for Julia or IRkernel for R. Features such as completion, history and widgets depend on the kernel. [Missing a kernel?](#missing-kernels)
 
 1. Choose **Select Kernel** and an installed kernel, or keep the notebook's saved selection. The menu and toolbar use the same short name, such as **Python 3**. If dropping a trailing parenthetical qualifier would make two names identical, both keep their full names. Identical full names also show IDs. Hover over the selector for the full name and ID. An unavailable ID stays visible and is never silently substituted. Selecting a kernel updates `metadata.kernelspec` and highlighting, but does not start a process. Revert to Saved Selection undoes an unsaved choice.
 2. Enter `6 * 7` and press **Ctrl+Enter**, or click **▶** beside the code. This button appears on hover or selection and runs only that cell. Run starts the kernel on demand. **Shift+Enter** advances to the next visible cell, adding a code cell at the end. **Alt+Enter** always inserts code immediately below the active cell. Both preview Markdown locally and skip raw content. These shortcuts act on the active cell; use **Run Selected Cells** for a group.
@@ -116,6 +116,19 @@ If an idle kernel exits unexpectedly, Cyllene reaps it and cleans up its connect
 - Each submission captures source and stable cell identity. Moving cells or editing code does not change pending requests. Deletion, transformation and clearing are disabled for pending cells. An execution error stops the remainder of that batch, not later independent submissions. Interrupt clears unsent work and requests a recoverable interrupt; interrupt during startup cancels the launch. If a widget callback is interrupted, a cell already submitted behind it can still run. Restart waits for shutdown before starting a fresh session.
 - Output handling (`src/output.c`) keeps live previews separate from committed results. Completion, including a normal cell error, replaces outputs and execution count together. Shutdown, restart or transport failure discards unfinished output and restores the previous results. Editing code while its results are retained can show **Output from earlier source**. Restore the source, rerun or clear the output to remove the warning. This is a local comparison, not proof that saved results match reopened code.
 - `clear_output` supports immediate and deferred clearing. `update_display_data` can also update earlier cells in the same live session. Earlier results change on completion of the updating request, retaining their order, result types and counts. Save keeps the updated data and metadata, not the transient IDs. Rerunning, clearing or deleting the target retires it. Restart, shutdown and reopening discard live associations.
+
+### Missing kernels
+
+**No kernels found** means Iocaste found no registrations. **Kernel unavailable** means it found other kernels but not the selected ID. The saved ID stays visible until you choose a replacement.
+
+Check `cyllene list` in the shell where you expect the kernel to be available. If the kernelspec is in an activated Python virtual environment, add its Jupyter **data directory**, not its `kernels/` subdirectory:
+
+```sh
+export JUPYTER_PATH="$VIRTUAL_ENV/share/jupyter${JUPYTER_PATH:+:$JUPYTER_PATH}"
+cyllene list
+```
+
+Once the ID appears in the first column, close all Iocaste windows and launch `iocaste` from that same shell. See [Cyllene’s discovery paths](https://github.com/coxackie/cyllene/blob/main/docs/GUIDE.md#run-a-local-kernel) if it’s still missing.
 
 ## Code assistance
 

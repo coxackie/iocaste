@@ -9,7 +9,9 @@ From the source root (the directory containing `VERSION`), use a C23 compiler, G
 - **Desktop:** GLib ≥ 2.80 (including `glib-compile-resources` at build time), GTK ≥ 4.16, libadwaita ≥ 1.8, GtkSourceView 5, Graphene, Pango, Cairo, libepoxy, md4c, Glycin ≥ 2.0.1 with its GTK4 bridge and image loaders, Lasem 0.6, Fontconfig and **public Cyllene ≥ 0.1.0**. Bubblewrap and working user namespaces are needed for isolated previews. The math sandbox expects `/usr/bin/bwrap` and a Linux `/usr/lib` layout.
 - **Headless only:** `make headless` builds `build/iocaste-cli` with GLib/GIO and yyjson. `make check` runs the offline core tests. Neither needs GTK, Cyllene, a display or a kernel.
 
-Build or install [Cyllene](https://github.com/coxackie/cyllene) first. It connects Iocaste to local kernels and is required to build the desktop even if you only read notebooks. In addition to the minimum release version, Iocaste requires the exact marker **`public_api=0.1`** in `cyllene.pc`. A higher-numbered private snapshot is not a substitute. If using a separate prefix, put its pkg-config directory first in `PKG_CONFIG_PATH` and make the matching shared library available to the runtime loader. Use a fresh `BUILD` directory when switching dependencies.
+For the desktop, **install Cyllene first**, even if you only read notebooks. Building it alone is not enough: `cyllene.pc` points to the installation prefix. If building both from source, check [Cyllene’s build requirements](https://github.com/coxackie/cyllene/blob/main/docs/GUIDE.md#build-and-check) too.
+
+In addition to the minimum release version, Iocaste requires the exact marker **`public_api=0.1`** in `cyllene.pc`. A higher-numbered private snapshot is not a substitute. If using a separate prefix, put its pkg-config directory first in `PKG_CONFIG_PATH` and make the matching shared library available to the runtime loader. Use a fresh `BUILD` directory when switching dependencies.
 
 To install both projects under `~/.local`, follow [Install for your user](#install-for-your-user) below. If Cyllene is already on the system, check the selected version and try the desktop without installing Iocaste:
 
@@ -66,13 +68,25 @@ make PREFIX=/usr LIBDIR=/usr/lib64 DESTDIR="$PWD/stage" uninstall
 
 ### Arch Linux
 
-The [independent AUR recipe](../packaging/README.md) for `iocaste` builds from the versioned source archive. Build and install public `cyllene` first and run tests separately. It provides `cyllene-public-api=0.1`; if that dependency is missing, check the installed `cyllene` package rather than looking for a second package. Use a fresh `PKGDEST`: a private package can have the same filename as `0.1.0-1`. There is no epoch or automatic upgrade from higher private versions. If a private Iocaste requires `cyllene>=0.7.0`, replace the two packages together or remove that Iocaste before replacing Cyllene.
+Install `base-devel`, `git` and the [cyllene AUR package](https://aur.archlinux.org/packages/cyllene) first. `makepkg` doesn’t fetch AUR dependencies. `cyllene-public-api=0.1` is a capability of `cyllene`, not a separate package. Don’t mix manual and package installations in the same prefix.
+
+For a fresh install, clone the [iocaste AUR recipe](https://aur.archlinux.org/packages/iocaste):
+
+```sh
+git clone https://aur.archlinux.org/iocaste.git
+cd iocaste
+```
+
+Review the `PKGBUILD` and accompanying files. If you trust them, run `makepkg -si` as a regular user.
+
+To **run** [Damped oscillations](oscillations.ipynb), install `python-ipykernel`, `python-numpy` and `python-matplotlib`. You can read the saved results without them.
 
 ### Upgrading from an older build
 
 **Save your work and close all old Iocaste windows before starting the new build.** The desktop ID changes from `org.iocaste.Notebook` to `io.github.coxackie.Iocaste`, so the desktop can treat the two builds as separate apps. The `iocaste` command, `.ipynb` files and [recovery draft location](GUIDE.md#saving-and-recovery) stay the same. No notebook conversion is needed.
 
 - **Package install:** Let the package manager replace or remove the old package. Don’t run `make uninstall` or delete package-owned files by hand.
+- **Private Arch builds:** Use a fresh `PKGDEST`: a private package can have the same filename as `0.1.0-1`. Higher private versions won’t upgrade automatically. If a private Iocaste requires `cyllene>=0.7.0`, replace the two packages together or remove that Iocaste before replacing Cyllene.
 - **Manual install:** Before installing over the same prefix, run `make uninstall` from the **old** source tree with its original `PREFIX` and `LIBDIR`. Don’t run it after installing the new build: it can remove files they share. The new uninstaller won’t remove the old launcher and icon. If the old uninstaller is unavailable, remove `org.iocaste.Notebook.desktop` and `org.iocaste.Notebook.svg` only if you’ve confirmed they belong to your manual installation.
 - **Desktop shortcuts:** If a pinned launcher stops working, unpin it and pin the new Iocaste entry. If `.ipynb` files still point to the old entry, choose the new one in your file manager’s **Open With** settings.
 

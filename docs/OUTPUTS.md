@@ -89,10 +89,13 @@ With the plot focused, **arrows** orbit, **Shift+arrows** pan, **+ / −** zoom,
 
 **Right-click the plot → Export as PNG…** (keyboard: focus the plot, then **Shift+F10** or the Menu key). Choose a local `.png` file. Iocaste captures the current view, including the background, visible lines, axes and labels, but not the controls. Resize the plot first to change the export resolution. The limit is 8,192 pixels per side and 16,777,216 pixels total at the GTK scale factor. This is a separate image: it neither edits the notebook nor calls the kernel. Older saved images remain in the MIME bundle for automatic fallback.
 
-Any kernel can supply `application/vnd.plotly.v1+json`. For example, in Python with Plotly’s notebook MIME renderer:
+Any kernel can supply `application/vnd.plotly.v1+json`. For the Python examples below, select Plotly’s MIME renderer once per session:
 
 ```python
 import plotly.graph_objects as go
+import plotly.io as pio
+
+pio.renderers.default = "plotly_mimetype"
 go.Figure(go.Mesh3d(x=[0,2,0,0], y=[0,0,1,0], z=[0,0,0,3],
                     i=[0,0,0,1], j=[2,1,3,2], k=[1,3,2,3]))
 ```
@@ -159,7 +162,7 @@ def square(n):
 w.interactive(square, n=w.IntSlider(value=2, min=0, max=10, continuous_update=False))
 ```
 
-Move the slider to **7** and release: the readout becomes **49**. The mouse wheel and arrow keys move a slider by one configured step, including fractional steps. Page Up and Page Down make larger changes. For continuous updates, the thumb follows your drag while Iocaste paces requests using recent callback times. It combines unsent values for each control and sends the final value; you need not wait for every intermediate plot. Button clicks stay ordered. Release-only controls do not send the intermediate values. Commit a numeric field with Enter. During a cell run, controls pause. Use **Interrupt** for a slow callback, or **Restart** to discard the session.
+Release the slider when it reads **7**. The output below it should print **49**. The mouse wheel and arrow keys move a slider by one configured step, including fractional steps. Page Up and Page Down make larger changes. For continuous updates, the thumb follows your drag while Iocaste paces requests using recent callback times. It combines unsent values for each control and sends the final value; you need not wait for every intermediate plot. Button clicks stay ordered. Release-only controls do not send the intermediate values. Commit a numeric field with Enter. During a cell run, controls pause. Use **Interrupt** for a slow callback, or **Restart** to discard the session.
 
 To update a label, equation and plot together, assign all three records to `out.outputs` in **one** operation. Iocaste keeps the previous set visible until every replacement is ready or has a fallback. Separate writes and output captured by `with out:` can still appear incrementally. Try **Setup** and **One change, three records** in the Python widget lab (`tests/fixtures/m10a-python.ipynb`): release **n** at **5** and look for `n = 5`, `5² = 25` and a 5 × 5 grid of dots.
 

@@ -34,7 +34,7 @@ make
 ```
 
 **0.1.0 beta.** Keep backups of your notebooks.
-[Install and uninstall](docs/INSTALL.md#install-and-uninstall) · [Upgrading](docs/INSTALL.md#upgrading-from-an-older-build) · [Arch Linux](packaging/README.md#independent-arch-package)
+[Install and uninstall](docs/INSTALL.md#install-and-uninstall) · [Upgrading](docs/INSTALL.md#upgrading-from-an-older-build) · [Arch Linux](docs/INSTALL.md#arch-linux)
 
 ---
 
