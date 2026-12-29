@@ -2005,7 +2005,7 @@ static void markdown_display_math(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
-static GBytes *math_ink(const char *source, gboolean display)
+static GBytes *math_ink(const char *source, gboolean display, IocTexSize *box)
 {
     g_autoptr(GString) text = g_string_new(source);
     IocTexSize size;
@@ -2020,6 +2020,8 @@ static GBytes *math_ink(const char *source, gboolean display)
     for (guint i = 0; i < width * height; i++)
         ink += (argb[i] >> 24) != 0;
     g_assert_cmpuint(ink, >, 0);
+    if (box)
+        *box = size;
     return image;
 }
 
@@ -2027,20 +2029,33 @@ static void math_notation(void)
 {
     const char *symbols[] = { "\\infty", "\\cdot", "\\prime", "\\approx", "\\rightarrow", "\\vdots" };
     for (guint i = 0; i < G_N_ELEMENTS(symbols); i++) {
-        g_autoptr(GBytes) display = math_ink(symbols[i], TRUE);
-        g_autoptr(GBytes) in_line = math_ink(symbols[i], FALSE);
+        g_autoptr(GBytes) display = math_ink(symbols[i], TRUE, NULL);
+        g_autoptr(GBytes) in_line = math_ink(symbols[i], FALSE, NULL);
     }
     const char *formulas[] = {
         "\\begin{cases}1 & \\text{if }x>0 \\\\ 0 & \\text{otherwise}\\end{cases}",
         "\\begin{split}x&=1\\\\x+y&=2\\end{split}", "\\operatorname{rank}(A)",
         "\\begin{array}{lcr}x&y&z\\\\1&2&3\\end{array}", "\\sum_{\\substack{i<j\\\\j<n}} a_{ij}",
-        "\\limsup_{n} a_n + \\liminf_{n} a_n", "\\widehat{ABC}"
+        "\\limsup_{n} a_n + \\liminf_{n} a_n", "\\widehat{ABC}",
+        "$\\displaystyle \\begin{cases} x & \\text{for}\\: x > 0 \\wedge x < 1 \\\\y & \\text{otherwise} \\end{cases}$",
+        "\\neg p \\vee q \\Leftrightarrow p \\veebar q", "\\mathbb{R} \\setminus \\mathbb{Z}",
+        "\\coth{\\left(x \\right)}",
+        "$\\displaystyle \\int\\limits_{-\\infty}^{\\infty} e^{- x^{2}}\\, dx$",
+        "\\dfrac{\\int\\limits_{\\dfrac{1}{2}}^{x^{2}} t\\,dt}{n \\bmod 3}"
     };
     for (guint i = 0; i < G_N_ELEMENTS(formulas); i++) {
-        g_autoptr(GBytes) rendered = math_ink(formulas[i], TRUE);
+        g_autoptr(GBytes) rendered = math_ink(formulas[i], TRUE, NULL);
     }
-    g_autoptr(GBytes) scoped = math_ink("s^{\\dfrac{x}{\\dfrac{y}{z}}}+1", FALSE);
-    g_autoptr(GBytes) expanded = math_ink("s^{{\\displaystyle\\frac{x}{{\\displaystyle\\frac{y}{z}}}}}+1", FALSE);
+    g_autoptr(GBytes) mod = math_ink("$\\displaystyle x \\bmod 3$", TRUE, NULL);
+    g_autoptr(GBytes) literal = math_ink("$\\displaystyle x \\operatorname{bmod} 3$", TRUE, NULL);
+    g_assert_false(g_bytes_equal(mod, literal));
+    IocTexSize stacked, side;
+    g_bytes_unref(math_ink("\\int\\limits_{0}^{1}", TRUE, &stacked));
+    g_bytes_unref(math_ink("\\int_{0}^{1}", TRUE, &side));
+    g_assert_cmpuint(stacked.height, >, side.height);
+    g_assert_cmpuint(stacked.width, <, side.width);
+    g_autoptr(GBytes) scoped = math_ink("s^{\\dfrac{x}{\\dfrac{y}{z}}}+1", FALSE, NULL);
+    g_autoptr(GBytes) expanded = math_ink("s^{{\\displaystyle\\frac{x}{{\\displaystyle\\frac{y}{z}}}}}+1", FALSE, NULL);
     g_assert_true(g_bytes_equal(scoped, expanded));
     const char *blocked[] = {
         "\\text{<a>}", "\\operatorname{\\href{url}{x}}", "\\text{{nested}}", "\\text{x&y}",
@@ -2048,7 +2063,10 @@ static void math_notation(void)
         "\\begin{aligned}a&=b\\\\[2pt]c&=d\\end{aligned}", "\\begin{matrix}a\\end{split}",
         "\\begin{aligned}a&=b\\\\ \n [2pt]c&=d\\end{aligned}",
         "\\dfrac{x}", "\\dfrac x y", "\\dfrac{1}{\\input{x}}", "\\operatorname{unterminated",
-        "'hello world'", "\\begin{align*}x=y\\end{align*}"
+        "\\int\\limits_{0}", "\\int\\limits_0^1", "\\int\\limits_{0}{1}", "\\int\\limits_{0}^1",
+        "\\int\\limits_{0}^{1}_2", "\\sum\\limits_{0}^{1}", "\\int\\nolimits_{0}^{1}",
+        "\\int\\limits_{\\input{x}}^{1}", "\\int\\limits_{0}^{\\href{url}{x}}", "\\underoverset{0}{1}{\\int}",
+        "x \\bmodulo 3", "\\text{\\bmod}", "'hello world'", "\\begin{align*}x=y\\end{align*}"
     };
     for (guint i = 0; i < G_N_ELEMENTS(blocked); i++) {
         g_autoptr(GString) tex = g_string_new(blocked[i]);

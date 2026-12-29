@@ -55,6 +55,8 @@ Each formula runs in its own Bubblewrap sandbox. Editing a preview or closing th
 
 **Additional notation.** Try `\dfrac{a}{b}`, `\operatorname{rank}(A)`, `\widehat{x}`, `\limsup`, `\liminf`, `\substack`, `cases`, `split`, or a rectangular `\begin{array}{lr}…\end{array}` with up to 16 `l`, `c` or `r` columns. Use two braced arguments for `\dfrac`. Keep `\text{…}` to simple ASCII labels (up to 128 characters) and `\operatorname{…}` to letters, digits and spaces (up to 32). No nested commands in either, optional row gaps or custom column specifications. Standalone symbols such as `\infty` now render too.
 
+For bounds above and below an integral, use `\int\limits_{0}^{1} x\,dx`. Only this exact `\int\limits_{…}^{…}` form with two braced bounds supports `\limits`. Use `\int_{0}^{1}` for side scripts. Other supported operators include `\coth`, `\bmod`, `\setminus` and the logic symbols `\neg`, `\wedge`, `\vee`, `\veebar` and `\Leftrightarrow`.
+
 Open `tests/fixtures/m9-producers.ipynb` offline to compare saved results from Python, Julia and R. It combines different languages; do not run the whole notebook in one kernel.
 
 ## Inline results

@@ -20,21 +20,23 @@ static gboolean append_math(const char *s, GString *out)
         "rho sigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega "
         "frac tfrac sqrt binom boxed displaystyle textstyle mathrm mathit mathbf mathcal mathbb mathsf mathtt "
         "left right big Big bigg Bigg langle rangle lceil rceil lfloor rfloor vert Vert "
-        "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh exp log ln lim min max det sup inf "
+        "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh coth exp log ln lim min max det sup inf "
         "int iint iiint oint sum prod partial nabla infty cdot times div pm mp circ prime "
         "ne neq lt gt le leq ge geq approx sim equiv propto in notin subset subseteq cup cap emptyset forall exists "
+        "setminus wedge vee veebar neg Leftrightarrow "
         "to mapsto rightarrow leftarrow Rightarrow Leftarrow iff implies dots ldots cdots vdots ddots "
         "hat widehat bar vec tilde dot ddot overline underline quad qquad thinspace substack limsup liminf ";
     static const char environments[] = " matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix aligned gathered cases split array ";
     struct { const char *name; guint depth, columns, column; } env[16] = {0};
-    guint depth = 0, separators = 0, level = 0, fractions[33] = {0};
+    enum { NONE, NUMERATOR, DENOMINATOR, LOWER, UPPER } argument[33] = {0};
+    guint depth = 0, separators = 0, level = 0;
     const char *copy = s;
     /* Quoted strings in document-style LaTeX alternatives are not math. */
     if (*s == '\'' && g_str_has_suffix(s, "'"))
         return FALSE;
     while (*s) {
         char ch = *s++;
-        if (fractions[depth] && ch != '{' && !g_ascii_isspace(ch))
+        if (argument[depth] && ch != '{' && !g_ascii_isspace(ch))
             return FALSE;
         if (ch == '\\') {
             if (!*s)
@@ -70,12 +72,25 @@ static gboolean append_math(const char *s, GString *out)
                     s++;
                 if (s == start || s - start > (label ? 128 : 32) || *s++ != '}')
                     return FALSE;
+            } else if (g_str_equal(word, " bmod ")) {
+                /* itex spells the binary operator mod and prints bmod literally. */
+                g_string_append_len(out, copy, start - 1 - copy);
+                g_string_append(out, "\\mod");
+                copy = s;
+            } else if (g_str_equal(word, " int ") && g_str_has_prefix(s, "\\limits_{")) {
+                /* Keep the limits above and below, not as side scripts. Both
+                 * braced bounds still pass through the ordinary math gate. */
+                g_string_append_len(out, copy, start - 1 - copy);
+                g_string_append(out, "\\underoverset");
+                argument[depth] = LOWER;
+                s += strlen("\\limits_");
+                copy = s;
             } else if (g_str_equal(word, " dfrac ")) {
                 /* itex prints dfrac as a word. Scope display style to its
                  * two braced arguments, even inside a script or fraction. */
                 g_string_append_len(out, copy, start - 1 - copy);
                 g_string_append(out, "{\\displaystyle\\frac");
-                fractions[depth] = 2;
+                argument[depth] = NUMERATOR;
                 copy = s;
             } else if (g_str_equal(word, " begin ") || g_str_equal(word, " end ")) {
                 gboolean begin = g_str_equal(word, " begin ");
@@ -123,9 +138,20 @@ static gboolean append_math(const char *s, GString *out)
             if (!depth)
                 return FALSE;
             depth--;
-            if (fractions[depth] && !--fractions[depth]) {
+            if (argument[depth] == NUMERATOR) {
+                argument[depth] = DENOMINATOR;
+            } else if (argument[depth] == LOWER) {
+                if (!g_str_has_prefix(s, "^{"))
+                    return FALSE;
                 g_string_append_len(out, copy, s - copy);
-                g_string_append_c(out, '}');
+                copy = ++s;
+                argument[depth] = UPPER;
+            } else if (argument[depth]) {
+                if (argument[depth] == UPPER && strspn(s + strspn(s, " \t\r\n"), "_^'"))
+                    return FALSE;
+                g_string_append_len(out, copy, s - copy);
+                g_string_append(out, argument[depth] == UPPER ? "{\\int}" : "}");
+                argument[depth] = NONE;
                 copy = s;
             }
         } else if (ch == '&') {
@@ -138,7 +164,7 @@ static gboolean append_math(const char *s, GString *out)
         }
     }
     g_string_append(out, copy);
-    return !depth && !level && !fractions[0];
+    return !depth && !level && !argument[0];
 }
 
 static char *expression(char *source)
