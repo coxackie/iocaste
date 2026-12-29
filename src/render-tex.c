@@ -159,7 +159,7 @@ static char *expression(char *source)
     return *tex ? tex : NULL;
 }
 
-static gboolean render(const char *tex, gboolean display, int em)
+static gboolean render(const char *tex, gboolean display, int em, gsize print_pixels)
 {
     const char *mark = display ? "$$" : "$";
     /* itex requires named relations for both XML angle brackets. */
@@ -198,14 +198,15 @@ static gboolean render(const char *tex, gboolean display, int em)
         return FALSE;
     }
     IocTexSize size = { ceil(w) + 4, ceil(MAX(h, baseline)) + 4, round(baseline) + 2 };
-    if (!ioc_tex_size_valid(size)) {
+    guint scale = ioc_tex_scale(size, print_pixels);
+    if (!scale) {
         g_object_unref(view);
         return FALSE;
     }
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-        size.width * IOC_TEX_SCALE, size.height * IOC_TEX_SCALE);
+        size.width * scale, size.height * scale);
     cairo_t *cr = cairo_create(surface);
-    cairo_scale(cr, IOC_TEX_SCALE, IOC_TEX_SCALE);
+    cairo_scale(cr, scale, scale);
     cairo_translate(cr, 2, 2);
     cairo_scale(cr, zoom, zoom);
     lsm_dom_view_render(view, cr, 0, 0);
@@ -213,7 +214,7 @@ static gboolean render(const char *tex, gboolean display, int em)
     gboolean ok = cairo_status(cr) == CAIRO_STATUS_SUCCESS;
     cairo_destroy(cr);
     cairo_surface_flush(surface);
-    gsize bytes = (gsize)cairo_image_surface_get_stride(surface) * size.height * IOC_TEX_SCALE;
+    gsize bytes = (gsize)cairo_image_surface_get_stride(surface) * size.height * scale;
     ok = ok && cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS &&
          fwrite(&size, sizeof size, 1, stdout) == 1 &&
          fwrite(cairo_image_surface_get_data(surface), 1, bytes, stdout) == bytes;
@@ -223,7 +224,7 @@ static gboolean render(const char *tex, gboolean display, int em)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || setrlimit(RLIMIT_CPU, &(struct rlimit){ 2, 2 }))
+    if ((argc != 3 && argc != 4) || setrlimit(RLIMIT_CPU, &(struct rlimit){ 2, 2 }))
         return 1;
 #ifndef __SANITIZE_ADDRESS__
     if (setrlimit(RLIMIT_AS, &(struct rlimit){ 512 * 1024 * 1024, 512 * 1024 * 1024 }))
@@ -245,8 +246,10 @@ int main(int argc, char **argv)
         if (!FcConfigAppFontAddFile(FcConfigGetCurrent(), (const FcChar8 *)path))
             return 1;
     }
-    guint64 em;
-    if (!g_ascii_string_to_unsigned(argv[2], 10, 10, 64, &em, NULL))
+    guint64 em, print_pixels = 0;
+    if (!g_ascii_string_to_unsigned(argv[2], 10, 10, 64, &em, NULL) ||
+        (argc == 4 && (em != IOC_TEX_PRINT_EM ||
+                       !g_ascii_string_to_unsigned(argv[3], 10, 1, G_MAXSIZE, &print_pixels, NULL))))
         return 1;
-    return !render(tex, g_str_equal(argv[1], "display"), em);
+    return !render(tex, g_str_equal(argv[1], "display"), em, print_pixels);
 }

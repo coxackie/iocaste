@@ -8,7 +8,11 @@
 #define IJK "\"i\":[0],\"j\":[1],\"k\":[2]"
 #define MESH "\"type\":\"mesh3d\"," XYZ "," IJK
 #define GRID "\"type\":\"surface\",\"z\":[[0,1,2],[3,4,5]]"
-#define LINES "\"type\":\"scatter3d\",\"mode\":\"lines\""
+#define SCATTER(mode) "\"type\":\"scatter3d\",\"mode\":\"" mode "\""
+#define LINES SCATTER("lines")
+#define MARKERS SCATTER("markers")
+#define BOTH SCATTER("lines+markers")
+#define BW "\"colorscale\":[[0,\"#000000\"],[1,\"white\"]]"
 #define OVERLAY(line) "{\"data\":[{" MESH "},{" line "}]}"
 #define FIGURE(trace) "{\"data\":[{" trace "}]}"
 #define TYPED(type, data) "{\"dtype\":\"" type "\",\"bdata\":\"" data "\"}"
@@ -16,9 +20,25 @@
 static void check_mesh(const IocMesh *mesh)
 {
     g_assert_nonnull(mesh);
-    g_assert_cmpuint(mesh->n_vertices, >=, 3);
-    g_assert_cmpuint(mesh->n_indices, >=, 3);
+    g_assert_true(mesh->n_indices || mesh->n_segments || mesh->n_markers);
+    g_assert_true(mesh->n_indices ? mesh->n_vertices >= 3 : mesh->n_vertices == 0);
     g_assert_cmpuint(mesh->n_indices % 3, ==, 0);
+    guint indices = 0, palettes = 0;
+    for (guint i = 0; i < mesh->n_draws; i++) {
+        const IocDraw *draw = &mesh->draws[i];
+        g_assert_cmpuint(draw->n_indices, >, 0);
+        g_assert_cmpuint(draw->n_indices % 3, ==, 0);
+        indices += draw->n_indices;
+        g_assert_true((draw->stops != NULL) == (draw->n_stops != 0));
+        if (draw->n_stops) {
+            palettes++;
+            g_assert_cmpuint(draw->n_stops, >, 2);
+            g_assert_cmpuint(draw->n_stops, <=, 256);
+            g_assert_cmpfloat(draw->stops[0][3], ==, 0);
+            g_assert_cmpfloat(draw->stops[draw->n_stops - 1][3], ==, 1);
+        }
+    }
+    g_assert_cmpuint(indices, ==, palettes ? mesh->n_indices : 0);
     double max_radius = 0;
     for (guint i = 0; i < mesh->n_vertices; i++) {
         const float *v = mesh->vertices[i];
@@ -34,6 +54,7 @@ static void check_mesh(const IocMesh *mesh)
     }
     for (guint i = 0; i < mesh->n_segments; i++) {
         const IocSegment *s = &mesh->segments[i];
+        g_assert_true(s->start[0] != s->end[0] || s->start[1] != s->end[1] || s->start[2] != s->end[2]);
         g_assert_cmpfloat(s->width, >, 0);
         g_assert_cmpfloat(s->width, <=, 32);
         for (guint j = 0; j < 3; j++) {
@@ -48,10 +69,23 @@ static void check_mesh(const IocMesh *mesh)
             max_radius = MAX(max_radius, radius);
         }
     }
-    /* The full frame fits the unit sphere even if the mesh never reaches a corner. */
-    g_assert_cmpfloat(max_radius, >, 0);
+    for (guint i = 0; i < mesh->n_markers; i++) {
+        const IocMarker *m = &mesh->markers[i];
+        g_assert_cmpfloat(hypot(hypot(m->center[0], m->center[1]), m->center[2]), <=, 1.000001);
+        g_assert_cmpfloat(m->diameter, >, 0);
+        g_assert_cmpfloat(m->diameter, <=, 64);
+        g_assert_cmpfloat(m->edge_width, >=, 0);
+        for (guint j = 0; j < 3; j++) {
+            g_assert_true(m->rgb[j] >= 0 && m->rgb[j] <= 1);
+            g_assert_true(m->edge_rgb[j] >= 0 && m->edge_rgb[j] <= 1);
+        }
+    }
+    /* A lone marker may be at the origin. */
+    if (mesh->n_indices || mesh->n_segments)
+        g_assert_cmpfloat(max_radius, >, 0);
     const IocAxis *axes = mesh->scene.axes;
-    g_assert_cmpfloat_with_epsilon(hypot(hypot(axes[0].half, axes[1].half), axes[2].half), 1, 1e-6);
+    if (axes[0].high > axes[0].low || axes[1].high > axes[1].low || axes[2].high > axes[2].low)
+        g_assert_cmpfloat_with_epsilon(hypot(hypot(axes[0].half, axes[1].half), axes[2].half), 1, 1e-6);
     for (guint i = 0; i < mesh->n_indices; i++)
         g_assert_cmpuint(mesh->indices[i], <, mesh->n_vertices);
 }
@@ -69,10 +103,16 @@ static IocMesh *decode(const char *json)
         g_assert_true(ioc_mesh_candidate(yyjson_doc_get_root(doc)));
         check_mesh(a);
         g_assert_cmpmem(&a->scene, sizeof a->scene, &b->scene, sizeof b->scene);
-        g_assert_cmpuint(a->n_segments, ==, b->n_segments);
-        if (a->n_segments)
-            g_assert_cmpmem(a->segments, a->n_segments * sizeof *a->segments,
-                            b->segments, b->n_segments * sizeof *b->segments);
+        g_assert_cmpuint(a->n_draws, ==, b->n_draws);
+        for (guint i = 0; i < a->n_draws; i++) {
+            const IocDraw *x = &a->draws[i], *y = &b->draws[i];
+            g_assert_cmpuint(x->n_indices, ==, y->n_indices);
+            g_assert_cmpmem(x->stops, x->n_stops * sizeof *x->stops, y->stops, y->n_stops * sizeof *y->stops);
+        }
+        g_assert_cmpmem(a->segments, a->n_segments * sizeof *a->segments,
+                        b->segments, b->n_segments * sizeof *b->segments);
+        g_assert_cmpmem(a->markers, a->n_markers * sizeof *a->markers,
+                        b->markers, b->n_markers * sizeof *b->markers);
         g_assert_cmpmem(a->vertices, a->n_vertices * sizeof *a->vertices,
                         b->vertices, b->n_vertices * sizeof *b->vertices);
         g_assert_cmpmem(a->indices, a->n_indices * sizeof *a->indices,
@@ -226,12 +266,24 @@ static void normalization(void)
 static void degeneracy(void)
 {
     /* Repeated index, collinear, valid, lost on f32 conversion, valid reversed. */
-    g_autoptr(IocMesh) mesh = decode(FIGURE(
-        "\"type\":\"mesh3d\",\"x\":[0,1,2,0,1e-12],\"y\":[0,0,0,1,0],\"z\":[0,0,0,0,0],"
-        "\"i\":[1,0,0,0,3],\"j\":[1,1,2,4,1],\"k\":[2,2,3,3,0]"));
+    const char data[] = "\"type\":\"mesh3d\",\"x\":[0,1,2,0,1e-12],\"y\":[0,0,0,1,0],\"z\":[0,0,0,0,0],"
+                        "\"i\":[1,0,0,0,3],\"j\":[1,1,2,4,1],\"k\":[2,2,3,3,0]";
+    g_autofree char *plain = g_strdup_printf(FIGURE("%s"), data);
+    g_autoptr(IocMesh) mesh = decode(plain);
     g_assert_nonnull(mesh);
     const guint32 faces[] = { 0, 2, 3, 3, 1, 0 };
     g_assert_cmpmem(mesh->indices, mesh->n_indices * sizeof(guint32), faces, sizeof faces);
+    /* Face colors follow source faces, even through both degeneracy passes. */
+    g_autofree char *json = g_strdup_printf(FIGURE("%s,\"facecolor\":[\"#000000\",\"#ffffff\","
+        "\"rgb(255,0,0)\",\"#0000ff\",\"rgba(0,255,0,1)\"]"), data);
+    g_autoptr(IocMesh) colored = decode(json);
+    g_assert_nonnull(colored);
+    g_assert_cmpuint(colored->n_indices, ==, 6);
+    for (guint i = 0; i < 6; i++) {
+        guint v = colored->indices[i];
+        rgb(colored, v, i < 3, i >= 3, 0);
+        g_assert_cmpmem(colored->vertices[v], 3 * sizeof(float), mesh->vertices[faces[i]], 3 * sizeof(float));
+    }
     reject(FIGURE("\"type\":\"mesh3d\"," IJK ",\"x\":[1,2,3],\"y\":[2,4,6],\"z\":[3,6,9]"));
     reject(FIGURE("\"type\":\"mesh3d\"," IJK ",\"x\":[1,1,1],\"y\":[1,1,1],\"z\":[1,1,1]"));
     reject(FIGURE("\"type\":\"mesh3d\"," XYZ ",\"i\":[0],\"j\":[0],\"k\":[1]"));
@@ -261,12 +313,13 @@ static void surface_color(void)
         GRID ",\"xaxis\":\"x\",\"yaxis\":\"y\",\"zaxis\":\"z\",\"hidesurface\":false,\"opacity\":null,\"cmin\":1,\"cmax\":5,\"showscale\":true,"
         "\"colorscale\":[[0,\"#000000\"],[0.5,\"rgba(255,0,0,1)\"],[1,\"#FFFFFF\"]]"));
     g_assert_nonnull(mesh);
-    rgb(mesh, 0, 0, 0, 0);
-    rgb(mesh, 1, 0, 0, 0);
-    rgb(mesh, 2, .5, 0, 0);
-    rgb(mesh, 3, 1, 0, 0);
-    rgb(mesh, 4, 1, .5, .5);
-    rgb(mesh, 5, 1, 1, 1);
+    const float scale[][4] = { {0,0,0,0}, {1,0,0,.5}, {1,1,1,1} };
+    const float fractions[] = { 0, 0, .25, .5, .75, 1 };
+    g_assert_cmpuint(mesh->n_draws, ==, 1);
+    const IocDraw *draw = mesh->draws;
+    g_assert_cmpmem(draw->stops, draw->n_stops * sizeof *draw->stops, scale, sizeof scale);
+    for (guint i = 0; i < G_N_ELEMENTS(fractions); i++)
+        g_assert_cmpfloat(mesh->vertices[i][3], ==, fractions[i]);
     g_autoptr(IocMesh) clipped = decode(FIGURE(
         GRID ",\"zmin\":0,\"zmax\":2,\"colorscale\":[[0,\"#000000\"],[1,\"#00ff00\"]]"));
     g_assert_nonnull(clipped);
@@ -284,6 +337,164 @@ static void surface_color(void)
         GRID ",\"cmin\":-1.7e308,\"cmax\":1.7e308,\"colorscale\":[[0,\"#000000\"],[1,\"#ffffff\"]]"));
     g_assert_nonnull(huge);
     rgb(huge, 0, .5, .5, .5);
+}
+
+static void mixed(void)
+{
+    g_autoptr(IocMesh) mesh = decode("{\"data\":[{" MESH ",\"vertexcolor\":[\"Red\",\"rgb(0,255,0)\",\"rgba(0,0,255,1)\"]},"
+        "{" LINES ",\"x\":[2,3],\"y\":[0,1],\"z\":[0,8],\"zmin\":0,\"zmax\":5,\"line\":{\"shape\":\"linear\"}},"
+        "{" GRID ",\"x\":[2,3,4]," BW "},{" MARKERS ",\"x\":[1],\"y\":[3],\"z\":[0]}]}");
+    g_assert_nonnull(mesh);
+    g_assert_cmpuint(mesh->n_vertices, ==, 9);
+    g_assert_null(mesh->draws); /* Literal RGB and two-stop gradients still share one draw. */
+    const guint32 indices[] = { 0, 1, 2, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7 };
+    g_assert_cmpmem(mesh->indices, mesh->n_indices * sizeof *mesh->indices, indices, sizeof indices);
+    g_assert_cmpuint(mesh->n_segments, ==, 1);
+    g_assert_cmpuint(mesh->n_markers, ==, 1);
+    double s = 1 / sqrt(89); /* X from both solids, Y from marker, Z from path. */
+    xyz(mesh, 0, -4*s, -3*s, -8*s);
+    xyz(mesh, 8, 4*s, -s, 2*s);
+    g_assert_cmpmem(mesh->segments[0].start, 3 * sizeof(float), mesh->vertices[3], 3 * sizeof(float));
+    g_assert_cmpfloat_with_epsilon(mesh->segments[0].end[2], 8*s, 1e-6);
+    g_assert_cmpfloat_with_epsilon(mesh->markers[0].center[1], 3*s, 1e-6);
+    for (guint i = 0; i < 3; i++)
+        rgb(mesh, i, i == 0, i == 1, i == 2);
+    rgb(mesh, 8, 1, 1, 1); /* Color limits are local, unlike the fit. */
+}
+
+static void scalar_colors(void)
+{
+    g_autoptr(IocMesh) mesh = decode(FIGURE(MESH ",\"intensitymode\":\"vertex\",\"intensity\":"
+        TYPED("u1", "AAEC") ",\"cmin\":-1,\"cmax\":3," BW));
+    g_assert_nonnull(mesh);
+    rgb(mesh, 0, .25, .25, .25);
+    rgb(mesh, 2, .75, .75, .75);
+    g_autoptr(IocMesh) flat = decode(FIGURE(MESH ",\"intensity\":[7,7,7]," BW));
+    g_assert_nonnull(flat);
+    rgb(flat, 1, .5, .5, .5);
+    g_autoptr(IocMesh) constant = decode(FIGURE("\"type\":\"surface\",\"z\":[[7,7],[7,7]],\"zmin\":7,\"zmax\":7," BW));
+    g_assert_nonnull(constant);
+    rgb(constant, 0, .5, .5, .5);
+
+    g_autoptr(IocMesh) grids = decode("{\"data\":[{" GRID "," BW ",\"surfacecolor\":[[9,7,5],[3,1,-1]]},"
+        "{\"type\":\"surface\",\"z\":[[10,11,12],[13,14,15]]," BW ","
+        "\"surfacecolor\":{\"dtype\":\"u1\",\"shape\":\"2, 3\",\"bdata\":\"BQQDAgEA\"}}]}");
+    g_assert_nonnull(grids);
+    g_assert_cmpuint(grids->n_vertices, ==, 12);
+    for (guint i = 0; i < 12; i++) {
+        double t = 1 - (i % 6) / 5.;
+        rgb(grids, i, t, t, t);
+    }
+}
+
+#define CYCLE "\"colorscale\":[[0,\"red\"],[0.5,\"lime\"],[1,\"rgba(255,0,0,1)\"]]"
+#define STEPS "\"colorscale\":[[0,\"black\"],[0,\"red\"],[0.5,\"red\"],[0.5,\"blue\"],[1,\"blue\"],[1,\"white\"]]"
+
+static void scalar_runs(void)
+{
+    /* The first solid loses one face in each degeneracy pass, then splits
+     * into six corners. Neither operation may shift the palette bindings. */
+    g_autoptr(IocMesh) mesh = decode("{\"data\":[{\"type\":\"mesh3d\",\"x\":[0,1,1,0,1e-12],\"y\":[0,0,1,1,0],\"z\":[0,0,0,0,0],"
+        "\"i\":[0,0,0,0],\"j\":[0,1,4,2],\"k\":[1,2,3,3],\"facecolor\":[\"lime\",\"red\",\"lime\",\"blue\"]},"
+        "{" MESH ",\"intensitymode\":\"vertex\",\"intensity\":" TYPED("u1", "AAEC") "," CYCLE "},"
+        "{" MARKERS "," XYZ ",\"marker\":{\"color\":[0,1,2]," STEPS "}},"
+        "{" GRID ",\"cmin\":0,\"cmax\":4," CYCLE "},"
+        "{" GRID ",\"surfacecolor\":[[10,5,0],[0,5,10]]," STEPS "},"
+        "{" MESH ",\"vertexcolor\":[\"blue\",\"red\",\"lime\"]}]}");
+    g_assert_nonnull(mesh);
+    const guint counts[] = { 6, 3, 12, 12, 3 };
+    const guint first[] = { 0, 6, 9, 15, 21 };
+    g_assert_cmpuint(mesh->n_draws, ==, G_N_ELEMENTS(counts));
+    guint offset = 0;
+    for (guint i = 0; i < mesh->n_draws; i++) {
+        g_assert_cmpuint(mesh->draws[i].n_indices, ==, counts[i]);
+        g_assert_cmpuint(mesh->indices[offset], ==, first[i]);
+        offset += counts[i];
+    }
+    const IocDraw *draw = mesh->draws;
+    g_assert_null(draw[0].stops);
+    rgb(mesh, 0, 1, 0, 0);
+    rgb(mesh, 3, 0, 0, 1);
+    /* Equal endpoints use vertex RGB on surfaces, not mesh intensity. */
+    const float cycle[][4] = { {1,0,0,0}, {0,1,0,.5}, {1,0,0,1} };
+    g_assert_cmpmem(draw[1].stops, draw[1].n_stops * sizeof *draw[1].stops, cycle, sizeof cycle);
+    g_assert_null(draw[2].stops);
+    rgb(mesh, 9, 1, 0, 0);
+    rgb(mesh, 10, .5, .5, 0);
+    rgb(mesh, 11, 0, 1, 0);
+    const float steps[][4] = { {0,0,0,0}, {1,0,0,0}, {1,0,0,.5}, {0,0,1,.5}, {0,0,1,1}, {1,1,1,1} };
+    g_assert_cmpmem(draw[3].stops, draw[3].n_stops * sizeof *draw[3].stops, steps, sizeof steps);
+    for (guint i = 0; i < 3; i++) {
+        g_assert_cmpfloat(mesh->vertices[6 + i][3], ==, i * .5);
+        g_assert_cmpfloat(mesh->vertices[15 + i][3], ==, 1 - i * .5);
+    }
+    g_assert_null(draw[4].stops);
+    rgb(mesh, 21, 0, 0, 1);
+    g_assert_cmpuint(mesh->n_markers, ==, 3);
+    for (guint i = 0; i < 3; i++)
+        g_assert_cmpmem(mesh->markers[i].rgb, sizeof mesh->markers[i].rgb, steps[2*i + 1], sizeof mesh->markers[i].rgb);
+}
+
+static void scatter(void)
+{
+    g_autoptr(IocMesh) path = decode(FIGURE(LINES "," XYZ));
+    g_assert_nonnull(path);
+    g_assert_cmpuint(path->n_indices, ==, 0);
+    g_assert_cmpuint(path->n_markers, ==, 0);
+    g_assert_cmpuint(path->n_segments, ==, 2);
+    g_assert_cmpfloat_with_epsilon(path->segments[1].end[1], 1 / sqrt(5), 1e-6);
+
+    g_autoptr(IocMesh) one = decode(FIGURE(MARKERS ",\"x\":[9],\"y\":[-3],\"z\":[2],"
+        "\"marker\":{\"symbol\":\"circle\",\"size\":64,\"color\":\"rgba(0,154,250,1.000)\","
+        "\"line\":{\"color\":\"#ff0080\",\"width\":1.5}}"));
+    g_assert_nonnull(one);
+    g_assert_cmpuint(one->n_indices, ==, 0);
+    g_assert_cmpuint(one->n_segments, ==, 0);
+    g_assert_cmpuint(one->n_markers, ==, 1);
+    const IocMarker *m = one->markers;
+    const double position[] = { 9, -3, 2 };
+    for (guint j = 0; j < 3; j++) {
+        g_assert_cmpfloat(m->center[j], ==, 0);
+        g_assert_cmpfloat(one->scene.axes[j].low, ==, position[j]);
+        g_assert_cmpfloat(one->scene.axes[j].high, ==, position[j]);
+    }
+    g_assert_cmpfloat(m->diameter, ==, 64);
+    g_assert_cmpfloat_with_epsilon(m->rgb[1], 154./255, 1e-6);
+    g_assert_cmpfloat(m->edge_width, ==, 1.5);
+    g_assert_cmpfloat_with_epsilon(m->edge_rgb[2], 128./255, 1e-6);
+
+    g_autoptr(IocMesh) typed = decode(FIGURE(MARKERS ",\"x\":" TYPED("f4", "AAAAAAAAgD8AAMB/AACAPwAAAEA=")
+        ",\"y\":[0,0,200,1,1],\"z\":[0,1,200,4,5],\"marker\":{\"size\":" TYPED("u1", "AQIDBAU=")
+        ",\"color\":[0,1,2,3,4]," BW "}"));
+    g_assert_nonnull(typed);
+    g_assert_cmpuint(typed->n_markers, ==, 4);
+    g_assert_cmpfloat(typed->scene.axes[2].high, ==, 5);
+    g_assert_cmpfloat(typed->markers[2].diameter, ==, 4);
+    g_assert_cmpfloat(typed->markers[2].rgb[0], ==, .75);
+}
+
+static void combined(void)
+{
+    g_autoptr(IocMesh) mesh = decode("{\"data\":[{" BOTH ",\"x\":[0,1,null,2,3],\"y\":[0,0,99,0,0],\"z\":[0,0,99,0,0],"
+        "\"line\":{\"shape\":\"linear\",\"dash\":\"solid\",\"width\":3,\"color\":\"rgba(0,0,128,1.000)\"},"
+        "\"marker\":{\"symbol\":\"circle\",\"size\":[2,3,4,5,6],\"line\":{\"width\":0},"
+        "\"color\":[\"#ff0000\",\"#00ff00\",\"#ffffff\",\"#0000ff\",\"#000000\"]}},"
+        "{" LINES "," XYZ ",\"line\":{\"color\":\"red\",\"width\":2}}]}");
+    g_assert_nonnull(mesh);
+    g_assert_cmpuint(mesh->n_markers, ==, 4);
+    g_assert_cmpuint(mesh->n_segments, ==, 4);
+    g_assert_cmpfloat(mesh->scene.axes[1].high, ==, 1);
+    for (guint i = 0; i < 4; i++) {
+        const IocSegment *s = &mesh->segments[i / 2];
+        g_assert_cmpmem(i % 2 ? s->end : s->start, sizeof s->end, mesh->markers[i].center, sizeof s->end);
+        g_assert_cmpfloat(s->width, ==, 3);
+        g_assert_cmpfloat_with_epsilon(s->rgb[2], 128./255, 1e-6);
+    }
+    g_assert_cmpfloat(mesh->markers[2].diameter, ==, 5);
+    g_assert_cmpfloat(mesh->markers[2].rgb[2], ==, 1);
+    g_assert_cmpfloat(mesh->markers[2].rgb[0], ==, 0);
+    g_assert_cmpfloat(mesh->segments[2].rgb[0], ==, 1);
+    g_assert_cmpfloat(mesh->segments[3].width, ==, 2);
 }
 
 static void overlays(void)
@@ -314,19 +525,48 @@ static void overlays(void)
     g_assert_cmpuint(grid->n_segments, ==, 2);
     g_assert_cmpmem(grid->segments[1].start, sizeof s->start, grid->vertices[4], sizeof s->start);
     g_assert_cmpfloat_with_epsilon(grid->segments[1].end[2], 15 / sqrt(230), 1e-6);
-    rgb(grid, 5, 1, .84, .25);
+    g_assert_cmpuint(grid->n_draws, ==, 1);
+    g_assert_cmpfloat(grid->vertices[5][3], ==, 1);
+    const float gradient[][4] = { {.12f,.24f,.60f,0}, {.10f,.68f,.66f,.5f}, {1,.84f,.25f,1} };
+    g_assert_cmpmem(grid->draws->stops, grid->draws->n_stops * sizeof *grid->draws->stops, gradient, sizeof gradient);
 
-    g_autoptr(IocMesh) repeated = decode(OVERLAY(LINES ",\"x\":[0,0,1,null,null,1,0],"
-        "\"y\":[0,0,0,0,0,1,1],\"z\":[0,0,0,0,0,0,0]"));
+    g_autoptr(IocMesh) repeated = decode(OVERLAY(BOTH ",\"x\":[0,0,1,null,null,1,0],"
+        "\"y\":[0,0,0,0,0,0,0],\"z\":[0,0,0,0,0,0,0],\"marker\":{\"size\":[1,2,3,4,5,6,7]}"));
     g_assert_nonnull(repeated);
     g_assert_cmpuint(repeated->n_segments, ==, 2);
+    g_assert_cmpuint(repeated->n_markers, ==, 5);
+    const IocMarker *m = repeated->markers;
+    g_assert_cmpmem(m[0].center, sizeof m->center, m[1].center, sizeof m->center);
+    g_assert_cmpfloat(m[1].diameter, ==, 2);
+    g_assert_cmpfloat(m[3].diameter, ==, 6);
+}
+
+static void collapsed_paths(void)
+{
+    /* Only the first segment disappears in binary32. Keep the path and all marker styles. */
+    g_autoptr(IocMesh) mesh = decode(FIGURE(BOTH ",\"x\":[0,1e-10,1],\"y\":[0,0,0],\"z\":[0,0,0],"
+        "\"marker\":{\"size\":[1,2,3]}"));
+    g_assert_nonnull(mesh);
+    g_assert_cmpuint(mesh->n_segments, ==, 1);
+    g_assert_cmpuint(mesh->n_markers, ==, 3);
+    g_assert_cmpfloat(mesh->markers[1].diameter, ==, 2);
+    const IocSegment *s = mesh->segments;
+    g_assert_cmpmem(s->start, sizeof s->start, mesh->markers[1].center, sizeof s->start);
+    g_assert_cmpmem(s->end, sizeof s->end, mesh->markers[2].center, sizeof s->end);
+
+    /* Neither another trace, markers nor a different run across a gap can save a lost path. */
+    reject(OVERLAY(LINES ",\"x\":[0,1e-10],\"y\":[0,0],\"z\":[0,0]"));
+    reject(OVERLAY(BOTH ",\"x\":[0,1e-10],\"y\":[0,0],\"z\":[0,0]"));
+    reject(FIGURE(LINES ",\"x\":[0,1,null,0,1e-10],\"y\":[0,0,0,0,0],\"z\":[0,0,0,0,0]"));
+    reject(FIGURE(BOTH ",\"x\":[0,1e-10,null,0,1],\"y\":[0,0,0,0,0],\"z\":[0,0,0,0,0]"));
 }
 
 static void invalid_overlays(void)
 {
     const char *cases[] = {
-        FIGURE(LINES "," XYZ), OVERLAY("\"type\":\"scatter3d\",\"mode\":\"lines+markers\"," XYZ),
+        FIGURE(SCATTER("lines+text") "," XYZ), OVERLAY(BOTH "," XYZ ",\"marker\":{\"size\":0}"),
         OVERLAY(LINES "," XYZ ",\"marker\":{}"), OVERLAY(LINES "," XYZ ",\"connectgaps\":true"),
+        OVERLAY(LINES "," XYZ ",\"zmin\":0"), OVERLAY(LINES "," XYZ ",\"zmin\":2,\"zmax\":1"),
         OVERLAY(LINES "," XYZ ",\"scene\":\"scene2\""), OVERLAY(LINES "," XYZ ",\"visible\":false"),
         OVERLAY(LINES "," XYZ ",\"opacity\":0.4"), OVERLAY(LINES "," XYZ ",\"mode\":\"lines\""),
         OVERLAY(LINES ",\"x\":[1,2],\"y\":[1,2]"), OVERLAY(LINES ",\"x\":[1,2],\"y\":[1,2],\"z\":[1]"),
@@ -340,37 +580,92 @@ static void invalid_overlays(void)
         reject(cases[i]);
     const char *bad[] = { "null", "[]", "{\"color\":\"rgba(1,2,3,0.4)\"}", "{\"width\":-1}", "{\"width\":0}",
                           "{\"width\":33}", "{\"width\":true}", "{\"width\":1,\"width\":2}", "{\"color\":[0,1,2]}",
-                          "{\"colorscale\":[]}", "{\"color\":\"url(file)\"}", "{\"dash\":\"dash\"}" };
+                          "{\"colorscale\":[]}", "{\"color\":\"url(file)\"}", "{\"dash\":\"dash\"}", "{\"shape\":\"spline\"}" };
     for (guint i = 0; i < G_N_ELEMENTS(bad); i++) {
         g_autofree char *json = g_strdup_printf(OVERLAY(LINES "," XYZ ",\"line\":%s"), bad[i]);
         reject(json);
     }
 }
 
+static void invalid_markers(void)
+{
+    const char *bad[] = {
+        "\"symbol\":\"square\"", "\"opacity\":0.5", "\"sizemode\":\"area\"", "\"size\":0", "\"size\":64.01", "\"size\":true", "\"size\":1,\"size\":2",
+        "\"size\":1e-99", "\"size\":[1,1e-45,2]", "\"size\":1e-30", "\"line\":{\"width\":1e-40}",
+        "\"size\":[1,2]", "\"size\":[2,-1,2]", "\"size\":" TYPED("u1", "AAE!"), "\"color\":[0,1]", "\"color\":[0,null,1]",
+        "\"color\":\"rgba(1,2,3,0.9)\"", "\"color\":[\"red\",\"blue\"]", "\"color\":[\"#ffffff\",\"bogus\",\"#000000\"]",
+        "\"line\":{\"color\":\"rgba(1,2,3,0.5)\"}", "\"line\":{\"color\":[\"red\",\"blue\"]}", "\"line\":{\"width\":-1}",
+        "\"line\":{\"width\":33}", "\"line\":{\"dash\":\"dot\"}", "\"unknown\":1"
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(bad); i++) {
+        g_autofree char *json = g_strdup_printf(OVERLAY(MARKERS "," XYZ ",\"marker\":{%s}"), bad[i]);
+        reject(json);
+    }
+    reject(FIGURE(MARKERS ",\"x\":[null],\"y\":[1],\"z\":[2]"));
+    reject(FIGURE(MARKERS ",\"x\":[0,1],\"y\":[1],\"z\":[2,3]"));
+    reject(FIGURE(MARKERS "," XYZ ",\"marker\":[]"));
+    reject("{\"data\":[{" LINES "," XYZ "},{" MARKERS "," XYZ ",\"opacity\":0.5}]}");
+}
+
 static void overlay_limits(void)
 {
-    g_autoptr(GString) traces = g_string_new("{\"data\":[{" MESH "}");
+    g_autoptr(GString) solids = g_string_new("{" MESH "}");
+    g_autoptr(GString) scatter = g_string_new(NULL);
+    for (guint i = 1; i < 16; i++)
+        g_string_append(solids, ",{" GRID "}");
     for (guint i = 0; i < 32; i++)
-        g_string_append(traces, ",{" LINES "," XYZ "}");
-    g_autofree char *at = g_strconcat(traces->str, "]}", NULL);
+        g_string_append(scatter, ",{" BOTH "," XYZ "}");
+    g_autofree char *at = g_strconcat("{\"data\":[", solids->str, scatter->str, "]}", NULL);
     g_autoptr(IocMesh) many = decode(at);
     g_assert_nonnull(many);
+    g_assert_cmpuint(many->n_vertices, ==, 3 + 15 * 6);
     g_assert_cmpuint(many->n_segments, ==, 64);
-    g_string_append(traces, ",{" LINES "," XYZ "}]}");
-    reject(traces->str);
+    g_assert_cmpuint(many->n_markers, ==, 96);
+    g_autofree char *extra_solid = g_strconcat("{\"data\":[", solids->str, ",{" MESH "}]}", NULL);
+    g_autofree char *extra_scatter = g_strconcat("{\"data\":[{" MARKERS "," XYZ "}", scatter->str, "]}", NULL);
+    reject(extra_solid);
+    reject(extra_scatter);
 
-    g_autofree guint8 *buf = g_new(guint8, 65536);
-    for (guint i = 0; i < 65536; i++)
+    /* Combined samples count once; a gap still consumes one sample. */
+    g_autofree guint8 *buf = g_new(guint8, 65533);
+    for (guint i = 0; i < 65533; i++)
         buf[i] = i % 2;
-    g_autofree char *v = g_base64_encode(buf, 65536);
-    g_autofree char *big = g_strdup_printf("{\"data\":[{" GRID "},{" LINES ",\"x\":" TYPED("u1", "%s")
-        ",\"y\":" TYPED("u1", "%s") ",\"z\":" TYPED("u1", "%s") "}", v, v, v);
+    g_autofree char *v = g_base64_encode(buf, 65533);
+    g_autofree char *big = g_strdup_printf("{\"data\":[{" MARKERS ",\"x\":[0,null,1],\"y\":[0,0,0],\"z\":[0,0,0]},"
+        "{" BOTH ",\"x\":" TYPED("u1", "%s") ",\"y\":" TYPED("u1", "%s") ",\"z\":" TYPED("u1", "%s") "}", v, v, v);
     g_autofree char *limit = g_strconcat(big, "]}", NULL);
     g_autoptr(IocMesh) full = decode(limit);
     g_assert_nonnull(full);
-    g_assert_cmpuint(full->n_segments, ==, 65535);
-    g_autofree char *over = g_strconcat(big, ",{" LINES "," XYZ "}]}", NULL);
+    g_assert_cmpuint(full->n_segments, ==, 65532);
+    g_assert_cmpuint(full->n_markers, ==, 65535);
+    g_autofree char *over = g_strconcat(big, ",{" MARKERS ",\"x\":[0],\"y\":[0],\"z\":[0]}]}", NULL);
     reject(over);
+}
+
+static void marker_area(void)
+{
+    /* At 1x, this diameter's squared coverage and the border are both FLT_MIN. */
+    g_autoptr(IocMesh) tiny = decode(FIGURE(MARKERS "," XYZ ",\"marker\":{\"size\":1.0842021724855044e-19,"
+        "\"line\":{\"width\":1.1754943508222875e-38}}"));
+    g_assert_nonnull(tiny);
+    g_assert_cmpfloat(tiny->markers[0].diameter, ==, 0x1p-63f);
+    g_assert_cmpfloat(tiny->markers[0].edge_width, ==, G_MINFLOAT);
+
+    /* 4094 repeated 64px markers leave two 64px squares in the 16 Mi-pixel budget. */
+    g_autofree guint8 *buf = g_new0(guint8, 4094);
+    g_autofree char *v = g_base64_encode(buf, 4094);
+    g_autofree char *prefix = g_strdup_printf("{\"data\":[{" MARKERS ",\"x\":" TYPED("u1", "%s")
+        ",\"y\":" TYPED("u1", "%s") ",\"z\":" TYPED("u1", "%s") ",\"marker\":{\"size\":64}},"
+        "{" BOTH ",\"x\":[null,0,1],\"y\":[0,0,0],\"z\":[0,0,0],\"marker\":{\"size\":[64,32,32],\"line\":{\"width\":", v, v, v);
+    g_autofree char *at = g_strconcat(prefix, "16}}}]}", NULL);
+    g_autoptr(IocMesh) mesh = decode(at);
+    g_assert_nonnull(mesh);
+    g_assert_cmpuint(mesh->n_markers, ==, 4096);
+    g_assert_cmpuint(mesh->n_segments, ==, 1);
+    g_autofree char *border = g_strconcat(prefix, "16.5}}}]}", NULL);
+    g_autofree char *extra = g_strconcat(prefix, "16}}},{" MARKERS ",\"x\":[0],\"y\":[0],\"z\":[0],\"marker\":{\"size\":1}}]}", NULL);
+    reject(border);
+    reject(extra);
 }
 
 #define SCENE(contents) "{\"data\":[{" GRID "}],\"layout\":{\"scene\":{" contents "}}}"
@@ -425,6 +720,52 @@ static void presentation(void)
     g_assert_cmpfloat(dark->scene.axes[0].ink[2], >, .9f);
 }
 
+#define TEMPLATE(traces, contents) "{\"data\":[{" traces "}],\"layout\":{\"template\":{" contents "}}}"
+
+static void templates(void)
+{
+    g_autoptr(IocMesh) themed = decode(TEMPLATE(GRID "},{" BOTH "," XYZ,
+        "\"layout\":{\"scene\":{\"xaxis\":{\"type\":\"linear\",\"showbackground\":true,\"gridcolor\":\"white\",\"ticks\":\"\"}}},"
+        "\"data\":{\"surface\":[{\"type\":\"surface\",\"colorbar\":{}," BW "}],"
+        "\"scatter3d\":[{\"type\":\"scatter3d\",\"line\":{\"colorbar\":{}},\"marker\":{\"symbol\":\"circle\",\"colorbar\":{}}}],"
+        "\"mesh3d\":[{\"opacity\":0.5}]}"));
+    g_assert_nonnull(themed);
+    /* Explicit values win per leaf, not per object. Only used entries of each type matter. */
+    g_autoptr(IocMesh) overridden = decode("{\"data\":[{" MARKERS "," XYZ ",\"opacity\":1,\"marker\":{\"symbol\":\"circle\"}}],"
+        "\"layout\":{\"scene1\":{\"zaxis\":{\"type\":\"linear\"}},\"template\":{\"layout\":{\"scene\":{\"zaxis\":{\"type\":\"log\"}}},"
+        "\"data\":{\"scatter3d\":[{\"opacity\":0.5,\"marker\":{\"symbol\":\"square\"}},{\"visible\":false}]}}}}");
+    g_assert_nonnull(overridden);
+    g_autoptr(IocMesh) cycled = decode(TEMPLATE(LINES "," XYZ "},{" GRID "},{" MARKERS "," XYZ "},{" LINES "," XYZ,
+        "\"data\":{\"scatter3d\":[{\"marker\":{\"symbol\":\"square\"}},{\"line\":{\"dash\":\"dot\"}}]}"));
+    g_assert_nonnull(cycled);
+    g_autoptr(IocMesh) camera = decode("{\"data\":[{" MESH "}],\"layout\":{\"scene\":{\"camera\":{\"up\":{\"y\":0}}},"
+        "\"template\":{\"layout\":{\"scene\":{\"camera\":{\"up\":{\"y\":1}}}}}}}");
+    g_assert_nonnull(camera);
+    const char *bad[] = {
+        "{\"data\":[{" MESH "}],\"layout\":{\"scene\":{\"camera\":{\"up\":{\"z\":1}}},"
+            "\"template\":{\"layout\":{\"scene\":{\"camera\":{\"up\":{\"y\":1}}}}}}}",
+        "{\"data\":[{" MARKERS "," XYZ ",\"marker\":{\"color\":[1,2,3],\"coloraxis\":\"coloraxis\"}}],"
+            "\"layout\":{\"coloraxis\":{" BW "},\"template\":{\"layout\":{\"coloraxis\":{\"reversescale\":true}}}}}",
+        TEMPLATE(GRID, "\"layout\":{\"scene\":{\"xaxis\":{\"type\":\"log\"}}}"),
+        TEMPLATE(MESH, "\"layout\":{\"scene1\":{\"yaxis\":{\"range\":[1,2]}}}"),
+        TEMPLATE(GRID, "\"layout\":{\"scene\":{\"camera\":{\"up\":{\"y\":1}}}}"),
+        TEMPLATE(MESH, "\"data\":{\"mesh3d\":[{\"opacity\":0.5}]}"),
+        TEMPLATE(GRID ",\"opacity\":null", "\"data\":{\"surface\":[{\"opacity\":0}]}"),
+        TEMPLATE(GRID, "\"data\":{\"surface\":[{\"hidesurface\":true}]}"),
+        TEMPLATE(GRID, "\"data\":{\"surface\":[{\"colorscale\":[[0,\"red\"],[1,\"rgba(1,2,3,0.5)\"]]}]}"),
+        TEMPLATE(MARKERS "," XYZ ",\"marker\":{\"size\":4}", "\"data\":{\"scatter3d\":[{\"marker\":{\"symbol\":\"square\"}}]}"),
+        TEMPLATE(BOTH "," XYZ, "\"data\":{\"scatter3d\":[{\"marker\":{\"opacity\":0.5}}]}"),
+        TEMPLATE(LINES "," XYZ, "\"data\":{\"scatter3d\":[{\"line\":{\"dash\":\"dot\"}}]}"),
+        TEMPLATE(MARKERS "," XYZ "},{" MESH "},{" LINES "," XYZ, "\"data\":{\"scatter3d\":[{},{\"visible\":false}]}"),
+        TEMPLATE(LINES "," XYZ "},{" MARKERS "," XYZ "},{" BOTH "," XYZ,
+                 "\"data\":{\"scatter3d\":[{\"marker\":{\"symbol\":\"square\"}},{}]}"),
+        TEMPLATE(MESH, "\"data\":{\"mesh3d\":{\"visible\":false}}"),
+        TEMPLATE(GRID, "\"layout\":{\"scene\":{},\"scene\":{\"xaxis\":{\"type\":\"log\"}}}")
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(bad); i++)
+        reject(bad[i]);
+}
+
 static void invalid_presentation(void)
 {
     const char *bad[] = {
@@ -463,7 +804,9 @@ static void invalid_figures(void)
 {
     const char *cases[] = {
         "null", "[]", "{}", "{\"data\":[]}", "{\"data\":[null]}", FIGURE("\"type\":\"scatter3d\"," XYZ),
-        "{\"data\":[{" MESH "},{" GRID "}]}", "{\"data\":[{" MESH "}],\"frames\":[{}]}",
+        OVERLAY(GRID ",\"opacity\":0.5"), "{\"data\":[{" MESH "}],\"frames\":[{}]}",
+        OVERLAY("\"type\":\"mesh3d\"," XYZ ",\"i\":[0],\"j\":[1],\"k\":[3]"),
+        OVERLAY("\"type\":\"mesh3d\"," XYZ ",\"i\":[0],\"j\":[1],\"k\":[1]"),
         "{\"data\":[{" MESH "}],\"layout\":{\"scene2\":{\"camera\":{}}}}",
         "{\"data\":[{" GRID "}],\"layout\":{\"scene\":{\"xaxis\":{\"type\":\"log\"}}}}",
         "{\"data\":[{" MESH "}],\"layout\":{\"scene\":{\"zaxis\":{\"type\":\"date\"}}}}",
@@ -474,8 +817,13 @@ static void invalid_figures(void)
         FIGURE(GRID ",\"visible\":\"legendonly\""), FIGURE(GRID ",\"hidesurface\":true"),
         FIGURE(GRID ",\"connectgaps\":true"), FIGURE(GRID ",\"transpose\":true"),
         FIGURE(MESH ",\"opacity\":0.99"), FIGURE(GRID ",\"opacity\":\"1\""),
-        FIGURE(MESH ",\"opacity\":1,\"opacity\":0"), FIGURE(MESH ",\"intensity\":[1,2,3]"),
-        FIGURE(MESH ",\"facecolor\":[\"#ff0000\"]"), FIGURE(MESH ",\"vertexcolor\":[]"),
+        FIGURE(MESH ",\"opacity\":1,\"opacity\":0"), FIGURE(MESH ",\"intensity\":[1,2]"),
+        FIGURE(MESH ",\"intensity\":[1,null,3]"), FIGURE(MESH ",\"intensity\":[1,2,3],\"intensitymode\":\"bad\""),
+        FIGURE(MESH ",\"facecolor\":[\"#ff0000\",\"#00ff00\"]"), FIGURE(MESH ",\"vertexcolor\":[]"),
+        FIGURE(MESH ",\"facecolor\":[\"red\"],\"intensity\":[0,1,2]"), FIGURE(MESH ",\"vertexcolor\":[\"red\",\"blue\"]"),
+        OVERLAY(MESH ",\"facecolor\":[\"rgba(255,0,0,0.9)\"]"), FIGURE(MESH ",\"vertexcolor\":[1,2,3]"),
+        FIGURE(MESH ",\"vertexcolor\":[\"#ffffff\",\"rgba(1,2,3,0)\",\"#000000\"]"),
+        FIGURE(GRID ",\"surfacecolor\":[[1,2,3],[4,5,null]]"), FIGURE(GRID ",\"surfacecolor\":[[1,2],[3,4],[5,6]]"),
         FIGURE(GRID ",\"surfacecolor\":[[1,2],[3,4]]"), FIGURE(GRID ",\"opacityscale\":\"max\""),
         FIGURE(GRID ",\"reversescale\":true"), FIGURE(GRID ",\"coloraxis\":\"coloraxis\""),
         FIGURE(GRID ",\"contours\":{\"z\":{\"show\":true}}"), FIGURE(MESH ",\"transforms\":[{}]")
@@ -545,7 +893,7 @@ static void invalid_typed(void)
 
 static void invalid_colors(void)
 {
-    const char *colors[] = { "red", "#abc", "#112233ff", "#11xy33", "#112233\\u0000", "rgb(256,0,0)",
+    const char *colors[] = { "not-a-color", "#abc", "#112233ff", "#11xy33", "#112233\\u0000", "rgb(256,0,0)",
                              "rgb(-1,0,0)", "rgb(1.5,2,3)", "rgba(1,2,3,0.5)", "rgba(1,2,3,1.01)",
                              "rgb(1,2,3);alert(1)", "rgba(1,2,3)", "rgb(1,2,3,1)" };
     for (guint i = 0; i < G_N_ELEMENTS(colors); i++) {
@@ -554,11 +902,13 @@ static void invalid_colors(void)
     }
     const char *styles[] = {
         "\"colorscale\":[[0,\"#000000\"],[1,\"rgb(0,1,256)\"]]",
-        "\"colorscale\":\"Viridis\"", "\"colorscale\":[]", "\"colorscale\":[[0,\"#000000\"],[1,\"red\"]]",
+        "\"colorscale\":\"Viridis\"", "\"colorscale\":[]", "\"colorscale\":[[0,\"#000000\"],[1,\"invalid\"]]",
         "\"colorscale\":[[0,\"#000000\"],[1,\"rgba(1,2,3,0)\"]]", "\"colorscale\":[[0,\"#000000\"],[1,\"#ffffff\",1]]",
         "\"colorscale\":[[0.1,\"#000000\"],[1,\"#ffffff\"]]", "\"colorscale\":[[0,\"#000000\"],[0.8,\"#ffffff\"]]",
         "\"colorscale\":[[0,\"#000000\"],[0.7,\"#123456\"],[0.6,\"#abcdef\"],[1,\"#ffffff\"]]",
-        "\"cmin\":0", "\"zmin\":2,\"zmax\":1", "\"cmin\":0,\"cmax\":\"1\"", "\"cmin\":0,\"zmax\":2", "\"cmid\":0"
+        "\"colorscale\":[[0,\"black\"],[0.5,\"red\"],[0.500000001,\"blue\"],[1,\"white\"]]",
+        "\"colorscale\":[[0,\"black\"],[1e-40,\"red\"],[1,\"white\"]]",
+        "\"cmin\":0", "\"zmin\":2,\"zmax\":1", "\"zmin\":2,\"zmax\":2", "\"cmin\":0,\"cmax\":\"1\"", "\"cmin\":0,\"zmax\":2", "\"cmid\":0"
     };
     for (guint i = 0; i < G_N_ELEMENTS(styles); i++) {
         g_autofree char *json = g_strdup_printf(FIGURE(GRID ",%s"), styles[i]);
@@ -566,39 +916,54 @@ static void invalid_colors(void)
     }
 }
 
-static void limits(void)
+static void solid_limits(gboolean pair)
 {
     for (guint extra = 0; extra <= 1; extra++) {
-        guint vertices = 131072 + extra, faces = 262144 + extra;
+        /* A preceding GRID supplies six vertices; a preceding MESH supplies one face. */
+        guint vertices = 131072 + extra - (pair ? 6 : 0), faces = 262144 + extra - pair;
+        const char *shape = pair ? (extra ? "3,43689" : "2,65533") : (extra ? "3,43691" : "256,512");
         g_autofree guint8 *buf = g_malloc0(faces);
         g_autofree char *z = g_base64_encode(buf, vertices);
-        g_autofree char *grid = g_strdup_printf(FIGURE("\"type\":\"surface\",\"z\":{\"dtype\":\"u1\",\"shape\":\"%s\",\"bdata\":\"%s\"}"),
-                                                extra ? "3,43691" : "256,512", z);
+        g_autofree char *grid = g_strdup_printf(FIGURE("%s\"type\":\"surface\",\"z\":{\"dtype\":\"u1\",\"shape\":\"%s\",\"bdata\":\"%s\"}"),
+                                                pair ? GRID "},{" : "", shape, z);
         g_autofree char *i = g_base64_encode(buf, faces);
         memset(buf, 1, faces);
         g_autofree char *j = g_base64_encode(buf, faces);
         memset(buf, 2, faces);
         g_autofree char *k = g_base64_encode(buf, faces);
-        g_autofree char *triangles = g_strdup_printf(FIGURE("\"type\":\"mesh3d\"," XYZ ",\"i\":" TYPED("u1", "%s")
-                                                            ",\"j\":" TYPED("u1", "%s") ",\"k\":" TYPED("u1", "%s")), i, j, k);
+        g_autofree char *triangles = g_strdup_printf(FIGURE("%s\"type\":\"mesh3d\"," XYZ ",\"i\":" TYPED("u1", "%s")
+            ",\"j\":" TYPED("u1", "%s") ",\"k\":" TYPED("u1", "%s")), pair ? MESH "},{" : "", i, j, k);
+        if (extra) {
+            reject(grid);
+            reject(triangles);
+        } else {
+            g_autoptr(IocMesh) a = decode(grid);
+            g_autoptr(IocMesh) b = decode(triangles);
+            g_assert_nonnull(a);
+            g_assert_nonnull(b);
+            g_assert_cmpuint(a->n_vertices, ==, 131072);
+            g_assert_cmpuint(a->n_indices, ==, 6 * (pair ? 65532 + 2 : 255 * 511));
+            g_assert_cmpuint(b->n_indices, ==, 3 * 262144);
+        }
+    }
+}
+
+static void limits(void)
+{
+    solid_limits(FALSE);
+    solid_limits(TRUE);
+    for (guint extra = 0; extra <= 1; extra++) {
         g_autoptr(GString) scale = g_string_new("{\"data\":[{" GRID ",\"colorscale\":[");
         for (guint p = 0; p < 255 + extra; p++)
             g_string_append(scale, "[0,\"#112233\"],");
         g_string_append(scale, "[1,\"#ffffff\"]]}]}");
-        if (extra) {
-            reject(grid);
-            reject(triangles);
+        if (extra)
             reject(scale->str);
-        } else {
-            g_autoptr(IocMesh) a = decode(grid);
-            g_autoptr(IocMesh) b = decode(triangles);
-            g_autoptr(IocMesh) c = decode(scale->str);
-            g_assert_nonnull(a);
-            g_assert_nonnull(b);
-            g_assert_nonnull(c);
-            g_assert_cmpuint(a->n_vertices, ==, vertices);
-            g_assert_cmpuint(a->n_indices, ==, 6 * 255 * 511);
-            g_assert_cmpuint(b->n_indices, ==, 3 * faces);
+        else {
+            g_autoptr(IocMesh) mesh = decode(scale->str);
+            g_assert_nonnull(mesh);
+            g_assert_cmpuint(mesh->n_draws, ==, 1);
+            g_assert_cmpuint(mesh->draws->n_stops, ==, 256);
         }
     }
 }
@@ -612,10 +977,19 @@ int main(int argc, char **argv)
     g_test_add_func("/mesh/degeneracy", degeneracy);
     g_test_add_func("/mesh/mesh-color", mesh_color);
     g_test_add_func("/mesh/surface-color", surface_color);
+    g_test_add_func("/mesh/mixed", mixed);
+    g_test_add_func("/mesh/scalar-colors", scalar_colors);
+    g_test_add_func("/mesh/scalar-runs", scalar_runs);
+    g_test_add_func("/mesh/scatter", scatter);
+    g_test_add_func("/mesh/combined", combined);
+    g_test_add_func("/mesh/invalid/markers", invalid_markers);
     g_test_add_func("/mesh/overlays", overlays);
     g_test_add_func("/mesh/overlay-limits", overlay_limits);
+    g_test_add_func("/mesh/marker-area", marker_area);
+    g_test_add_func("/mesh/collapsed-paths", collapsed_paths);
     g_test_add_func("/mesh/invalid/overlays", invalid_overlays);
     g_test_add_func("/mesh/presentation", presentation);
+    g_test_add_func("/mesh/templates", templates);
     g_test_add_func("/mesh/invalid/presentation", invalid_presentation);
     g_test_add_func("/mesh/invalid/figures", invalid_figures);
     g_test_add_func("/mesh/invalid/geometry", invalid_geometry);

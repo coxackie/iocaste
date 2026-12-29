@@ -239,6 +239,30 @@ static void offline(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void saved_count(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    IocCell *cell = ioc_notebook_cell(book, 0);
+    guint64 count = 1000;
+    g_assert_true(ioc_cell_set_source(cell, "x = 4", -1, NULL));
+    g_assert_true(ioc_cell_set_execution(cell, &count, "[]", NULL));
+    IocWindow *w = open_book(book);
+    GtkWidget *setup = card(w, 0);
+    g_assert_cmpstr(label(setup, "status"), ==, "");
+    g_assert_null(g_object_get_data(G_OBJECT(setup), "output-source"));
+    edit(w, 0, "x = 5");
+    g_assert_cmpstr(label(setup, "status"), ==, "Count from earlier source");
+    g_assert_cmpstr(label(setup, "prompt"), ==, "[1000]");
+    edit(w, 0, "x = 4");
+    g_assert_cmpstr(label(setup, "status"), ==, "");
+    action(w, "clear");
+    edit(w, 0, "x = 5");
+    g_assert_cmpstr(label(setup, "status"), ==, "");
+    g_assert_false(ioc_cell_execution_count(cell, &count));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void folded(void)
 {
     IocNotebook *book = ioc_notebook_new();
@@ -300,6 +324,9 @@ static void folded(void)
     g_assert_false(gtk_widget_get_has_tooltip(GTK_WIDGET(w->title)));
     focused(w, 5);
     g_assert_false(gtk_widget_get_visible(error));
+    g_assert_cmpstr(label(skipped, "status"), ==, "Skipped");
+    GtkButton *fold = g_object_get_data(G_OBJECT(card(w, 0)), "outline-expand");
+    g_assert_cmpstr(gtk_button_get_label(fold), ==, "Show 3 folded cells · 1 failed");
     g_assert_null(label(skipped, "elapsed"));
     g_assert_null(mark(skipped));
     g_assert_null(mark(slow));
@@ -343,16 +370,91 @@ static void folded(void)
     finish(w);
 }
 
-static GtkWidget *find_button(GtkWidget *widget, const char *label)
+static GtkWidget *find_text(GtkWidget *widget, const char *text)
 {
-    if (GTK_IS_BUTTON(widget) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label))
+    if ((GTK_IS_BUTTON(widget) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), text)) ||
+        (GTK_IS_LABEL(widget) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(widget)), text)))
         return widget;
     for (GtkWidget *c = gtk_widget_get_first_child(widget); c; c = gtk_widget_get_next_sibling(c)) {
-        GtkWidget *button = find_button(c, label);
-        if (button)
-            return button;
+        GtkWidget *match = find_text(c, text);
+        if (match)
+            return match;
     }
     return NULL;
+}
+
+static void outcomes(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 0, "markdown"), "# Batch", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 1), "x = 1", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 2, "code"), "1 // x", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 3, "code"), "print(x)", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 4, "code"), "saved = x", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 5, "markdown"), "# Next", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 6, "code"), "42", -1, NULL));
+    IocWindow *w = python(book);
+    action(w, "run-section");
+    idle(w);
+    GtkWidget *failed = card(w, 2), *plot = card(w, 3), *setup = card(w, 4);
+    GtkWidget *output = g_object_get_data(G_OBJECT(failed), "output");
+    g_autofree char *before = ioc_cell_outputs_json(ioc_notebook_cell(book, 3));
+    ioc_editor_focus(w, 2);
+    action(w, "toggle-outputs");
+    edit(w, 1, "x = 0");
+    action(w, "fold-section");
+    action(w, "run-section");
+    ioc_editor_focus(w, 6);
+    action(w, "run");
+    idle(w);
+    focused(w, 6);
+    g_assert_false(gtk_widget_get_visible(failed));
+    g_assert_false(gtk_widget_is_visible(output));
+    g_assert_nonnull(find_text(GTK_WIDGET(w->overlay), "Failed at 3 · 2 skipped"));
+    g_assert_cmpstr(label(card(w, 6), "input-rail"), ==, "[7]");
+    g_assert_cmpstr(label(plot, "input-rail"), ==, "[3]");
+    g_assert_cmpstr(label(setup, "input-rail"), ==, "[4]");
+    g_autofree char *after = ioc_cell_outputs_json(ioc_notebook_cell(book, 3));
+    g_assert_cmpstr(after, ==, before);
+    g_assert_cmpstr(label(plot, "status"), ==, "Skipped · Previous output");
+    g_assert_cmpstr(label(setup, "status"), ==, "Skipped · Previous execution");
+    g_autofree char *json = ioc_notebook_serialize(book, NULL);
+    g_assert_null(strstr(json, "run-skipped"));
+    guint64 revision = ioc_notebook_revision(book);
+    GtkWidget *jump = find_text(GTK_WIDGET(w->overlay), "Go to Cell");
+    g_assert_true(GTK_IS_BUTTON(jump));
+    g_signal_emit_by_name(jump, "clicked");
+    focused(w, 2);
+    g_assert_true(gtk_widget_is_visible(output));
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    g_assert_cmpint(w->phase, ==, IOC_IDLE);
+    action(w, "toggle-outputs");
+    action(w, "go-back");
+    focused(w, 6);
+    action(w, "go-failed");
+    focused(w, 2);
+    g_assert_true(gtk_widget_is_visible(output));
+    ioc_editor_focus(w, 3);
+    action(w, "run");
+    g_assert_nonnull(g_object_get_data(G_OBJECT(plot), "run-skipped"));
+    g_assert_cmpstr(label(plot, "status"), ==, "Running…");
+    idle(w);
+    g_assert_null(g_object_get_data(G_OBJECT(plot), "run-skipped"));
+    g_assert_cmpstr(label(plot, "status"), ==, "");
+    ioc_editor_focus(w, 4);
+    action(w, "clear");
+    g_assert_null(g_object_get_data(G_OBJECT(setup), "run-skipped"));
+    g_assert_cmpstr(label(setup, "status"), ==, "");
+    finish(w);
+}
+
+static gboolean keep_toast(GSignalInvocationHint *hint, guint n, const GValue *values, gpointer data)
+{
+    (void)hint;
+    (void)n;
+    AdwToast **toast = data;
+    *toast = g_value_dup_object(values);
+    return FALSE;
 }
 
 static void invalidate(void)
@@ -371,7 +473,11 @@ static void invalidate(void)
     action(w, "go-failed");
     focused(w, 1);
     action(w, "reading");
+    g_autoptr(AdwToast) retired_toast = NULL;
+    g_signal_add_emission_hook(g_signal_lookup("dismissed", ADW_TYPE_TOAST), 0, keep_toast, &retired_toast, NULL);
     action(w, "clear-selected");
+    g_assert_nonnull(retired_toast);
+    g_assert_cmpstr(adw_toast_get_title(retired_toast), ==, "Failed at 2 · 0 skipped");
     g_assert_false(enabled(w, "go-failed"));
     g_assert_null(label(card(w, 1), "elapsed"));
     g_assert_null(mark(card(w, 1)));
@@ -392,11 +498,22 @@ static void invalidate(void)
     action(w, "run");
     idle(w);
     g_assert_true(enabled(w, "go-failed"));
+    ioc_editor_focus(w, 1);
+    g_signal_emit_by_name(retired_toast, "button-clicked");
+    focused(w, 1);
+    action(w, "move-up");
+    focused(w, 0);
+    g_assert_nonnull(find_text(GTK_WIDGET(w->overlay), "Failed at 2 · 0 skipped"));
+    GtkWidget *jump = find_text(GTK_WIDGET(w->overlay), "Go to Cell");
+    g_assert_true(GTK_IS_BUTTON(jump));
+    g_signal_emit_by_name(jump, "clicked");
+    focused(w, 1);
+    action(w, "move-up");
     g_autoptr(GtkWidget) retired = g_object_ref(card(w, 0));
     action(w, "delete");
     WAIT(dialog(w));
     const char *text = adw_alert_dialog_get_response_label(ADW_ALERT_DIALOG(dialog(w)), "delete");
-    GtkWidget *button = find_button(GTK_WIDGET(dialog(w)), text);
+    GtkWidget *button = find_text(GTK_WIDGET(dialog(w)), text);
     g_assert_nonnull(button);
     g_signal_emit_by_name(button, "clicked");
     WAIT(!dialog(w));
@@ -406,6 +523,44 @@ static void invalidate(void)
     g_assert_true(card(w, 0) != retired);
     g_assert_false(enabled(w, "go-failed"));
     g_assert_null(label(card(w, 0), "elapsed"));
+    finish(w);
+}
+
+static void nested_failures(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 0, "markdown"), "# Outer", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 1, "markdown"), "## Inner", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 2), "1 / 0", -1, NULL));
+    IocWindow *w = python(book);
+    ioc_editor_focus(w, 1);
+    action(w, "fold-section");
+    ioc_editor_focus(w, 0);
+    action(w, "fold-section");
+    GtkButton *outer = g_object_get_data(G_OBJECT(card(w, 0)), "outline-expand");
+    GtkButton *inner = g_object_get_data(G_OBJECT(card(w, 1)), "outline-expand");
+    for (guint i = 0; i < 2; i++) {
+        edit(w, 2, "1 / 0");
+        action(w, "run-section");
+        idle(w);
+        focused(w, 0);
+        g_assert_cmpstr(gtk_button_get_label(outer), ==, "Show 2 folded cells · 1 failed");
+        g_assert_cmpstr(gtk_button_get_label(inner), ==, "Show 1 folded cell · 1 failed");
+        if (!i) {
+            edit(w, 2, "42");
+            action(w, "run-section");
+            idle(w);
+        } else {
+            action(w, "clear-all");
+            WAIT(dialog(w));
+            const char *text = adw_alert_dialog_get_response_label(ADW_ALERT_DIALOG(dialog(w)), "clear");
+            g_signal_emit_by_name(find_text(GTK_WIDGET(dialog(w)), text), "clicked");
+            WAIT(!dialog(w));
+        }
+        g_assert_cmpstr(gtk_button_get_label(outer), ==, "Show 2 folded cells");
+        g_assert_cmpstr(gtk_button_get_label(inner), ==, "Show 1 folded cell");
+        g_assert_false(gtk_widget_get_visible(card(w, 2)));
+    }
     finish(w);
 }
 
@@ -446,6 +601,7 @@ static void skipped_retry(void)
     g_assert_true(gtk_widget_get_visible(g_object_get_data(G_OBJECT(retry), "elapsed")));
     g_assert_true(gtk_widget_has_css_class(mark(retry), "error"));
     g_assert_cmpstr(label(retry, "status"), ==, "Output from earlier source");
+    g_assert_null(g_object_get_data(G_OBJECT(retry), "run-skipped"));
     action(w, "go-failed");
     focused(w, 1);
 
@@ -455,6 +611,7 @@ static void skipped_retry(void)
     queued(retry);
     idle(w);
     g_assert_cmpstr(label(retry, "input-rail"), ==, "[1]");
+    g_assert_cmpstr(label(retry, "status"), ==, "Skipped · Output from earlier source");
     g_assert_cmpstr(label(retry, "elapsed"), ==, elapsed);
     g_assert_true(gtk_widget_has_css_class(mark(retry), "error"));
     action(w, "go-failed");
@@ -573,10 +730,13 @@ int main(int argc, char **argv)
     g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/progress/offline", offline);
+    g_test_add_func("/progress/saved-count", saved_count);
     if (g_strcmp0(g_getenv("IOC_LIVE_KERNEL"), "python3") == 0) {
         g_test_add_func("/progress/python-folded", folded);
+        g_test_add_func("/progress/python-outcomes", outcomes);
         g_test_add_func("/progress/python-invalidate", invalidate);
         g_test_add_func("/progress/python-skipped-retry", skipped_retry);
+        g_test_add_func("/progress/python-nested-failures", nested_failures);
         g_test_add_func("/progress/python-restart", restart);
         g_test_add_func("/progress/python-stream", stream);
     }

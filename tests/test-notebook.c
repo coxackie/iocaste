@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1417,6 +1418,41 @@ static void clean_save(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static void lock_contention(void)
+{
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 5 * G_TIME_SPAN_SECOND, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+    g_autofree char *dir = g_dir_make_tmp("iocaste-lock-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "book.ipynb", NULL);
+    g_autofree char *copy = g_build_filename(dir, "copy.ipynb", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    g_autofree char *original = read_file(path);
+    g_autofd int lock = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (guint dirty = 0; dirty < 2; dirty++) {
+        if (dirty)
+            g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), "pending", -1, NULL));
+        g_assert_cmpint(flock(lock, dirty ? LOCK_SH : LOCK_EX), ==, 0);
+        g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+        g_autoptr(GError) error = NULL;
+        g_assert_false(ioc_notebook_save(snapshot, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY);
+        g_assert_false(ioc_notebook_uncertain(snapshot));
+        g_assert_false(ioc_notebook_rebase(book, snapshot));
+        g_assert_cmpint(ioc_notebook_is_dirty(book), ==, dirty);
+    }
+    g_assert_true(ioc_notebook_save_as(book, copy, NULL));
+    g_assert_cmpint(flock(lock, LOCK_UN), ==, 0);
+    g_autofree char *after = read_file(path);
+    g_assert_cmpstr(after, ==, original);
+    g_assert_cmpint(g_unlink(copy), ==, 0);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static gboolean set_other_group(const char *path, gid_t current)
 {
     int n = getgroups(0, NULL);
@@ -1574,10 +1610,27 @@ int openat(int dir, const char *name, int flags, ...)
 /* Interpose only in this test executable. File and directory syncs bracket rename. */
 static enum {
     NORMAL, FAIL_FILE, FAIL_DIRECTORY, BARRIER, KILL_BEFORE, KILL_AFTER, MOVE_PARENT,
+    MOVE_AT_RENAME, REPLACE_AFTER_RENAME, ARRIVE_AT_RENAME,
     PRIVATE_NAMED, WIDEN_MODE, FAIL_MODE_SYNC, SWAP_DESTINATION, SWAP_DURING_MODE, SWAPPED,
 } sync_action;
 static int ready_fd, release_fd;
 static const char *from_path, *to_path;
+
+int renameat2(int src, const char *old, int dest, const char *name, unsigned flags)
+{
+    if (sync_action == MOVE_AT_RENAME || sync_action == ARRIVE_AT_RENAME) {
+        g_assert_cmpint(g_rename(from_path, to_path), ==, 0);
+        if (sync_action == MOVE_AT_RENAME)
+            g_assert_cmpint(g_mkdir(from_path, 0700), ==, 0);
+        sync_action = NORMAL;
+    }
+    int result = syscall(SYS_renameat2, src, old, dest, name, flags);
+    if (!result && sync_action == REPLACE_AFTER_RENAME) {
+        sync_action = NORMAL;
+        g_assert_cmpint(g_rename(from_path, to_path), ==, 0);
+    }
+    return result;
+}
 
 int fsync(int fd)
 {
@@ -1817,6 +1870,57 @@ static void moved_parent(gconstpointer data)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static void rename_boundary(gconstpointer data)
+{
+    int action = GPOINTER_TO_INT(data);
+    g_autofree char *dir = g_dir_make_tmp("iocaste-rename-XXXXXX", NULL);
+    g_autofree char *parent = g_build_filename(dir, "current", NULL);
+    g_autofree char *moved = g_build_filename(dir, "moved", NULL);
+    g_autofree char *path = g_build_filename(parent, "book.ipynb", NULL);
+    g_autofree char *other = g_build_filename(moved, "book.ipynb", NULL);
+    g_autofree char *outside = g_build_filename(dir, "outside.ipynb", NULL);
+    g_assert_cmpint(g_mkdir(parent, 0700), ==, 0);
+    for (guint create = action == ARRIVE_AT_RENAME; create < 2; create++) {
+        g_autoptr(IocNotebook) book = ioc_notebook_new();
+        if (!create)
+            g_assert_true(ioc_notebook_save_as(book, path, NULL));
+        g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), "pending", -1, NULL));
+        g_autofree char *pending = ioc_notebook_serialize(book, NULL);
+        g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+        if (action != MOVE_AT_RENAME)
+            g_assert_true(g_file_set_contents(outside, V4(""), -1, NULL));
+        from_path = action == MOVE_AT_RENAME ? parent : outside;
+        to_path = action == MOVE_AT_RENAME ? moved : path;
+        sync_action = action;
+        g_autoptr(GError) error = NULL;
+        gboolean saved = create ? ioc_notebook_save_as(snapshot, path, &error) : ioc_notebook_save(snapshot, &error);
+        from_path = to_path = NULL;
+        g_assert_cmpint(sync_action, ==, NORMAL);
+        g_assert_false(saved);
+        gboolean renamed = action != ARRIVE_AT_RENAME;
+        int code = renamed ? G_IO_ERROR_WRONG_ETAG : G_IO_ERROR_EXISTS;
+        g_assert_error(error, G_IO_ERROR, code);
+        g_assert_cmpint(ioc_notebook_uncertain(snapshot), ==, renamed);
+        g_assert_cmpint(ioc_notebook_rebase(book, snapshot), ==, renamed);
+        g_assert_cmpint(ioc_notebook_uncertain(book), ==, renamed);
+        g_assert_cmpint(ioc_notebook_is_dirty(book), ==, !renamed);
+        g_assert_cmpstr(ioc_notebook_path(book), ==, renamed ? path : NULL);
+        if (action == MOVE_AT_RENAME) {
+            g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+            g_autofree char *published = read_file(other);
+            g_assert_cmpstr(published, ==, pending);
+            g_assert_cmpint(g_unlink(other), ==, 0);
+            g_assert_cmpint(g_rmdir(moved), ==, 0);
+        } else {
+            g_autofree char *actual = read_file(path);
+            g_assert_cmpstr(actual, ==, V4(""));
+            g_assert_cmpint(g_unlink(path), ==, 0);
+        }
+    }
+    g_assert_cmpint(g_rmdir(parent), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void competing_saves(gconstpointer data)
 {
     gboolean create = GPOINTER_TO_INT(data);
@@ -1964,6 +2068,7 @@ int main(int argc, char **argv)
     g_test_add_func("/storage/execution", execution_saves);
     g_test_add_func("/storage/conflict", conflict);
     g_test_add_func("/storage/clean-save", clean_save);
+    g_test_add_func("/storage/lock-contention", lock_contention);
     g_test_add_data_func("/storage/group-writable", GINT_TO_POINTER(FALSE), shared_file);
     g_test_add_data_func("/storage/other-group", GINT_TO_POINTER(TRUE), shared_file);
     g_test_add_data_func("/storage/access-acl", GINT_TO_POINTER(FALSE), access_acl);
@@ -1977,6 +2082,9 @@ int main(int argc, char **argv)
     g_test_add_data_func("/storage/swap-during-mode", GINT_TO_POINTER(SWAP_DURING_MODE), staged_access);
     g_test_add_data_func("/storage/moved-parent", GINT_TO_POINTER(FALSE), moved_parent);
     g_test_add_data_func("/storage/moved-parent-create", GINT_TO_POINTER(TRUE), moved_parent);
+    g_test_add_data_func("/storage/move-at-rename", GINT_TO_POINTER(MOVE_AT_RENAME), rename_boundary);
+    g_test_add_data_func("/storage/replace-after-rename", GINT_TO_POINTER(REPLACE_AFTER_RENAME), rename_boundary);
+    g_test_add_data_func("/storage/arrive-at-rename", GINT_TO_POINTER(ARRIVE_AT_RENAME), rename_boundary);
     g_test_add_data_func("/storage/competing", GINT_TO_POINTER(FALSE), competing_saves);
     g_test_add_data_func("/storage/competing-create", GINT_TO_POINTER(TRUE), competing_saves);
     g_test_add_func("/storage/interrupted", interrupted_saves);

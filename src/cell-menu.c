@@ -44,6 +44,8 @@ static GMenu *build_menu(gboolean reading, gboolean many, gboolean gaps, gboolea
     g_menu_append(run, "Run Cells _Above", "win.run-above");
     g_menu_append(run, "Run from _Here to End", "win.run-below");
     g_menu_append(run, "Run _Section", "win.run-section");
+    g_menu_append(run, "Repeat Last Selection", "win.repeat-selected");
+    g_menu_append(run, "Restart Kernel and Run Through This Cell…", "win.restart-run-through");
     g_menu_append_submenu(menu, "Run Ran_ge", G_MENU_MODEL(run));
 
     g_autoptr(GMenu) insert = g_menu_new();

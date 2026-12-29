@@ -300,17 +300,25 @@ IocDraft *ioc_draft_claim(IocDraftStore *store, const char *id, GError **error)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(DIR, closedir)
 
-/* Bound work even for a damaged store with many empty or foreign entries.
- * Quota checks fail closed; recovery can still offer a partial result. */
-static GPtrArray *list_ids(int root, guint limit, guint *skipped, GError **error)
+static DIR *open_dir(int root, GError **error)
 {
     g_autofd int fd = openat(root, ".", DIR_FLAGS);
-    g_autoptr(DIR) dir = fd < 0 ? NULL : fdopendir(fd);
+    DIR *dir = fd < 0 ? NULL : fdopendir(fd);
     if (!dir) {
         io_error(error, "Listing draft storage");
         return NULL;
     }
     g_steal_fd(&fd);
+    return dir;
+}
+
+/* Bound work even for a damaged store with many empty or foreign entries.
+ * Quota checks fail closed; recovery can still offer a partial result. */
+static GPtrArray *list_ids(int root, guint limit, guint *skipped, GError **error)
+{
+    g_autoptr(DIR) dir = open_dir(root, error);
+    if (!dir)
+        return NULL;
     g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
     for (;;) {
         errno = 0;
@@ -594,18 +602,10 @@ static gboolean read_all(int fd, off_t offset, void *data, gsize size, GError **
     return TRUE;
 }
 
-static IocDraftRecord *load(IocDraft *draft, gsize *budget, GError **error)
+static IocDraftRecord *read_record(int fd, const char *id, gsize *budget, GError **error)
 {
-    g_autofd int root = lock_lease(draft, error);
-    if (root < 0)
-        return NULL;
-    close(g_steal_fd(&root));
-    if (draft->record < 0) {
-        fail(error, G_IO_ERROR_NOT_FOUND, "No published draft");
-        return NULL;
-    }
     struct stat st;
-    if (fstat(draft->record, &st) < 0) {
+    if (fstat(fd, &st) < 0) {
         io_error(error, "Checking draft size");
         return NULL;
     }
@@ -616,11 +616,11 @@ static IocDraftRecord *load(IocDraft *draft, gsize *budget, GError **error)
         return NULL;
     }
     *budget -= st.st_size;
-    if (!read_all(draft->record, 0, &header, sizeof header, error))
+    if (!read_all(fd, 0, &header, sizeof header, error))
         return NULL;
     gsize length = GUINT32_FROM_BE(header.length);
     guint64 timestamp = GUINT64_FROM_BE(header.timestamp_us);
-    if (memcmp(header.magic, MAGIC, sizeof header.magic) || memcmp(header.id, draft->id, sizeof header.id) ||
+    if (memcmp(header.magic, MAGIC, sizeof header.magic) || memcmp(header.id, id, sizeof header.id) ||
         !timestamp || timestamp > G_MAXINT64 || length != (gsize)st.st_size - sizeof header ||
         !memchr(header.origin, 0, sizeof header.origin) || !g_utf8_validate(header.origin, -1, NULL) ||
         (header.baseline[0] && !hex_digest(header.baseline))) {
@@ -632,7 +632,7 @@ static IocDraftRecord *load(IocDraft *draft, gsize *budget, GError **error)
         fail(error, G_IO_ERROR_NO_SPACE, "Insufficient memory to read draft");
         return NULL;
     }
-    if (!read_all(draft->record, sizeof header, json, length, error))
+    if (!read_all(fd, sizeof header, json, length, error))
         return NULL;
     json[length] = 0;
     guint8 digest[32];
@@ -653,6 +653,19 @@ static IocDraftRecord *load(IocDraft *draft, gsize *budget, GError **error)
     return record;
 }
 
+static IocDraftRecord *load(IocDraft *draft, gsize *budget, GError **error)
+{
+    g_autofd int root = lock_lease(draft, error);
+    if (root < 0)
+        return NULL;
+    close(g_steal_fd(&root));
+    if (draft->record < 0) {
+        fail(error, G_IO_ERROR_NOT_FOUND, "No published draft");
+        return NULL;
+    }
+    return read_record(draft->record, draft->id, budget, error);
+}
+
 IocDraftRecord *ioc_draft_load(IocDraft *draft, GError **error)
 {
     gsize budget = IOC_DRAFT_MAX_RECORD;
@@ -669,26 +682,82 @@ void ioc_draft_record_free(IocDraftRecord *record)
     g_free(record);
 }
 
-GPtrArray *ioc_draft_scan(IocDraftStore *store, guint *skipped, GError **error)
+static gboolean only_stage(int fd)
 {
+    g_autoptr(DIR) dir = open_dir(fd, NULL);
+    if (!dir)
+        return FALSE;
+    gboolean found = FALSE;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry)
+            return !errno && found;
+        const char *name = entry->d_name;
+        if (g_str_equal(name, ".") || g_str_equal(name, ".."))
+            continue;
+        if (found || !g_str_equal(name, STAGE))
+            return FALSE;
+        found = TRUE;
+    }
+}
+
+/* A private filename alone isn't proof of an interrupted first checkpoint.
+ * Pin and verify the complete v1 record without holding the root lock, then
+ * recheck the directory bindings, absence of a publication and stage identity
+ * under both locks. Never use discard here: it can remove a publication. */
+static gboolean reclaim_stage(IocDraft *draft, const struct stat *expected, gsize *budget, guint *skipped)
+{
+    g_autofd int fd = open_record(draft->fd, STAGE, expected, NULL);
+    if (fd < 0)
+        return FALSE;
+    g_autoptr(IocDraftRecord) record = read_record(fd, draft->id, budget, NULL);
+    if (!record)
+        return FALSE;
+    g_autofd int root = lock_lease(draft, NULL);
+    struct stat st;
+    if (root < 0 || !only_stage(draft->fd) || !lookup(draft->fd, STAGE, &st, NULL) ||
+        !private_file(&st) || !same(expected, &st) || expected->st_size != st.st_size ||
+        expected->st_ctim.tv_sec != st.st_ctim.tv_sec || expected->st_ctim.tv_nsec != st.st_ctim.tv_nsec ||
+        unlinkat(draft->fd, STAGE, 0) < 0)
+        return FALSE;
+    if (!check_binding(root, draft->id, draft->fd, NULL) || unlinkat(root, draft->id, AT_REMOVEDIR) < 0)
+        (*skipped)++;
+    return TRUE;
+}
+
+static GPtrArray *scan(IocDraftStore *store, gboolean reclaim, IocDraftScan *summary, GError **error)
+{
+    *summary = (IocDraftScan){0};
     g_autofd int root = lock_root(store, error);
     if (root < 0)
         return NULL;
-    guint missed = 0;
-    g_autoptr(GPtrArray) ids = list_ids(root, MAX_ENTRIES, &missed, error);
+    g_autoptr(GPtrArray) ids = list_ids(root, MAX_ENTRIES, &summary->skipped, error);
     if (!ids)
         return NULL;
     close(g_steal_fd(&root));
     GPtrArray *found = g_ptr_array_new_with_free_func((GDestroyNotify)ioc_draft_free);
-    gsize budget = IOC_DRAFT_MAX_TOTAL;
+    /* Damaged stages must not consume the read budget for published drafts. */
+    gsize budget = IOC_DRAFT_MAX_TOTAL, stage_budget = IOC_DRAFT_MAX_TOTAL;
     for (guint i = 0; i < ids->len; i++) {
         g_autoptr(GError) local = NULL;
         g_autoptr(IocDraft) draft = ioc_draft_claim(store, g_ptr_array_index(ids, i), &local);
         if (!draft) {
             if (!g_error_matches(local, G_IO_ERROR, G_IO_ERROR_BUSY) &&
                 !g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
-                missed++;
+                summary->skipped++;
             continue;
+        }
+        if (reclaim || draft->record < 0) {
+            struct stat st;
+            if (!lookup(draft->fd, STAGE, &st, NULL))
+                summary->skipped++;
+            else if (st.st_nlink) {
+                if (reclaim && draft->record < 0 && reclaim_stage(draft, &st, &stage_budget, &summary->skipped))
+                    summary->reclaimed++;
+                else
+                    summary->retained++;
+            }
         }
         if (draft->record < 0)
             continue;
@@ -696,9 +765,23 @@ GPtrArray *ioc_draft_scan(IocDraftStore *store, guint *skipped, GError **error)
         if (record)
             g_ptr_array_add(found, g_steal_pointer(&draft));
         else
-            missed++;
+            summary->skipped++;
     }
-    if (skipped)
-        *skipped = missed;
+    if (summary->reclaimed && fsync(store->root) < 0)
+        summary->skipped++;
     return found;
+}
+
+GPtrArray *ioc_draft_scan(IocDraftStore *store, guint *skipped, GError **error)
+{
+    IocDraftScan summary;
+    GPtrArray *found = scan(store, FALSE, &summary, error);
+    if (skipped)
+        *skipped = summary.skipped + summary.retained;
+    return found;
+}
+
+GPtrArray *ioc_draft_scan_startup(IocDraftStore *store, IocDraftScan *summary, GError **error)
+{
+    return scan(store, TRUE, summary, error);
 }

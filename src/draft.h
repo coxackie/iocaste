@@ -50,7 +50,18 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocDraftRecord, ioc_draft_record_free)
 
 /* Owned array of owned, locked IocDraft pointers. Steal an element to keep its
  * lease. Empty and active entries are ignored; optional skipped counts unsafe,
- * corrupt or over-budget entries, plus one if the 128-entry walk was cut short.
- * Load and parse as a notebook before offering recovery. Neither scanning nor
- * releasing the array deletes anything. */
+ * corrupt, stage-only or over-budget entries, plus one if the 128-entry walk
+ * was cut short.
+ * Load and parse as a notebook before offering recovery. This inspection and
+ * releasing the array are non-destructive. */
 GPtrArray *ioc_draft_scan(IocDraftStore *store, guint *skipped, GError **error);
+
+typedef struct {
+    guint skipped; /* Other scan or cleanup problems, excluding retained stages. */
+    guint reclaimed, retained;
+} IocDraftScan;
+
+/* Same ownership as inspection; summary is required. Only startup may reclaim
+ * a verified, unpublished stage in an otherwise empty, exclusively claimed
+ * lease. Never promote it. */
+GPtrArray *ioc_draft_scan_startup(IocDraftStore *store, IocDraftScan *summary, GError **error);

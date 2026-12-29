@@ -179,6 +179,45 @@ static void go_add(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void go_remove(void)
+{
+    IocWindow *w = open_book(notebook(8));
+    WAIT(!w->build_source);
+    guint64 revision = ioc_notebook_revision(w->book);
+    g_autoptr(GtkBitset) members = gtk_bitset_new_range(1, 3);
+    gtk_bitset_add(members, 6);
+    ioc_editor_select_set(w, members, 1, 3);
+    const guint remove[] = {2, 3, 1, 6}, active[] = {3, 6, 6, 6}, anchor[] = {1, 1, 6, 6};
+    for (guint i = 0; i < G_N_ELEMENTS(remove); i++) {
+        gboolean last = gtk_bitset_get_size(members) == 1;
+        g_assert_cmpstr(gtk_actionable_get_action_name(GTK_ACTIONABLE(w->run_button)), ==,
+                        last ? "win.run" : "win.run-selected");
+        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(w->run_button)), ==, last ? "Run" : "Run Selected");
+        action(w, "win.go-cell");
+        AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(w);
+        AdwAlertDialog *alert = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(window));
+        GtkWidget *field = adw_alert_dialog_get_extra_child(alert);
+        WAIT(gtk_widget_get_mapped(field));
+        g_autofree char *number = g_strdup_printf("%u", remove[i] + 1);
+        gtk_editable_set_text(GTK_EDITABLE(field), number);
+        g_assert_cmpstr(adw_alert_dialog_get_response_label(alert, "add"), ==, "_Remove from Selection");
+        g_assert_cmpint(adw_alert_dialog_get_response_enabled(alert, "add"), ==, !last);
+        GtkWidget *button = lookup(GTK_WIDGET(alert), last ? "_Cancel" : "_Remove from Selection");
+        g_assert_nonnull(button);
+        g_signal_emit_by_name(button, "clicked");
+        WAIT(!adw_application_window_get_visible_dialog(window));
+        if (!last)
+            gtk_bitset_remove(members, remove[i]);
+        g_assert_true(gtk_bitset_equals(w->selection, members));
+        g_assert_cmpuint(w->anchor, ==, anchor[i]);
+        g_assert_cmpuint(w->selected, ==, active[i]);
+        WAIT(gtk_widget_is_focus(ioc_editor_input(w, active[i])));
+    }
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void cancel(void)
 {
     IocWindow *w = open_book(notebook(96));
@@ -500,6 +539,90 @@ static void scroll(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static gboolean frame(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+{
+    (void)widget;
+    (void)clock;
+    guint *left = data;
+    return --*left > 0;
+}
+
+static void settle(IocWindow *w)
+{
+    guint left = 4;
+    gtk_widget_add_tick_callback(w->scroll, frame, &left, NULL);
+    WAIT(!left && !w->scroll_tick);
+}
+
+static void edit_scroll(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs a compositor frame clock");
+        return;
+    }
+    IocNotebook *book = notebook(25);
+    guint64 count = 25;
+    IocCell *last = ioc_notebook_cell(book, 24);
+    g_assert_true(ioc_cell_set_execution(last, &count,
+        "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"4\\n\"}]", NULL));
+    IocWindow *w = open_book(book);
+    ioc_editor_jump(w, 24);
+    WAIT(w->selected == 24 && !w->scroll_tick);
+    GtkWidget *view = ioc_editor_input(w, 24);
+    GtkTextBuffer *text = buffer(w, 24);
+    g_assert_true(visible(w, view));
+    graphene_rect_t before, after;
+    g_assert_true(gtk_widget_compute_bounds(view, w->scroll, &before));
+    gtk_text_buffer_insert_at_cursor(text, "x", -1);
+    settle(w);
+    g_assert_true(visible(w, view));
+    g_assert_true(gtk_widget_compute_bounds(view, w->scroll, &after));
+    g_assert_cmpfloat_with_epsilon(after.origin.y, before.origin.y, 1);
+
+    /* Deferred outputs can grow in separate batches, after both the jump
+     * and the edit have stopped requesting frames. */
+    gtk_text_buffer_insert_at_cursor(text, "y", -1);
+    settle(w);
+    GtkWidget *above = ioc_editor_input(w, 3);
+    for (int height = 1500; height <= 3000; height += 1500) {
+        gtk_widget_set_size_request(above, -1, height);
+        settle(w);
+        g_assert_true(visible(w, view));
+    }
+    gtk_text_buffer_undo(text);
+    settle(w);
+    g_assert_true(visible(w, view));
+    g_assert_true(gtk_widget_compute_bounds(view, w->scroll, &after));
+    g_assert_cmpfloat_with_epsilon(after.origin.y, before.origin.y, 1);
+
+    g_autofree char *wrapped = g_strnfill(6000, 'w');
+    gtk_text_buffer_insert_at_cursor(text, "\n", -1);
+    gtk_text_buffer_insert_at_cursor(text, wrapped, -1);
+    settle(w);
+    g_assert_cmpint(gtk_widget_get_height(view), >, gtk_widget_get_height(w->scroll));
+    GdkRectangle r;
+    gtk_text_view_get_cursor_locations(GTK_TEXT_VIEW(view), NULL, &r, NULL);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
+    graphene_point_t p;
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p));
+    g_assert_cmpfloat(p.y, >=, 0);
+    g_assert_cmpfloat(p.y + r.height, <=, gtk_widget_get_height(w->scroll));
+
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    gtk_text_buffer_insert_at_cursor(text, "z", -1);
+    gtk_adjustment_set_value(adj, 0);
+    settle(w);
+    gtk_widget_set_size_request(above, -1, 3500);
+    settle(w);
+    g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, 0);
+    gtk_text_buffer_insert_at_cursor(text, "a", -1);
+    ioc_editor_jump(w, 0);
+    settle(w);
+    focused(w, 0);
+    g_assert_true(visible(w, ioc_editor_input(w, 0)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -510,6 +633,7 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/navigation/jump", jump);
     g_test_add_func("/navigation/go-add", go_add);
+    g_test_add_func("/navigation/go-remove", go_remove);
     g_test_add_func("/navigation/cancel", cancel);
     g_test_add_func("/navigation/outline", outline);
     g_test_add_func("/navigation/find-jump", find_jump);
@@ -518,5 +642,6 @@ int main(int argc, char **argv)
     g_test_add_func("/navigation/scope", scoped);
     g_test_add_func("/navigation/line-numbers", line_numbers);
     g_test_add_func("/navigation/scroll", scroll);
+    g_test_add_func("/navigation/edit-scroll", edit_scroll);
     return g_test_run();
 }

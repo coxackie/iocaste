@@ -64,7 +64,7 @@ struct IocNotebook {
 
 struct IocCells {
     guint len;
-    IocCell **items;
+    IocCell **items; /* NULL slots keep the corresponding live cell during conversion. */
     Backing *spacing;
 };
 
@@ -327,15 +327,20 @@ const char *ioc_notebook_kernel(const IocNotebook *book)
     return c_string(yyjson_obj_get(spec, "name"));
 }
 
+const char *ioc_notebook_language_info(const IocNotebook *book, const char *key)
+{
+    if (book->kernel.id)
+        return NULL;
+    return c_string(yyjson_obj_get(yyjson_obj_get(metadata(book), "language_info"), key));
+}
+
 const char *ioc_notebook_language(const IocNotebook *book)
 {
     if (book->kernel.id)
         return book->kernel.language;
-    yyjson_val *meta = metadata(book);
-    const char *language = c_string(yyjson_obj_get(yyjson_obj_get(meta, "kernelspec"), "language"));
-    if (language && *language)
-        return language;
-    return c_string(yyjson_obj_get(yyjson_obj_get(meta, "language_info"), "name"));
+    yyjson_val *spec = yyjson_obj_get(metadata(book), "kernelspec");
+    const char *language = c_string(yyjson_obj_get(spec, "language"));
+    return language && *language ? language : ioc_notebook_language_info(book, "name");
 }
 
 static gboolean writable_kernelspec(yyjson_val *spec)
@@ -518,6 +523,11 @@ guint ioc_cells_count(const IocCells *cells)
     return cells ? cells->len : 0;
 }
 
+gboolean ioc_cells_keeps(const IocCells *cells, guint offset)
+{
+    return offset < ioc_cells_count(cells) && !cells->items[offset];
+}
+
 static void exchange_run(IocNotebook *book, guint first, guint remove, IocCell **out,
                          guint insert, IocCell **in)
 {
@@ -558,14 +568,26 @@ static gboolean exchange(IocNotebook *book, guint first, guint remove, IocCells 
         return TRUE;
     if (insert) {
         g_autoptr(GHashTable) ids = ids_except(book, first, remove);
+        guint unchanged = 0;
         for (guint i = 0; i < insert; i++) {
-            const char *id = in->items[i]->id;
+            const IocCell *cell = in->items[i];
+            if (!cell) {
+                if (remove != insert) {
+                    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid conversion range");
+                    return FALSE;
+                }
+                cell = ioc_notebook_cell(book, first + i);
+                unchanged++;
+            }
+            const char *id = cell->id;
             if (id && !g_hash_table_add(ids, (gpointer)id)) {
                 g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                             "Duplicate cell ID '%s'; use Paste to create a copy", id);
                 return FALSE;
             }
         }
+        if (unchanged == insert)
+            return TRUE;
     }
 
     /* One ownership transfer and spacing record for the entire edit. */
@@ -579,7 +601,12 @@ static gboolean exchange(IocNotebook *book, guint first, guint remove, IocCells 
         if (len > book->backing->n_slots && in)
             book->spacing = g_steal_pointer(&in->spacing);
     }
-    if (!indices) {
+    if (insert == remove) {
+        for (guint i = 0; i < insert; i++) {
+            if (in->items[i])
+                exchange_run(book, first + i, 1, out->items + i, 1, in->items + i);
+        }
+    } else if (!indices) {
         exchange_run(book, first, remove, out ? out->items : NULL, insert, in ? in->items : NULL);
     } else if (remove) {
         /* Remove from the right; restore from the left. In both directions
@@ -925,11 +952,13 @@ gsize ioc_cells_size(const IocCells *cells)
         return 0;
     gsize left = G_MAXSIZE - sizeof *cells;
     g_autoptr(GHashTable) seen = g_hash_table_new(g_direct_hash, g_direct_equal);
-    if (!charge_backing(&left, seen, cells->spacing))
+    if (!charge(&left, cells->len, sizeof *cells->items) || !charge_backing(&left, seen, cells->spacing))
         return G_MAXSIZE;
     for (guint i = 0; i < cells->len; i++) {
         const IocCell *cell = cells->items[i];
-        if (!charge(&left, sizeof *cell + sizeof cell + strlen(cell->kind) + 1, 1) ||
+        if (!cell)
+            continue;
+        if (!charge(&left, sizeof *cell + strlen(cell->kind) + 1, 1) ||
             (cell->id && !charge(&left, strlen(cell->id) + 1, 1)) ||
             (cell->source && !charge(&left, cell->source->allocated_len + sizeof(GString), 1)) ||
             (cell->edit && !charge(&left, cell->edit->allocated_len + sizeof(GString), 1)) ||
@@ -1332,7 +1361,7 @@ char *ioc_notebook_copy_indices(const IocNotebook *book, const guint *indices, g
     return copy_cells(book, 0, indices, n, error);
 }
 
-static IocCells *parse_range(char *json, GError **error)
+static IocCells *parse_range(char *json, gboolean conversion, GError **error)
 {
     gsize length = json ? strlen(json) : 0;
     g_autoptr(Backing) backing = backing_new(parse_json(json, length, error), json, length);
@@ -1349,6 +1378,8 @@ static IocCells *parse_range(char *json, GError **error)
     size_t i, n;
     yyjson_val *value;
     yyjson_arr_foreach(array, i, n, value) {
+        if (conversion && yyjson_is_null(value))
+            continue;
         IocCell *cell = cells->items[i] = g_new0(IocCell, 1);
         cell->backing = g_atomic_rc_box_acquire(backing);
         cell->slot = i;
@@ -1365,7 +1396,7 @@ IocCells *ioc_cells_paste(IocNotebook *book, const char *json, GError **error)
 {
     if (!can_edit(book, error))
         return NULL;
-    g_autoptr(IocCells) cells = parse_range(g_strdup(json), error);
+    g_autoptr(IocCells) cells = parse_range(g_strdup(json), FALSE, error);
     if (!cells)
         return NULL;
     g_autoptr(GHashTable) ids = ids_except(book, 0, 0);
@@ -1518,12 +1549,15 @@ IocCells *ioc_cells_transform(IocNotebook *book, guint first, guint n, const cha
         for (guint i = 0; i < n; i++) {
             if (i)
                 g_string_append_c(out, ',');
-            if (!write_cell(out, ioc_notebook_cell(book, first + i), target, NULL))
+            IocCell *cell = ioc_notebook_cell(book, first + i);
+            if (g_str_equal(cell->kind, target))
+                g_string_append(out, "null");
+            else if (!write_cell(out, cell, target, NULL))
                 goto failed;
         }
     }
     g_string_append_c(out, ']');
-    return parse_range(g_string_free(g_steal_pointer(&out), FALSE), error);
+    return parse_range(g_string_free(g_steal_pointer(&out), FALSE), !split && !merge, error);
 
 failed:
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not serialize transformed cells");

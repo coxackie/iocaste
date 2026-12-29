@@ -266,6 +266,90 @@ static void cancellation(IocWindow *w, CylleneSession *session, CancelMethod met
     output_contains(w, "42");
 }
 
+static void stop_queue(void)
+{
+    GMainContext *context = g_main_context_default();
+    g_assert_true(g_main_context_acquire(context));
+    IocNotebook *book = ioc_notebook_new();
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 1, "code"), "score += 1", -1, NULL));
+    g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, 2, "code"), "score += 10", -1, NULL));
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(!w->build_source && gtk_widget_get_mapped(GTK_WIDGET(w)) && enabled(w, "kernel"));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.kernel", "s", "python3"));
+    action(w, "allow-input");
+    action(w, "start");
+    WAIT(ioc_execution_idle_session(w));
+    g_autoptr(CylleneSession) session = g_object_ref(ioc_execution_idle_session(w));
+    GtkWidget *ask = g_ptr_array_index(w->rows, 0), *tail = g_ptr_array_index(w->rows, 1);
+    GtkWidget *independent = g_ptr_array_index(w->rows, 2);
+    g_autoptr(AdwDialog) old = NULL;
+    enum { CAUGHT, UNCAUGHT, AUTOMATIC, LOST };
+    for (int mode = CAUGHT; mode <= LOST; mode++) {
+        const char *code = mode == UNCAUGHT ? "score = 0\ninput('Dummy only')" :
+            mode == LOST ? "score = 0\ntry: input('Dummy only')\nexcept KeyboardInterrupt: import os; os._exit(1)" :
+            "score = 0\ntry: input('Dummy only')\nexcept KeyboardInterrupt: print('caught')";
+        ioc_editor_focus(w, 0);
+        gtk_text_buffer_set_text(editor(w), code, -1);
+        ioc_editor_select_range(w, 0, 1);
+        action(w, "run-selected");
+        ioc_editor_focus(w, 2);
+        action(w, "run");
+        WAIT(control(w, GTK_TYPE_ENTRY, NULL));
+        if (old)
+            g_signal_emit_by_name(old, "close-attempt");
+        g_assert_true(ioc_execution_pending(w, tail));
+        g_assert_true(ioc_execution_pending(w, independent));
+        g_set_object(&old, dialog(w));
+        if (mode == AUTOMATIC) {
+            action(w, "reading");
+            g_assert_cmpint(w->phase, ==, IOC_BUSY);
+            g_assert_true(ioc_execution_pending(w, tail));
+            g_assert_true(ioc_execution_pending(w, independent));
+        } else {
+            if (mode == CAUGHT)
+                adw_dialog_close(dialog(w));
+            else
+                g_signal_emit_by_name(button(w, "_Interrupt and Stop Queue"), "clicked");
+            g_assert_cmpint(w->phase, ==, IOC_INTERRUPTING);
+            g_assert_false(ioc_execution_pending(w, tail));
+            g_assert_false(ioc_execution_pending(w, independent));
+            g_assert_null(g_object_get_data(G_OBJECT(tail), "run-skipped"));
+            g_assert_false(enabled(w, "run"));
+            g_assert_false(enabled(w, "interrupt"));
+            g_assert_true(g_str_has_prefix(adw_window_title_get_subtitle(w->title), "Interrupting…"));
+            GtkLabel *status = g_object_get_data(G_OBJECT(ask), "status");
+            g_assert_cmpstr(gtk_label_get_text(status), ==, "Interrupting…");
+        }
+        if (mode == LOST) {
+            WAIT(w->phase == IOC_OFF && ADW_IS_ALERT_DIALOG(dialog(w)));
+            g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog(w))), ==, "Could Not Run Cell");
+            adw_dialog_close(dialog(w));
+            WAIT(!dialog(w));
+            output_contains(w, "11"); /* Retain the previous committed result. */
+            break;
+        }
+        idle(w, session);
+        output_contains(w, mode == UNCAUGHT ? "KeyboardInterrupt" : "caught");
+        g_assert_cmpint(enabled(w, "go-failed"), ==, mode == UNCAUGHT);
+        if (mode == AUTOMATIC)
+            action(w, "reading");
+        ioc_editor_focus(w, 0);
+        run(w, "print(score)");
+        idle(w, session);
+        yyjson_val *stream = yyjson_arr_get_first(ioc_cell_outputs(ioc_notebook_cell(book, 0)));
+        g_assert_true(yyjson_equals_str(yyjson_obj_get(stream, "text"), mode == AUTOMATIC ? "11\n" : "0\n"));
+    }
+    ioc_editor_focus(w, 0);
+    run(w, "6 * 7");
+    WAIT(ioc_execution_idle_session(w));
+    g_assert_true(ioc_execution_idle_session(w) != session);
+    output_contains(w, "42");
+    action(w, "shutdown");
+    WAIT(w->phase == IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_main_context_release(context);
+}
+
 static GtkDropDown *history(IocWindow *w)
 {
     action(w, "history");
@@ -285,8 +369,9 @@ static void recent(IocWindow *w, CylleneSession *session)
     run(w, code);
     idle(w, session);
     action(w, "history");
-    adw_dialog_close(dialog(w));
+    g_signal_emit_by_name(button(w, "_Cancel"), "clicked");
     WAIT(!dialog(w));
+    g_assert_true(ioc_execution_idle_session(w) == session);
     g_assert_false(cyllene_session_observations(session) & CYLLENE_OBSERVED_HISTORY_TAIL);
 
     /* An outstanding finish must not populate the next view. */
@@ -413,7 +498,9 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/interaction/policy", policy);
     g_test_add_func("/interaction/masked", masked);
-    if (python)
+    if (python) {
         g_test_add_func("/interaction/python", live);
+        g_test_add_func("/interaction/python-stop-queue", stop_queue);
+    }
     return g_test_run();
 }

@@ -23,6 +23,7 @@ GSubprocess *__wrap_g_subprocess_launcher_spawn(GSubprocessLauncher *launcher, G
                                                 const char *program, ...)
 {
     g_assert_cmpstr(program, ==, "/usr/bin/bwrap");
+    g_assert_null(child);
     const char *args[] = { "/proc/self/exe", stall ? "--stall" : "--reply", NULL };
     child = g_subprocess_launcher_spawnv(launcher, args, error);
     g_assert_nonnull(child);
@@ -43,6 +44,39 @@ static int helper(void)
     fwrite(&size, sizeof size, 1, stdout);
     fwrite(pixels, sizeof pixels, 1, stdout);
     return 0;
+}
+
+static void print_density(void)
+{
+    IocTexSize box = { 512, 512, 400 };
+    gsize low = 1024 * 1024;
+    g_assert_cmpuint(ioc_tex_scale(box, 0), ==, 2);
+    g_assert_cmpuint(ioc_tex_scale(box, 4 * low), ==, 4);
+    g_assert_cmpuint(ioc_tex_scale(box, 4 * low - 1), ==, 2);
+    g_assert_cmpuint(ioc_tex_scale(box, low - 1), ==, 0);
+    g_assert_cmpuint(ioc_tex_scale((IocTexSize){ 513, 512, 400 }, G_MAXSIZE), ==, 2);
+    g_assert_cmpuint(ioc_tex_scale((IocTexSize){ 100, 513, 400 }, G_MAXSIZE), ==, 2);
+    g_assert_cmpuint(ioc_tex_scale((IocTexSize){ 2049, 100, 80 }, G_MAXSIZE), ==, 2);
+    g_assert_cmpuint(ioc_tex_scale((IocTexSize){ 100, 1025, 400 }, G_MAXSIZE), ==, 0);
+}
+
+static void print_reply(void)
+{
+    g_autoptr(GString) tex = g_string_new("x");
+    IocTexSize size;
+    guint scale;
+    g_assert_null(ioc_tex_render_print(tex, TRUE, 0, &size, &scale, NULL));
+    g_assert_null(child);
+    /* The helper replies with four pixels. A short 600 ppi reply is not
+     * permission to reinterpret the bytes or launch a 300 ppi retry. */
+    g_assert_null(ioc_tex_render_print(tex, TRUE, 16, &size, &scale, NULL));
+    g_assert_true(g_subprocess_get_successful(child));
+    g_clear_object(&child);
+    g_autoptr(GBytes) image = ioc_tex_render_print(tex, TRUE, 4, &size, &scale, NULL);
+    g_assert_nonnull(image);
+    g_assert_cmpuint(scale, ==, 2);
+    g_assert_cmpuint(g_bytes_get_size(image), ==, 16);
+    g_clear_object(&child);
 }
 
 static void cancellation(void)
@@ -116,6 +150,8 @@ int main(int argc, char **argv)
         return 1;
     }
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/tex/print/density", print_density);
+    g_test_add_func("/tex/print/reply", print_reply);
     g_test_add_func("/tex/cancellation", cancellation);
     g_test_add_data_func("/tex/deadline/wait", GINT_TO_POINTER(TRUE), deadline);
     g_test_add_data_func("/tex/deadline/read", NULL, deadline);

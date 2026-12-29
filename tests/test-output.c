@@ -60,6 +60,31 @@ static IocOutput *replacement(IocOutput *old, const char *json, gsize limit)
     return next;
 }
 
+static void table_snapshots(void)
+{
+    const char *csv = "[{\"output_type\":\"display_data\",\"data\":{\"text/csv\":\"one,two\"}}]";
+    IocOutput *first = replacement(NULL, csv, 1024);
+    g_autoptr(GPtrArray) a = ioc_output_blocks(first, TRUE);
+    IocBlock *block = a->pdata[0];
+    g_assert_cmpint(ioc_block_table_kind(block), ==, IOC_TABLE_CSV);
+    IocPayload *held = ioc_payload_ref(block->payload);
+    IocOutput *same = replacement(first, csv, 1024);
+    g_autoptr(GPtrArray) b = ioc_output_blocks(same, TRUE);
+    IocBlock *shared = b->pdata[0];
+    g_assert_true(shared->payload == held);
+    g_assert_cmpint(ioc_block_table_kind(shared), ==, IOC_TABLE_CSV);
+    g_autoptr(IocOutput) changed = replacement(same,
+        "[{\"output_type\":\"display_data\",\"data\":{\"text/csv\":\"a,b\\nc\"}}]", 1024);
+    ioc_output_free(first);
+    ioc_output_free(same);
+    g_autoptr(GPtrArray) c = ioc_output_blocks(changed, TRUE);
+    g_assert_cmpint(ioc_block_table_kind(c->pdata[0]), ==, IOC_TABLE_NONE);
+    g_autoptr(IocTable) table = ioc_payload_table(held);
+    ioc_payload_unref(held);
+    g_assert_nonnull(table);
+    g_assert_cmpstr(ioc_table_cell(table, 0, 1)->text, ==, "two");
+}
+
 static void direct_outputs(void)
 {
     const char *first = "[{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"A\"}},"
@@ -314,6 +339,143 @@ static void errors(void)
     }
 }
 
+static void error_text(void)
+{
+    const char *cases[][2] = {
+        {"{\"ename\":\"ValueError\",\"evalue\":\"invalid\",\"traceback\":[\"line 1\",\"line 2\"]}",
+         "line 1\nline 2\nValueError: invalid"},
+        {"{\"ename\":\"ZeroDivisionError\",\"evalue\":\"division by zero\",\"traceback\":["
+         "\"ZeroDivisionError  Traceback (most recent call last)\",\"\\u001b[31mZeroDivisionError\\u001b[0m: division by zero\"]}",
+         "ZeroDivisionError  Traceback (most recent call last)\nZeroDivisionError: division by zero"},
+        {"{\"ename\":\"\\u001b[32mOops\\u001b[0m\",\"evalue\":\"λ\\u0000!\",\"traceback\":[\"at fit\"]}",
+         "at fit\nOops: λ␀!"},
+        {"{\"evalue\":\"missing name\"}", "Execution failed: missing name"},
+        /* Only streams interpret CR as a progress rewrite. */
+        {"{\"ename\":\"Oops\",\"evalue\":\"a\\rb\\r\\nc\"}", "Oops: ab\nc"},
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(IocOutput) out = ioc_output_new();
+        push(out, "error", cases[i][0]);
+        check_preview(out, cases[i][1]);
+        g_autofree char *json = ioc_output_json(out);
+        g_autoptr(yyjson_doc) doc = yyjson_read(json, strlen(json), 0);
+        g_autofree char *reader = ioc_output_read_text(yyjson_arr_get_first(yyjson_doc_get_root(doc)), NULL);
+        g_assert_cmpstr(reader, ==, cases[i][1]);
+    }
+}
+
+static void preview_ordinals(void)
+{
+    const char *json = "[{\"output_type\":\"stream\",\"text\":\"a\"},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"b\"}},"
+        "{\"output_type\":\"stream\",\"text\":\"c\"},{\"output_type\":\"stream\",\"text\":\"d\"},"
+        "{\"output_type\":\"error\",\"ename\":\"Oops\"},{\"output_type\":\"other\"},"
+        "{\"output_type\":\"stream\",\"text\":\"e\"},{\"output_type\":\"error\",\"ename\":\"Bad\"},"
+        "{\"output_type\":\"stream\",\"text\":\"f\"}]";
+    g_autoptr(yyjson_doc) doc = yyjson_read(json, strlen(json), 0);
+    g_autoptr(GPtrArray) blocks = ioc_output_saved_blocks(yyjson_doc_get_root(doc));
+    const guint expected[] = {0, 1, G_MAXUINT, 4, G_MAXUINT, 7, 8};
+    g_assert_cmpuint(blocks->len, ==, G_N_ELEMENTS(expected));
+    for (guint i = 0; i < blocks->len; i++) {
+        IocBlock *block = blocks->pdata[i];
+        g_assert_cmpuint(block->ordinal, ==, expected[i]);
+    }
+}
+
+static void error_after_limit(void)
+{
+    g_autofree char *line = g_strnfill(40000, 'x');
+    g_autofree char *stream = g_strdup_printf("{\"name\":\"stdout\",\"text\":\"%s\"}", line);
+    g_autofree char *error = g_strdup_printf("{\"ename\":\"FitFailed\",\"evalue\":\"bad\","
+        "\"traceback\":[\"%s\",\"FitFailed: bad\"]}", line);
+    g_autoptr(IocOutput) out = ioc_output_new();
+    push(out, "stream", stream);
+    push(out, "error", error);
+    push(out, "display_data", "{\"metadata\":{\"keep\":7},\"data\":{\"image/png\":\"abc\"}}");
+    push(out, "error", "{\"ename\":\"Second\",\"evalue\":\"λ\"}");
+    g_autofree char *raw = ioc_output_json(out);
+    g_autoptr(yyjson_doc) doc = yyjson_read(raw, strlen(raw), 0);
+    yyjson_val *records = yyjson_doc_get_root(doc);
+    g_autofree char *full = ioc_output_read_text(yyjson_arr_get(records, 1), NULL);
+    g_assert_true(g_str_has_prefix(full, line));
+    g_assert_cmpstr(full + strlen(line), ==, "\nFitFailed: bad");
+    for (int i = 0; i < 3; i++) {
+        g_autoptr(GPtrArray) blocks = i == 2 ? ioc_output_saved_blocks(records) : ioc_output_blocks(out, i == 1);
+        g_autofree char *text = join_blocks(blocks);
+        g_assert_nonnull(strstr(text, "FitFailed: bad"));
+        g_assert_true(g_str_has_suffix(text, "Second: λ"));
+        g_assert_cmpuint(blocks->len, ==, 4);
+        for (guint j = 0; j < blocks->len; j++) {
+            IocBlock *block = blocks->pdata[j];
+            g_assert_cmpint(block->error, ==, j == 1 || j == 3);
+            g_assert_cmpuint(block->ordinal, ==, j);
+        }
+        IocBlock *image = blocks->pdata[2];
+        g_assert_true(yyjson_equals_str(yyjson_obj_get(image->data, "image/png"), "abc"));
+        g_autofree char *metadata = yyjson_val_write(image->metadata, 0, NULL);
+        g_assert_cmpstr(metadata, ==, "{\"keep\":7}");
+        g_assert_cmpuint(strlen(text), <=, IOC_OUTPUT_PREVIEW_LIMIT + 64);
+        g_assert_nonnull(strstr(text, "output truncated"));
+        g_assert_true(g_utf8_validate(text, -1, NULL));
+    }
+    g_autofree char *same = ioc_output_json(out);
+    g_assert_cmpstr(same, ==, raw);
+}
+
+static void error_limits(void)
+{
+    g_autofree char *invisible = g_strnfill(160000, 'x');
+    g_autofree char *stream = g_strdup_printf("{\"text\":\"start\\u001b]%s\\u0007end\"}", invisible);
+    g_autoptr(IocOutput) out = ioc_output_new();
+    push(out, "stream", stream);
+    push(out, "execute_reply", "{\"status\":\"error\",\"ename\":\"FitFailed\",\"evalue\":\"bad\"}");
+    g_autofree char *provisional = live_preview(out);
+    g_assert_null(strstr(provisional, "FitFailed"));
+    g_autoptr(GPtrArray) complete = ioc_output_blocks(out, TRUE);
+    g_assert_cmpuint(complete->len, ==, 2);
+    IocBlock *reply = complete->pdata[1];
+    g_assert_true(reply->error);
+    g_assert_cmpuint(reply->ordinal, ==, 1);
+    g_assert_cmpstr(reply->text, ==, "FitFailed: bad");
+    g_autofree char *json = ioc_output_json(out);
+    g_autofree char *reopened = saved_preview(json);
+    g_assert_true(g_str_has_suffix(reopened, "FitFailed: bad"));
+
+    g_autoptr(IocOutput) many = ioc_output_new();
+    g_autoptr(GString) value = g_string_new(NULL);
+    for (int i = 0; i < 512; i++)
+        g_string_append(value, "λπ");
+    g_autofree char *error = g_strdup_printf("{\"ename\":\"Bad%s\",\"evalue\":\"why %s\"}", value->str, value->str);
+    for (int i = 0; i < 300; i++)
+        push(many, "error", error);
+    g_autoptr(GPtrArray) blocks = ioc_output_blocks(many, TRUE);
+    g_assert_cmpuint(blocks->len, ==, 257);  /* 256 records and one truncation notice. */
+    gsize bytes = 0;
+    for (guint i = 0; i < blocks->len; i++) {
+        IocBlock *block = blocks->pdata[i];
+        bytes += strlen(block->text);
+        g_assert_true(g_utf8_validate(block->text, -1, NULL));
+        if (i < 256) {
+            g_assert_true(g_str_has_prefix(block->text, "Badλ"));
+            g_assert_nonnull(strstr(block->text, "…: why λ"));
+        } else {
+            g_assert_nonnull(strstr(block->text, "output truncated"));
+        }
+    }
+    g_assert_cmpuint(bytes, <=, IOC_OUTPUT_PREVIEW_LIMIT + 64);
+    g_autofree char *raw = ioc_output_json(many);
+    g_autoptr(yyjson_doc) doc = yyjson_read(raw, strlen(raw), 0);
+    g_autofree char *full = ioc_output_read_text(yyjson_arr_get_first(yyjson_doc_get_root(doc)), NULL);
+    g_autofree char *expected = g_strdup_printf("Bad%s: why %s", value->str, value->str);
+    g_assert_cmpstr(full, ==, expected);
+
+    g_autofree char *trace = g_strnfill(IOC_OUTPUT_READER_LIMIT, 'a');
+    g_autofree char *huge = g_strdup_printf("{\"output_type\":\"error\",\"ename\":\"FitFailed\","
+        "\"evalue\":\"bad\",\"traceback\":[\"%s\"]}", trace);
+    g_autoptr(yyjson_doc) record = yyjson_read(huge, strlen(huge), 0);
+    g_assert_null(ioc_output_read_text(yyjson_doc_get_root(record), NULL));
+}
+
 static void shell_error(void)
 {
     g_autoptr(IocOutput) out = ioc_output_new();
@@ -498,6 +660,8 @@ static void split_progress(void)
         g_autoptr(yyjson_doc) doc = yyjson_read(saved, strlen(saved), 0);
         g_autoptr(GPtrArray) restored = ioc_output_saved_blocks(yyjson_doc_get_root(doc));
         check_styles(restored, expected, spans, G_N_ELEMENTS(spans));
+        g_autoptr(GPtrArray) report = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+        check_styles(report, expected, spans, G_N_ELEMENTS(spans));
     }
 }
 
@@ -596,6 +760,277 @@ static void preview_limits(void)
     check_preview(out, shortened);
 }
 
+static void report_wave(void)
+{
+    g_autoptr(yyjson_doc) doc = yyjson_read_file("tests/fixtures/wave-6.ipynb", YYJSON_READ_NUMBER_AS_RAW, NULL, NULL);
+    g_assert_nonnull(doc);
+    yyjson_val *cell = yyjson_arr_get(yyjson_obj_get(yyjson_doc_get_root(doc), "cells"), 4);
+    g_assert_true(yyjson_equals_str(yyjson_obj_get(cell, "id"), "quarter-hours"));
+    yyjson_val *outputs = yyjson_obj_get(cell, "outputs");
+    yyjson_val *lines = yyjson_obj_get(yyjson_arr_get_first(outputs), "text");
+    g_assert_cmpuint(yyjson_arr_size(lines), ==, 672);
+    g_autoptr(GPtrArray) report = ioc_output_report_blocks(outputs);
+    g_assert_cmpuint(report->len, ==, 1);
+    IocBlock *log = report->pdata[0];
+    g_assert_false(log->truncated);
+    g_assert_cmpuint(strlen(log->text), >, IOC_OUTPUT_PREVIEW_LIMIT);
+    const char *next = log->text;
+    size_t i, n;
+    yyjson_val *line;
+    yyjson_arr_foreach(lines, i, n, line) {
+        g_assert_true(g_str_has_prefix(next, yyjson_get_str(line)));
+        next += yyjson_get_len(line);
+    }
+    g_assert_cmpstr(next, ==, "");
+    g_assert_nonnull(strstr(log->text, "Sun 23:45"));
+    g_autoptr(GPtrArray) preview = ioc_output_saved_blocks(outputs);
+    IocBlock *short_log = preview->pdata[0];
+    g_assert_true(short_log->truncated);
+    g_assert_null(strstr(short_log->text, "Sun 23:45"));
+}
+
+static void report_progress(void)
+{
+    g_autoptr(GString) records = g_string_new("[");
+    for (guint i = 0; i < 12000; i++)
+        g_string_append(records, "{\"output_type\":\"stream\",\"text\":[\"working...\",\" 99%\\r\"]},");
+    g_string_append(records,
+        "{\"output_type\":\"stream\",\"text\":\"\\u001b[1;3\"},"
+        "{\"output_type\":\"stream\",\"text\":\"2mλ\\r\"},"
+        "{\"output_type\":\"stream\",\"text\":[\"\\n\\u001b]secret\",\"\\u001b\"]},"
+        "{\"output_type\":\"stream\",\"text\":\"\\\\OK\\r\"},"
+        "{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":\"old\\r!\"},"
+        "{\"output_type\":\"error\",\"ename\":\"Failed\",\"evalue\":\"why\",\"traceback\":[\"where\"]}]");
+    g_autoptr(yyjson_doc) doc = yyjson_read(records->str, records->len, 0);
+    g_autoptr(GPtrArray) report = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+    g_assert_cmpuint(report->len, ==, 2);
+    IocBlock *log = report->pdata[0], *error = report->pdata[1];
+    g_assert_cmpuint(log->ordinal, ==, G_MAXUINT);
+    g_assert_false(log->truncated);
+    g_assert_cmpstr(log->text, ==, "λ\nOK\n[stderr] !");
+    g_assert_cmpuint(log->spans->len, ==, 2);
+    IocSpan span = g_array_index(log->spans, IocSpan, 1);
+    g_assert_cmpuint(span.start, ==, 3);
+    g_assert_cmpuint(span.end, ==, 5);
+    g_assert_true(span.bold);
+    g_assert_cmpuint(span.foreground, ==, 32);
+    g_assert_true(error->error);
+    g_assert_cmpuint(error->ordinal, ==, 12005);
+    g_assert_cmpuint(error->trace_len, ==, 5);
+    g_assert_cmpstr(error->text, ==, "where\nFailed: why");
+}
+
+static void check_report_bounds(GPtrArray *blocks)
+{
+    gsize bytes = 0;
+    g_assert_cmpuint(blocks->len, <=, 2048);
+    for (guint i = 0; i < blocks->len; i++) {
+        IocBlock *block = blocks->pdata[i];
+        g_assert_true(g_utf8_validate(block->text, -1, NULL));
+        bytes += strlen(block->text);
+        if (block->truncated)
+            g_assert_nonnull(strstr(block->text, "truncated"));
+    }
+    g_assert_cmpuint(bytes, <=, IOC_OUTPUT_REPORT_LIMIT);
+}
+
+static void report_mime(void)
+{
+    g_autofree char *large = g_strnfill(65536, 'a');
+    g_autofree char *records = g_strdup_printf(
+        "[{\"output_type\":\"execute_result\",\"metadata\":{\"k\":true},\"data\":{\"text/plain\":\"rounded\","
+        "\"application/json\":[\"%s\",1e400,123456789012345678901234567890,-0.1200E+2]}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/markdown\":\"%s\",\"text/plain\":\"short\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"h\",\"text/markdown\":\"m\",\"text/plain\":\"p\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":[\"bad\",false],\"text/csv\":[\"x,\",\"y\"]}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"application/json\":\"[1,null]\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"application/json\":null}}]", large, large);
+    g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), YYJSON_READ_NUMBER_AS_RAW);
+    yyjson_val *outputs = yyjson_doc_get_root(doc);
+    g_autoptr(GPtrArray) report = ioc_output_report_blocks(outputs);
+    g_autofree char *json = g_strdup_printf("[\n  \"%s\",\n  1e400,\n  123456789012345678901234567890,\n  -0.1200E+2\n]", large);
+    const char *expected[] = { json, large, "p", "x,y", "\"[1,null]\"", "null" };
+    g_assert_cmpuint(report->len, ==, G_N_ELEMENTS(expected));
+    for (guint i = 0; i < report->len; i++) {
+        IocBlock *block = report->pdata[i];
+        g_assert_false(block->truncated);
+        g_assert_cmpuint(block->ordinal, ==, i);
+        g_assert_true(block->record == yyjson_arr_get(outputs, i));
+        g_assert_true(block->data == yyjson_obj_get(block->record, "data"));
+        g_assert_true(block->metadata == yyjson_obj_get(block->record, "metadata"));
+        g_assert_cmpstr(block->text, ==, expected[i]);
+    }
+    g_autoptr(GPtrArray) preview = ioc_output_saved_blocks(outputs);
+    g_assert_cmpstr(((IocBlock *)preview->pdata[0])->text, ==, "rounded");
+}
+
+static void report_json_budget(void)
+{
+    const char *pretty = "{\n  \"x\": 1.25e-12\n}";
+    const guint remaining[] = { strlen(pretty), 14, 8, 0 };
+    for (guint i = 0; i < G_N_ELEMENTS(remaining); i++) {
+        g_autofree char *prefix = g_strnfill(IOC_OUTPUT_REPORT_LIMIT - remaining[i], 'x');
+        g_autofree char *records = g_strdup_printf(
+            "[{\"output_type\":\"stream\",\"text\":\"%s\"},"
+            "{\"output_type\":\"display_data\",\"data\":{\"application/json\":{\"x\":1.25e-12},\"text/plain\":\"p\"}},"
+            "{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"unavailable\"}}]", prefix);
+        g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), YYJSON_READ_NUMBER_AS_RAW);
+        g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+        g_assert_cmpuint(blocks->len, ==, 3);
+        check_report_bounds(blocks);
+        IocBlock *json = blocks->pdata[1], *html = blocks->pdata[2];
+        if (i == 0) {
+            g_assert_false(json->truncated);
+            g_assert_cmpstr(json->text, ==, pretty);
+        } else {
+            g_assert_true(json->truncated);
+            g_assert_nonnull(strstr(json->text, "application/json omitted"));
+            g_assert_null(strstr(json->text, "1.25"));
+        }
+        g_assert_false(html->truncated);
+        g_assert_cmpstr(html->text, ==, "");
+    }
+    g_autofree char *open = g_strnfill(80, '['), *close = g_strnfill(80, ']');
+    g_autofree char *records = g_strdup_printf(
+        "[{\"output_type\":\"display_data\",\"data\":{\"application/json\":%snull%s,\"text/plain\":\"rounded\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"after\"}}]", open, close);
+    g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), 0);
+    g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+    g_assert_cmpuint(blocks->len, ==, 2);
+    IocBlock *json = blocks->pdata[0], *after = blocks->pdata[1];
+    g_assert_true(json->truncated);
+    g_assert_nonnull(strstr(json->text, "application/json omitted"));
+    g_assert_null(strstr(json->text, "rounded"));
+    g_assert_false(after->truncated);
+    g_assert_cmpstr(after->text, ==, "after");
+}
+
+static void report_json_size(void)
+{
+    g_autofree char *s = g_strnfill(IOC_OUTPUT_REPORT_LIMIT - 2, 'x');
+    for (guint i = 0; i < 2; i++) {
+        g_autofree char *records = g_strdup_printf(
+            "[{\"output_type\":\"display_data\",\"data\":{\"application/json\":\"%s%s\",\"text/plain\":\"short\"}}]",
+            s, i ? "\\n" : "");
+        g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), 0);
+        g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+        g_assert_cmpuint(blocks->len, ==, 1);
+        check_report_bounds(blocks);
+        IocBlock *block = blocks->pdata[0];
+        if (i) {
+            g_assert_true(block->truncated);
+            g_assert_nonnull(strstr(block->text, "application/json omitted"));
+            g_assert_null(strstr(block->text, "short"));
+        } else {
+            g_assert_false(block->truncated);
+            g_assert_cmpuint(strlen(block->text), ==, IOC_OUTPUT_REPORT_LIMIT);
+        }
+    }
+}
+
+static void report_limits(void)
+{
+    g_autofree char *full = g_strnfill(IOC_OUTPUT_REPORT_LIMIT, 'x');
+    g_autofree char *records = g_strdup_printf("[{\"output_type\":\"stream\",\"text\":\"%s\"}]", full);
+    g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), 0);
+    g_autoptr(GPtrArray) exact = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+    g_assert_cmpuint(exact->len, ==, 1);
+    IocBlock *stream = exact->pdata[0];
+    g_assert_false(stream->truncated);
+    g_assert_cmpuint(strlen(stream->text), ==, IOC_OUTPUT_REPORT_LIMIT);
+
+    g_autofree char *hidden = g_strnfill(4 * IOC_OUTPUT_REPORT_LIMIT, 'h');
+    for (int work = 0; work <= 1; work++) {
+        g_autofree char *array = g_strdup_printf(
+            "[{\"output_type\":\"stream\",\"text\":\"start%s%sEND\"},"
+            "{\"output_type\":\"error\",\"ename\":\"Failed\",\"evalue\":\"why\"},"
+            "{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"image\"}},"
+            "{\"output_type\":\"error\",\"ename\":\"Later\",\"evalue\":\"λ\"}]",
+            work ? "\\u001b]" : "", work ? hidden : full);
+        g_autoptr(yyjson_doc) parsed = yyjson_read(array, strlen(array), 0);
+        g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(parsed));
+        g_assert_cmpuint(blocks->len, ==, 4);
+        check_report_bounds(blocks);
+        IocBlock *log = blocks->pdata[0], *error = blocks->pdata[1], *image = blocks->pdata[2], *later = blocks->pdata[3];
+        g_assert_true(log->truncated);
+        g_assert_true(g_str_has_prefix(log->text, "start"));
+        g_assert_null(strstr(log->text, "END"));
+        if (work)
+            g_assert_cmpuint(strlen(log->text), <, 64);
+        g_assert_true(error->error);
+        g_assert_cmpstr(error->text, ==, "Failed: why");
+        g_assert_false(image->truncated);
+        g_assert_cmpstr(image->text, ==, "");
+        g_assert_true(yyjson_equals_str(yyjson_obj_get(image->data, "image/png"), "image"));
+        g_assert_true(later->error);
+        g_assert_cmpstr(later->text, ==, "Later: λ");
+    }
+}
+
+static void report_style_limit(void)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    for (guint i = 0; i < 17000; i++)
+        g_string_append(text, "\033[31mx\033[my");
+    for (guint rewrite = 0; rewrite < 2; rewrite++) {
+        if (rewrite)
+            g_string_append(text, "\rOK");
+        g_autofree char *stream = stream_part(text->str, text->len);
+        g_autofree char *records = g_strdup_printf("[%s]", stream);
+        g_autoptr(yyjson_doc) doc = yyjson_read(records, strlen(records), 0);
+        g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+        g_assert_cmpuint(blocks->len, ==, 1);
+        IocBlock *log = blocks->pdata[0];
+        if (rewrite) {
+            g_assert_false(log->truncated);
+            check_styles(blocks, "[stderr] OK", NULL, 0);
+        } else {
+            g_assert_true(log->truncated);
+            g_assert_cmpuint(log->spans->len, ==, 16384);
+            g_assert_nonnull(strstr(log->text, "styling truncated"));
+        }
+    }
+}
+
+static void report_block_limit(void)
+{
+    g_autoptr(GString) records = g_string_new("[");
+    for (guint i = 0; i < 2048; i++)
+        g_string_append(records, "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"x\"}},");
+    records->str[records->len - 1] = ']';
+    g_autoptr(yyjson_doc) doc = yyjson_read(records->str, records->len, 0);
+    g_autoptr(GPtrArray) exact = ioc_output_report_blocks(yyjson_doc_get_root(doc));
+    g_assert_cmpuint(exact->len, ==, 2048);
+    g_assert_cmpstr(((IocBlock *)exact->pdata[2047])->text, ==, "x");
+    records->str[records->len - 1] = ',';
+    g_string_append(records, "{\"output_type\":\"error\",\"ename\":\"Late failure\"}]");
+    g_autoptr(yyjson_doc) longer = yyjson_read(records->str, records->len, 0);
+    g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(yyjson_doc_get_root(longer));
+    g_assert_cmpuint(blocks->len, ==, 2048);
+    check_report_bounds(blocks);
+    IocBlock *notice = blocks->pdata[2046], *error = blocks->pdata[2047];
+    g_assert_true(notice->truncated);
+    g_assert_null(notice->data);
+    g_assert_true(error->error);
+    g_assert_cmpuint(error->ordinal, ==, 2048);
+    g_assert_cmpstr(error->text, ==, "Late failure");
+
+    g_autofree char *message = g_strnfill(1024, 'x');
+    g_string_printf(records, "[{\"output_type\":\"error\",\"ename\":\"First\",\"evalue\":\"%s\"}", message);
+    for (guint i = 0; i < 2048; i++)
+        g_string_append(records, ",{\"output_type\":\"error\",\"ename\":\"Oops\"}");
+    g_string_append_c(records, ']');
+    g_autoptr(yyjson_doc) failures = yyjson_read(records->str, records->len, 0);
+    g_autoptr(GPtrArray) errors = ioc_output_report_blocks(yyjson_doc_get_root(failures));
+    g_assert_cmpuint(errors->len, ==, 2048);
+    check_report_bounds(errors);
+    IocBlock *first = errors->pdata[0], *last = errors->pdata[2047];
+    g_assert_true(first->error && first->truncated);
+    g_assert_true(g_str_has_prefix(first->text, "First: x"));
+    g_assert_true(last->error && last->truncated);
+    g_assert_true(g_str_has_prefix(last->text, "Oops"));
+}
+
 static void invalid(void)
 {
     g_autoptr(IocOutput) out = ioc_output_new();
@@ -615,6 +1050,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/output/direct", direct_outputs);
+    g_test_add_func("/output/table-snapshots", table_snapshots);
     g_test_add_func("/output/streams", streams);
     g_test_add_func("/output/results", results);
     g_test_add_func("/output/updates", updates);
@@ -623,6 +1059,10 @@ int main(int argc, char **argv)
     g_test_add_func("/output/blocks", blocks);
     g_test_add_func("/output/counts", counts);
     g_test_add_func("/output/errors", errors);
+    g_test_add_func("/output/error-text", error_text);
+    g_test_add_func("/output/preview-ordinals", preview_ordinals);
+    g_test_add_func("/output/error-after-limit", error_after_limit);
+    g_test_add_func("/output/error-limits", error_limits);
     g_test_add_func("/output/shell-error", shell_error);
     g_test_add_func("/output/clear", clear);
     g_test_add_func("/output/saved-multiline", saved_multiline);
@@ -634,6 +1074,14 @@ int main(int argc, char **argv)
     g_test_add_func("/output/control-limits", control_limits);
     g_test_add_func("/output/bounded", bounded);
     g_test_add_func("/output/preview-limits", preview_limits);
+    g_test_add_func("/output/report/wave", report_wave);
+    g_test_add_func("/output/report/progress", report_progress);
+    g_test_add_func("/output/report/mime", report_mime);
+    g_test_add_func("/output/report/json-budget", report_json_budget);
+    g_test_add_func("/output/report/json-size", report_json_size);
+    g_test_add_func("/output/report/limits", report_limits);
+    g_test_add_func("/output/report/block-limit", report_block_limit);
+    g_test_add_func("/output/report/style-limit", report_style_limit);
     g_test_add_func("/output/invalid", invalid);
     return g_test_run();
 }

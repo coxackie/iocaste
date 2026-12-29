@@ -12,22 +12,25 @@
 #define MAX_SNAPSHOTS (32 * MIB)
 #define MAX_GEOMETRY (128 * MIB)
 #define PARSE_POOL (32 * MIB)
-#define STAGING (PARSE_POOL + 20 * MIB)
+#define MAX_MESH_STAGE (32 * MIB)
+#define FIXED_GEOMETRY (sizeof(IocMesh) + IOC_MAX_GUIDES * sizeof(IocSegment))
+#define PALETTE_BYTES (IOC_MAX_STOPS * sizeof(float[4]))
 #define MAX_PENDING 32
 #define MAX_WORKERS 2
 #define MAX_VIEWERS 16
 
 
 typedef struct {
-    GLuint program, vao, buffers[2];
-    GLint rotation, projection, perspective, screen;
+    GLuint program, vao[2], buffers[3];
+    GLint rotation, projection, perspective, screen, n_stops, line_pass;
 } Pipeline;
 
 typedef struct {
     IocMesh *mesh;
-    Pipeline gl, lines;
+    Pipeline gl, lines, markers;
     IocCamera camera, start;
     IocView view;
+    float max_diameter;
     gboolean pan, adjusted, failed, export_pending;
     gulong watch;
 } Viewer;
@@ -129,7 +132,8 @@ static IocCamera home_camera(const IocScene *scene)
 typedef struct {
     GtkWidget *panel; /* Weak, used only on the GTK thread. */
     char *json;
-    gsize len;
+    gsize len, pool, staging;
+    float max_diameter;
 } Job;
 
 static GQueue pending = G_QUEUE_INIT;
@@ -148,6 +152,25 @@ static const char vertex[] =
     "    gl_Position = vec4(eye.xy * projection.xy + projection.zw * w, -0.5 * eye.z, w);\n"
     "}\n";
 
+/* A 4 KiB std140 block fits GL 3.3 and GLES 3.0 even with only 224
+ * ordinary fragment uniform vectors. Match interpolate() at repeated stops. */
+static const char palette[] =
+    "layout(std140) uniform Palette { vec4 stops[" G_STRINGIFY(IOC_MAX_STOPS) "]; };\n"
+    "uniform int count;\n"
+    "vec3 paint(vec3 value) {\n"
+    "    if (count == 0) return value;\n"
+    "    float t = clamp(value.x, 0.0, 1.0);\n"
+    "    int a = 0, b = count;\n"
+    "    for (int i = 0; i < 8 && b - a > 1; i++) {\n"
+    "        int mid = (a + b) / 2;\n"
+    "        if (stops[mid].w <= t) a = mid; else b = mid;\n"
+    "    }\n"
+    "    vec4 lo = stops[a];\n"
+    "    if (b == count) return lo.rgb;\n"
+    "    vec4 hi = stops[b];\n"
+    "    return mix(lo.rgb, hi.rgb, (t - lo.w) / (hi.w - lo.w));\n"
+    "}\n";
+
 static const char fragment[] =
     "in vec3 eye; in vec3 rgb; in vec3 shading; out vec4 pixel;\n"
     "void main() {\n"
@@ -157,7 +180,7 @@ static const char fragment[] =
     "    vec3 blended = mix(normal, n, smoothstep(0.25, 0.9, dot(n, normal)));\n"
     "    normal = blended * inversesqrt(max(dot(blended, blended), 1e-30));\n"
     "    vec3 light = normalize(vec3(-0.4, 0.6, 0.8));\n"
-    "    pixel = vec4(rgb * (0.35 + 0.82 * abs(dot(normal, light))), 1.0);\n"
+    "    pixel = vec4(paint(rgb) * (0.35 + 0.82 * abs(dot(normal, light))), 1.0);\n"
     "}\n";
 
 /* GL and GLES may only support one-pixel GL_LINES. Expand each segment
@@ -182,14 +205,46 @@ static const char line_vertex[] =
 
 static const char line_fragment[] =
     "in vec3 rgb; in vec2 local; flat in vec4 segment; out vec4 pixel;\n"
+    "uniform int linePass;\n"
     "void main() {\n"
     "    float along = clamp(local.x, 0.0, segment.x);\n"
     "    float dist = length(vec2(local.x - along, local.y));\n"
     "    float alpha = clamp(segment.y + 0.5 - dist, 0.0, min(1.0, 2.0 * segment.y));\n"
     "    if (alpha <= 0.0) discard;\n"
+    "    bool core = alpha >= min(1.0, segment.y);\n"
+    "    if (linePass != 0 && core != (linePass == 1)) discard;\n"
     "    float z = mix(segment.z, segment.w, along / max(segment.x, 1e-8));\n"
     "    gl_FragDepth = 0.5 - 0.25 * z;\n"
     "    pixel = vec4(rgb * alpha, alpha);\n"
+    "}\n";
+
+/* Expand after projection so the diameter is independent of depth and zoom.
+ * The whole disc has its center's depth; the edge lies inside the diameter. */
+static const char marker_vertex[] =
+    "layout(location=0) in vec3 center; layout(location=1) in vec3 color;\n"
+    "layout(location=2) in float diameter; layout(location=3) in vec3 edgeColor;\n"
+    "layout(location=4) in float edgeWidth;\n"
+    "uniform mat3 rotation; uniform vec4 projection; uniform float perspective; uniform vec3 screen;\n"
+    "out vec2 local; flat out vec4 fill; flat out vec4 rim;\n"
+    "void main() {\n"
+    "    vec3 eye = rotation * center;\n"
+    "    eye /= 1.0 - perspective * eye.z;\n"
+    "    float radius = 0.5 * diameter * screen.z, pad = max(radius, 0.5) + 0.5;\n"
+    "    local = vec2(gl_VertexID < 2 ? -pad : pad, (gl_VertexID % 2 == 0) ? -pad : pad);\n"
+    "    gl_Position = vec4(eye.xy * projection.xy + projection.zw + local / screen.xy, -0.5 * eye.z, 1.0);\n"
+    "    fill = vec4(color, radius); rim = vec4(edgeColor, max(0.0, radius - edgeWidth * screen.z));\n"
+    "}\n";
+
+static const char marker_fragment[] =
+    "in vec2 local; flat in vec4 fill; flat in vec4 rim; out vec4 pixel;\n"
+    "float coverage(float r, float d) {\n"
+    "    return clamp(max(r, 0.5) + 0.5 - d, 0.0, 1.0) * min(1.0, 4.0 * r * r);\n"
+    "}\n"
+    "void main() {\n"
+    "    float d = length(local), alpha = coverage(fill.w, d);\n"
+    "    if (alpha <= 0.0) discard;\n"
+    "    float inner = coverage(rim.w, d);\n"
+    "    pixel = vec4(fill.rgb * inner + rim.rgb * (alpha - inner), alpha);\n"
     "}\n";
 
 static gboolean attach(GLuint program, GLenum type, const char *version, const char *source)
@@ -208,9 +263,20 @@ static gboolean attach(GLuint program, GLenum type, const char *version, const c
     return ok;
 }
 
-static gboolean pipeline(Pipeline *gl, GdkGLContext *context, const char *vs, const char *fs)
+static gboolean vertex_buffer(Pipeline *gl, guint slot)
 {
-    const char *version = gdk_gl_context_get_api(context) == GDK_GL_API_GLES
+    glGenVertexArrays(1, &gl->vao[slot]);
+    glGenBuffers(1, &gl->buffers[slot]);
+    if (!gl->vao[slot] || !gl->buffers[slot])
+        return FALSE;
+    glBindVertexArray(gl->vao[slot]);
+    glBindBuffer(GL_ARRAY_BUFFER, gl->buffers[slot]);
+    return glGetError() == GL_NO_ERROR;
+}
+
+static gboolean pipeline(Pipeline *gl, GdkGLAPI api, const char *vs, const char *fs)
+{
+    const char *version = api == GDK_GL_API_GLES
         ? "#version 300 es\nprecision highp float;\n" : "#version 330 core\n";
     gl->program = glCreateProgram();
     if (!gl->program || !attach(gl->program, GL_VERTEX_SHADER, version, vs) ||
@@ -224,21 +290,23 @@ static gboolean pipeline(Pipeline *gl, GdkGLContext *context, const char *vs, co
     gl->rotation = glGetUniformLocation(gl->program, "rotation");
     gl->projection = glGetUniformLocation(gl->program, "projection");
     gl->perspective = glGetUniformLocation(gl->program, "perspective");
-    glGenVertexArrays(1, &gl->vao);
-    glGenBuffers(1, gl->buffers);
-    if (gl->rotation < 0 || gl->projection < 0 || gl->perspective < 0 || !gl->vao || !gl->buffers[0])
-        return FALSE;
-    glBindVertexArray(gl->vao);
-    glBindBuffer(GL_ARRAY_BUFFER, gl->buffers[0]);
-    return glGetError() == GL_NO_ERROR;
+    return gl->rotation >= 0 && gl->projection >= 0 && gl->perspective >= 0 && vertex_buffer(gl, 0);
 }
 
-static gboolean upload(Viewer *viewer, GdkGLContext *context)
+static gboolean upload_solid(Pipeline *gl, GdkGLAPI api, const IocMesh *mesh)
 {
-    Pipeline *gl = &viewer->gl;
-    const IocMesh *mesh = viewer->mesh;
-    if (!pipeline(gl, context, vertex, fragment))
+    g_autofree char *fs = g_strconcat(mesh->n_draws ? palette : "vec3 paint(vec3 v) { return v; }\n", fragment, NULL);
+    if (!pipeline(gl, api, vertex, fs))
         return FALSE;
+    if (mesh->n_draws) {
+        gl->n_stops = glGetUniformLocation(gl->program, "count");
+        glGenBuffers(1, &gl->buffers[2]);
+        if (gl->n_stops < 0 || !gl->buffers[2])
+            return FALSE;
+        glBindBuffer(GL_UNIFORM_BUFFER, gl->buffers[2]);
+        glBufferData(GL_UNIFORM_BUFFER, PALETTE_BYTES, NULL, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    }
     glGenBuffers(1, &gl->buffers[1]);
     if (!gl->buffers[1])
         return FALSE;
@@ -251,48 +319,92 @@ static gboolean upload(Viewer *viewer, GdkGLContext *context)
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, 3, GL_FLOAT, GL_FALSE, sizeof *mesh->vertices, (void *)(i * 3 * sizeof(float)));
     }
-    gl = &viewer->lines;
-    if (!pipeline(gl, context, line_vertex, line_fragment))
+    return glGetError() == GL_NO_ERROR;
+}
+
+static void instance_attribute(GLuint index, GLint size, GLsizei stride, gsize offset)
+{
+    glEnableVertexAttribArray(index);
+    glVertexAttribPointer(index, size, GL_FLOAT, GL_FALSE, stride, (void *)offset);
+    glVertexAttribDivisor(index, 1);
+}
+
+static void line_attributes(void)
+{
+    instance_attribute(0, 3, sizeof(IocSegment), G_STRUCT_OFFSET(IocSegment, start));
+    instance_attribute(1, 3, sizeof(IocSegment), G_STRUCT_OFFSET(IocSegment, end));
+    instance_attribute(2, 3, sizeof(IocSegment), G_STRUCT_OFFSET(IocSegment, rgb));
+    instance_attribute(3, 1, sizeof(IocSegment), G_STRUCT_OFFSET(IocSegment, width));
+}
+
+static gboolean upload_lines(Pipeline *gl, GdkGLAPI api, const IocMesh *mesh)
+{
+    if (!pipeline(gl, api, line_vertex, line_fragment))
         return FALSE;
     gl->screen = glGetUniformLocation(gl->program, "screen");
-    if (gl->screen < 0)
+    gl->line_pass = glGetUniformLocation(gl->program, "linePass");
+    if (gl->line_pass < 0)
         return FALSE;
-    /* Static trace paths followed by a small, camera-dependent frame. */
-    glBufferData(GL_ARRAY_BUFFER, (mesh->n_segments + IOC_MAX_GUIDES) * sizeof(IocSegment), NULL, GL_DYNAMIC_DRAW);
-    if (mesh->n_segments)
-        glBufferSubData(GL_ARRAY_BUFFER, 0, mesh->n_segments * sizeof(IocSegment), mesh->segments);
-    const gsize offsets[] = { G_STRUCT_OFFSET(IocSegment, start), G_STRUCT_OFFSET(IocSegment, end),
-                              G_STRUCT_OFFSET(IocSegment, rgb), G_STRUCT_OFFSET(IocSegment, width) };
-    for (guint i = 0; i < G_N_ELEMENTS(offsets); i++) {
-        glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, i == 3 ? 1 : 3, GL_FLOAT, GL_FALSE, sizeof(IocSegment), (void *)offsets[i]);
-        glVertexAttribDivisor(i, 1);
+    /* Separate draws on both GL 3.3 and GLES 3.0, without base-instance support. */
+    glBufferData(GL_ARRAY_BUFFER, IOC_MAX_GUIDES * sizeof(IocSegment), NULL, GL_DYNAMIC_DRAW);
+    line_attributes();
+    if (mesh->n_segments) {
+        if (!vertex_buffer(gl, 1))
+            return FALSE;
+        glBufferData(GL_ARRAY_BUFFER, mesh->n_segments * sizeof(IocSegment), mesh->segments, GL_STATIC_DRAW);
+        line_attributes();
     }
+    return glGetError() == GL_NO_ERROR && gl->screen >= 0;
+}
+
+static gboolean upload_markers(Pipeline *gl, GdkGLAPI api, const IocMesh *mesh)
+{
+    if (!pipeline(gl, api, marker_vertex, marker_fragment))
+        return FALSE;
+    gl->screen = glGetUniformLocation(gl->program, "screen");
+    glBufferData(GL_ARRAY_BUFFER, mesh->n_markers * sizeof(IocMarker), mesh->markers, GL_STATIC_DRAW);
+    instance_attribute(0, 3, sizeof(IocMarker), G_STRUCT_OFFSET(IocMarker, center));
+    instance_attribute(1, 3, sizeof(IocMarker), G_STRUCT_OFFSET(IocMarker, rgb));
+    instance_attribute(2, 1, sizeof(IocMarker), G_STRUCT_OFFSET(IocMarker, diameter));
+    instance_attribute(3, 3, sizeof(IocMarker), G_STRUCT_OFFSET(IocMarker, edge_rgb));
+    instance_attribute(4, 1, sizeof(IocMarker), G_STRUCT_OFFSET(IocMarker, edge_width));
+    return glGetError() == GL_NO_ERROR && gl->screen >= 0;
+}
+
+static gboolean upload(Viewer *viewer, GdkGLAPI api)
+{
+    const IocMesh *mesh = viewer->mesh;
+    /* Only the guide pipeline is common to every scene. */
+    gboolean ok = (!mesh->n_indices || upload_solid(&viewer->gl, api, mesh)) &&
+                  upload_lines(&viewer->lines, api, mesh) &&
+                  (!mesh->n_markers || upload_markers(&viewer->markers, api, mesh));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    return glGetError() == GL_NO_ERROR;
+    return glGetError() == GL_NO_ERROR && ok;
 }
 
 static void release_pipeline(Pipeline *gl)
 {
-    glDeleteVertexArrays(1, &gl->vao);
-    glDeleteBuffers(2, gl->buffers);
-    if (gl->program)
-        glDeleteProgram(gl->program);
+    if (!gl->program)
+        return;
+    glDeleteVertexArrays(2, gl->vao);
+    glDeleteBuffers(G_N_ELEMENTS(gl->buffers), gl->buffers);
+    glDeleteProgram(gl->program);
 }
 
 static void unrealize(GtkGLArea *area, Viewer *viewer)
 {
     GdkGLContext *context = gtk_gl_area_get_context(area);
-    if (viewer->gl.program && context) {
+    if (context && (viewer->gl.program || viewer->lines.program || viewer->markers.program)) {
         gdk_gl_context_make_current(context);
         if (gdk_gl_context_get_current() == context) {
             glUseProgram(0);
             release_pipeline(&viewer->gl);
             release_pipeline(&viewer->lines);
+            release_pipeline(&viewer->markers);
         }
     }
-    viewer->gl = viewer->lines = (Pipeline){ 0 };
+    viewer->gl = viewer->lines = viewer->markers = (Pipeline){ 0 };
 }
 
 /* Never unparent a GLArea during realization or a snapshot. */
@@ -358,7 +470,125 @@ static void bind_pipeline(const Pipeline *gl, const IocView *view)
     glUniformMatrix3fv(gl->rotation, 1, GL_FALSE, view->rotation);
     glUniform4fv(gl->projection, 1, view->projection);
     glUniform1f(gl->perspective, view->perspective);
-    glBindVertexArray(gl->vao);
+}
+
+static void fit_markers(IocView *view, const IocCamera *camera, float diameter)
+{
+    /* Guides already leave 12 logical pixels per side. Inset the whole fit,
+     * including asymmetric label margins, without scaling the user's pan. */
+    if (diameter + 1 <= 24)
+        return;
+    float side = MIN(view->width, view->height);
+    float fit = MAX(1.f, side - diameter - 1) / MAX(1.f, side - 24);
+    float *p = view->projection;
+    p[0] *= fit;
+    p[1] *= fit;
+    p[2] += (camera->x * side / view->width - p[2]) * (1 - fit);
+    p[3] += (camera->y * side / view->height - p[3]) * (1 - fit);
+}
+
+static void bind_instances(const Pipeline *gl, const IocView *view, const float screen[3])
+{
+    bind_pipeline(gl, view);
+    glUniform3fv(gl->screen, 1, screen);
+}
+
+static gboolean draw_instances(GLuint vao, guint count)
+{
+    glBindVertexArray(vao);
+    if (glGetError() != GL_NO_ERROR)
+        return FALSE;
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, count);
+    return TRUE;
+}
+
+static void draw_solids(const Pipeline *gl, const IocMesh *mesh)
+{
+    if (!mesh->n_draws) {
+        glDrawElements(GL_TRIANGLES, mesh->n_indices, GL_UNSIGNED_INT, NULL);
+        return;
+    }
+    /* The single uniform block defaults to binding zero. Reuse it for
+     * each run, including RGB runs that switch the lookup off. */
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, gl->buffers[2]);
+    gsize offset = 0;
+    for (guint i = 0; i < mesh->n_draws; i++) {
+        const IocDraw *draw = &mesh->draws[i];
+        glUniform1i(gl->n_stops, draw->n_stops);
+        if (draw->n_stops)
+            glBufferSubData(GL_UNIFORM_BUFFER, 0, draw->n_stops * sizeof *draw->stops, draw->stops);
+        glDrawElements(GL_TRIANGLES, draw->n_indices, GL_UNSIGNED_INT, (void *)offset);
+        offset += draw->n_indices * sizeof *mesh->indices;
+    }
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+}
+
+static gboolean draw_scene(Viewer *viewer, const GLint viewport[4], const IocSegment *guides, guint n)
+{
+    const IocMesh *mesh = viewer->mesh;
+    const IocScene *scene = &mesh->scene;
+    gboolean lines = n || mesh->n_segments;
+    gboolean overlays = lines || mesh->n_markers;
+    if (n) {
+        glBindBuffer(GL_ARRAY_BUFFER, viewer->lines.buffers[0]);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, n * sizeof(IocSegment), guides);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(scene->background[0], scene->background[1], scene->background[2], 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gboolean ok = TRUE;
+    if (mesh->n_indices) {
+        bind_pipeline(&viewer->gl, &viewer->view);
+        glBindVertexArray(viewer->gl.vao[0]);
+        /* Bias only the solid so coplanar data stays legible. */
+        if (overlays) {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(1.f, 1.f);
+        }
+        ok = glGetError() == GL_NO_ERROR;
+        if (ok)
+            draw_solids(&viewer->gl, mesh);
+        if (overlays)
+            glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+    if (ok && overlays) {
+        const float screen[] = { viewport[2] * .5f, viewport[3] * .5f, (float)viewport[2] / viewer->view.width };
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthFunc(GL_LEQUAL);
+        if (lines)
+            bind_instances(&viewer->lines, &viewer->view, screen);
+        if (n) {
+            /* Solids occlude guides, but even a nearer frame edge must not
+             * hide the data. Keep solid depth intact for paths and markers. */
+            glDepthMask(GL_FALSE);
+            ok = draw_instances(viewer->lines.vao[0], n);
+            glDepthMask(GL_TRUE);
+        }
+        if (ok && mesh->n_segments) {
+            /* A faint cap on a receding path can be nearer than the next
+             * segment's core. Only cores write depth, never the AA fringe. */
+            glUniform1i(viewer->lines.line_pass, 1);
+            ok = draw_instances(viewer->lines.vao[1], mesh->n_segments);
+            glUniform1i(viewer->lines.line_pass, 2);
+            glDepthMask(GL_FALSE);
+            if (ok)
+                ok = draw_instances(viewer->lines.vao[1], mesh->n_segments);
+            glDepthMask(GL_TRUE);
+            glUniform1i(viewer->lines.line_pass, 0);
+        }
+        if (ok && mesh->n_markers) {
+            bind_instances(&viewer->markers, &viewer->view, screen);
+            ok = draw_instances(viewer->markers.vao[0], mesh->n_markers);
+        }
+        glDepthFunc(GL_LESS);
+        glDisable(GL_BLEND);
+    }
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glDisable(GL_DEPTH_TEST);
+    return glGetError() == GL_NO_ERROR && ok;
 }
 
 static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
@@ -366,7 +596,7 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
     if (viewer->failed || !viewer->mesh)
         return TRUE;
     if (gtk_gl_area_get_error(area) || gdk_gl_context_get_current() != context ||
-        (!viewer->gl.program && !upload(viewer, context))) {
+        (!viewer->lines.program && !upload(viewer, gdk_gl_context_get_api(context)))) {
         fail(area, viewer);
         return TRUE;
     }
@@ -375,45 +605,10 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
     int width = gtk_widget_get_width(GTK_WIDGET(area)), height = gtk_widget_get_height(GTK_WIDGET(area));
     if (viewport[2] <= 0 || viewport[3] <= 0 || width <= 0 || height <= 0)
         return TRUE;
-    const IocScene *scene = &viewer->mesh->scene;
     IocSegment guides[IOC_MAX_GUIDES];
-    guint n = ioc_guides_prepare(&viewer->view, scene, &viewer->camera, GTK_WIDGET(area), guides);
-    guint segments = viewer->mesh->n_segments + n;
-    if (n) {
-        glBindBuffer(GL_ARRAY_BUFFER, viewer->lines.buffers[0]);
-        glBufferSubData(GL_ARRAY_BUFFER, viewer->mesh->n_segments * sizeof(IocSegment), n * sizeof(IocSegment), guides);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    }
-    glEnable(GL_DEPTH_TEST);
-    glClearColor(scene->background[0], scene->background[1], scene->background[2], 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    bind_pipeline(&viewer->gl, &viewer->view);
-    if (segments) {
-        /* Bias the solid, not the lines: coplanar paths stay legible while
-         * the back of a surface still occludes paths behind it. */
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.f, 1.f);
-    }
-    if (glGetError() == GL_NO_ERROR)
-        glDrawElements(GL_TRIANGLES, viewer->mesh->n_indices, GL_UNSIGNED_INT, NULL);
-    else
-        fail(area, viewer);
-    if (segments) {
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        bind_pipeline(&viewer->lines, &viewer->view);
-        float scale = (float)viewport[2] / MAX(1, gtk_widget_get_width(GTK_WIDGET(area)));
-        glUniform3f(viewer->lines.screen, viewport[2] * .5f, viewport[3] * .5f, scale);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glDepthFunc(GL_LEQUAL);
-        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, segments);
-        glDepthFunc(GL_LESS);
-        glDisable(GL_BLEND);
-    }
-    glBindVertexArray(0);
-    glUseProgram(0);
-    glDisable(GL_DEPTH_TEST);
-    if (glGetError() != GL_NO_ERROR)
+    guint n = ioc_guides_prepare(&viewer->view, &viewer->mesh->scene, &viewer->camera, GTK_WIDGET(area), guides);
+    fit_markers(&viewer->view, &viewer->camera, viewer->max_diameter);
+    if (!draw_scene(viewer, viewport, guides, n))
         fail(area, viewer);
     return TRUE;
 }
@@ -548,12 +743,34 @@ void ioc_viewer_inherit(GtkWidget *panel, GtkWidget *previous)
     gtk_widget_set_size_request(area, -1, height);
 }
 
+static gsize mesh_budget(guint64 len)
+{
+    /* Even u1 needs a byte per value. A grid height can generate a point
+     * (24), two vertex copies (72) and two triangles (24); the CPU + GL
+     * copies also cost 120. Explicit vertices, faces and samples each use
+     * three columns: 3 * 128 covers even a split face (2 * (108 + 12)) or
+     * a combined path and marker with double columns and growth scratch.
+     * At mesh.c's limits the split pass has at most 26 MiB of arrays;
+     * color expansion and column scratch precede it. Each solid can add
+     * a draw and three implicit stops or 16 bytes per explicit stop
+     * (at most 64 KiB of stops across the figure).
+     *
+     * One ragged surface matrix can allocate before row validation. Its
+     * first row and outer list require len >= 2 * (rows + cols), hence
+     * 8 * rows * cols <= len² / 2, capped at 131072 doubles. */
+    gsize matrix = MIN(MIB, len * len / 2);
+    return MIN(MAX_MESH_STAGE, FIXED_GEOMETRY + matrix + 128 * len);
+}
+
 static gsize cost(const IocMesh *mesh)
 {
-    /* Keep one CPU copy for re-realization and reserve one GPU upload. */
-    return sizeof *mesh + IOC_MAX_GUIDES * sizeof(IocSegment) +
+    /* Retain all CPU palettes but upload only one at a time. */
+    gsize paint = mesh->n_draws ? PALETTE_BYTES + mesh->n_draws * sizeof *mesh->draws : 0;
+    for (guint i = 0; i < mesh->n_draws; i++)
+        paint += mesh->draws[i].n_stops * sizeof *mesh->draws[i].stops;
+    return FIXED_GEOMETRY + paint +
            2 * (mesh->n_vertices * sizeof *mesh->vertices + mesh->n_indices * sizeof *mesh->indices +
-                mesh->n_segments * sizeof *mesh->segments);
+                mesh->n_segments * sizeof *mesh->segments + mesh->n_markers * sizeof *mesh->markers);
 }
 
 static void release_mesh(Viewer *viewer)
@@ -584,7 +801,12 @@ static void describe_plot(GtkWidget *area, const IocMesh *mesh)
                        "+/− or scroll to zoom · Home to reset · Page Up/Down to resize\n"
                        "Right-click or press Shift+F10 to export as PNG";
     static const char *const names[] = { "x", "y", "z" };
-    g_autoptr(GString) description = g_string_new(mesh->n_segments ? "Surface with line overlays." : "Surface plot.");
+    const char *kind = mesh->n_indices ? "Surface plot." : mesh->n_segments ? "Line plot." : "Scatter plot.";
+    g_autoptr(GString) description = g_string_new(kind);
+    if (mesh->n_segments)
+        g_string_append_printf(description, " Line segments: %u.", mesh->n_segments);
+    if (mesh->n_markers)
+        g_string_append_printf(description, " Markers: %u.", mesh->n_markers);
     for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
         const IocAxis *axis = &mesh->scene.axes[i];
         if (axis->visible)
@@ -598,10 +820,11 @@ static void describe_plot(GtkWidget *area, const IocMesh *mesh)
                                    GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "Shift+F10 Menu", -1);
 }
 
-static void install(GtkWidget *panel, IocMesh *mesh)
+static void install(GtkWidget *panel, IocMesh *mesh, float max_diameter)
 {
     Viewer *viewer = g_new0(Viewer, 1);
     viewer->camera = home_camera(&mesh->scene);
+    viewer->max_diameter = max_diameter;
     viewer->mesh = mesh;
     reserved += cost(mesh);
     viewers++;
@@ -665,15 +888,22 @@ static void decode(GTask *task, gpointer source, gpointer data, GCancellable *ca
     (void)source;
     (void)cancel;
     Job *job = data;
-    /* Bound the DOM separately: a compact array of small integers can expand
-     * far beyond the size of its serialization. No GTK access on this thread. */
-    gsize size = MIN(PARSE_POOL, yyjson_read_max_memory_usage(job->len, YYJSON_READ_INSITU));
-    g_autofree void *pool = g_try_malloc(size);
+    g_autofree void *pool = g_try_malloc(job->pool);
     yyjson_alc alc;
     g_autoptr(yyjson_doc) doc = NULL;
-    if (pool && yyjson_alc_pool_init(&alc, pool, size))
+    if (pool && yyjson_alc_pool_init(&alc, pool, job->pool))
         doc = yyjson_read_opts(job->json, job->len, YYJSON_READ_INSITU, &alc, NULL);
     IocMesh *mesh = doc ? ioc_mesh_decode(yyjson_doc_get_root(doc)) : NULL;
+    if (mesh) {
+        for (guint i = 0; i < mesh->n_markers; i++) {
+            float d = mesh->markers[i].diameter;
+            if (!(d > 0 && d <= 64)) {
+                g_clear_pointer(&mesh, ioc_mesh_free);
+                break;
+            }
+            job->max_diameter = MAX(job->max_diameter, d);
+        }
+    }
     g_task_return_pointer(task, mesh, (GDestroyNotify)ioc_mesh_free);
 }
 
@@ -705,16 +935,19 @@ static void ready(GObject *source, GAsyncResult *result, gpointer data)
 {
     (void)source;
     Job *job = data;
-    g_autoptr(IocMesh) mesh = g_task_propagate_pointer(G_TASK(result), NULL);
+    IocMesh *mesh = g_task_propagate_pointer(G_TASK(result), NULL);
     active--;
-    reserved -= STAGING;
-    if (job->panel && gtk_widget_get_first_child(job->panel)) {
-        if (mesh && viewers < MAX_VIEWERS)
-            install(job->panel, g_steal_pointer(&mesh));
-        else
-            gtk_widget_set_visible(gtk_widget_get_first_child(job->panel), TRUE);
-        ioc_result_ready(job->panel);
+    reserved -= job->staging;
+    GtkWidget *original = job->panel ? gtk_widget_get_first_child(job->panel) : NULL;
+    if (original && mesh && viewers < MAX_VIEWERS && cost(mesh) <= MAX_GEOMETRY - reserved)
+        install(job->panel, mesh, job->max_diameter);
+    else {
+        ioc_mesh_free(mesh);
+        if (original)
+            gtk_widget_set_visible(original, TRUE);
     }
+    if (original)
+        ioc_result_ready(job->panel);
     job_free(job);
     dispatch();
 }
@@ -722,11 +955,13 @@ static void ready(GObject *source, GAsyncResult *result, gpointer data)
 static void dispatch(void)
 {
     while (active < MAX_WORKERS && !g_queue_is_empty(&pending)) {
-        if (active && reserved + STAGING > MAX_GEOMETRY)
+        Job *job = g_queue_peek_head(&pending);
+        gboolean fits = job->staging <= MAX_GEOMETRY - reserved;
+        if (active && !fits)
             return;
-        Job *job = g_queue_pop_head(&pending);
+        g_queue_pop_head(&pending);
         GtkWidget *original = job->panel ? gtk_widget_get_first_child(job->panel) : NULL;
-        if (!original || viewers >= MAX_VIEWERS || reserved + STAGING > MAX_GEOMETRY) {
+        if (!original || viewers >= MAX_VIEWERS || !fits) {
             if (original) {
                 gtk_widget_set_visible(original, TRUE);
                 ioc_result_ready(job->panel);
@@ -735,7 +970,7 @@ static void dispatch(void)
             continue;
         }
         active++;
-        reserved += STAGING;
+        reserved += job->staging;
         g_autoptr(GTask) task = g_task_new(NULL, NULL, ready, job);
         g_task_set_task_data(task, job, NULL);
         g_task_run_in_thread(task, decode);
@@ -778,7 +1013,11 @@ GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original)
     gtk_box_append(GTK_BOX(panel), original);
     g_signal_connect(panel, "notify::parent", G_CALLBACK(panel_parent), NULL);
     Job *job = g_new0(Job, 1);
-    *job = (Job){ panel, g_steal_pointer(&json), len };
+    *job = (Job){ .panel = panel, .json = g_steal_pointer(&json), .len = len };
+    /* The in-situ input copy is already charged to snapshots. Reserve the
+     * actual parser pool plus mesh storage through main-context delivery. */
+    job->pool = MIN(PARSE_POOL, yyjson_read_max_memory_usage(len, YYJSON_READ_INSITU));
+    job->staging = job->pool + mesh_budget(len);
     g_object_weak_ref(G_OBJECT(panel), panel_gone, job);
     snapshots += len + YYJSON_PADDING_SIZE;
     g_queue_push_tail(&pending, job);

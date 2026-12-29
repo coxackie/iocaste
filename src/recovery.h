@@ -3,8 +3,9 @@
 #include "draft.h"
 #include "window.h"
 
-/* Desktop startup only. NULL opens the verified runtime store; tests may pass
- * an explicitly constructed private store (borrowed). */
+/* Desktop startup only. Scans for offers and reclaims verified abandoned
+ * first writes. NULL opens the runtime store; tests may pass a private store
+ * (borrowed). */
 void ioc_recovery_start(GtkApplication *app, IocDraftStore *store);
 void ioc_recovery_attach(IocWindow *self);
 gboolean ioc_recovery_can_reuse(IocWindow *self);

@@ -5,11 +5,36 @@
 
 #define MAX_VERTICES 131072u
 #define MAX_TRIANGLES 262144u
-#define MAX_STOPS 256u
-#define MAX_LINES 32u
+#define MAX_SOLIDS 16u
+#define MAX_SCATTER 32u
 #define MAX_SAMPLES 65536u
+#define MAX_MARKER_AREA (16u * 1024u * 1024u)
 
 typedef double Point[3];
+typedef float RGB[3];
+
+typedef struct {
+    yyjson_val *trace;
+    guint first, nx, ny, n_indices;
+    RGB *faces;  /* One per source triangle, compacted alongside indices. */
+} Solid;
+
+typedef struct {
+    Solid solids[MAX_SOLIDS];
+    guint n_solids;
+    Point *points;  /* Solid vertices, then drawable scatter samples, one shared fit. */
+    guint count;
+    guint *centers;  /* Marker to point, including repeated samples. */
+} Geometry;
+
+static void geometry_clear(Geometry *g)
+{
+    for (guint i = 0; i < g->n_solids; i++)
+        g_free(g->solids[i].faces);
+    g_free(g->points);
+    g_free(g->centers);
+}
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(Geometry, geometry_clear)
 typedef struct {
     double t;
     float rgb[3];
@@ -21,7 +46,11 @@ void ioc_mesh_free(IocMesh *mesh)
         return;
     g_free(mesh->vertices);
     g_free(mesh->indices);
+    for (guint i = 0; i < mesh->n_draws; i++)
+        g_free(mesh->draws[i].stops);
+    g_free(mesh->draws);
     g_free(mesh->segments);
+    g_free(mesh->markers);
     g_free(mesh);
 }
 
@@ -120,16 +149,32 @@ static double unpack(const guint8 *p, char kind, guint size)
     return d;
 }
 
-static gboolean typed_shape(yyjson_val *shape, guint count, guint *width, guint *height)
+typedef enum { COORDINATE, INDEX, SAMPLE, CHANNEL } Column;
+
+static guint array_limit(Column kind, const guint *height)
+{
+    if (kind == CHANNEL)
+        return 4 * *height;  /* Exact face/vertex count, RGB or RGBA. */
+    return kind == INDEX ? MAX_TRIANGLES : kind == SAMPLE ? MAX_SAMPLES : MAX_VERTICES;
+}
+
+static gboolean matrix_shape(Column kind, gsize rows, gsize cols, const guint *height)
+{
+    if (kind == CHANNEL)
+        return rows == *height && (cols == 3 || cols == 4);
+    return rows >= 2 && cols >= 2;
+}
+
+static gboolean typed_shape(yyjson_val *shape, Column kind, guint count, guint *width, guint *height)
 {
     guint rows = 1, cols = count;
-    if (shape) {
+    if (height || shape) {
         const char *s = string(shape);
-        if (!s || (height && (!decimal(&s, MAX_VERTICES, &rows) || *s++ != ',')) ||
+        if (!s || (height && (!decimal(&s, MAX_TRIANGLES, &rows) || *s++ != ',')) ||
             !decimal(&s, MAX_TRIANGLES, &cols) || *s)
             return FALSE;
     }
-    if (height && (rows < 2 || cols < 2))
+    if (height && !matrix_shape(kind, rows, cols, height))
         return FALSE;
     if (!cols || cols > count / rows || rows * cols != count || (*width && *width != cols))
         return FALSE;
@@ -138,8 +183,6 @@ static gboolean typed_shape(yyjson_val *shape, guint count, guint *width, guint 
         *height = rows;
     return TRUE;
 }
-
-typedef enum { COORDINATE, INDEX, LINE } Column;
 
 static double *typed_array(yyjson_val *value, Column kind, guint *width, guint *height)
 {
@@ -156,18 +199,22 @@ static double *typed_array(yyjson_val *value, Column kind, guint *width, guint *
     } else if ((type[0] != 'i' && type[0] != 'u') || (size != 1 && size != 2 && size != 4)) {
         return NULL;
     }
-    guint limit = kind == INDEX ? MAX_TRIANGLES : MAX_VERTICES;
+    guint limit = array_limit(kind, height);
     gsize bytes = base64_size(data, limit * size);
-    if (!bytes || bytes % size || bytes / size > limit || !typed_shape(shape, bytes / size, width, height))
+    if (!bytes || bytes % size || bytes / size > limit || !typed_shape(shape, kind, bytes / size, width, height))
         return NULL;
-    gsize decoded;
-    g_autofree guint8 *buf = g_base64_decode(yyjson_get_str(data), &decoded);
-    if (!buf || decoded != bytes)
+    /* Decode into the result and widen backwards so no unread byte is
+     * overwritten. One extra double covers the padded final quartet. */
+    guint count = bytes / size, save = 0;
+    int state = 0;
+    g_autofree double *a = g_new(double, count + 1);
+    guint8 *buf = (guint8 *)a;
+    if (g_base64_decode_step(yyjson_get_str(data), yyjson_get_len(data), buf, &state, &save) != bytes)
         return NULL;
-    g_autofree double *a = g_new(double, bytes / size);
-    for (guint i = 0; i < bytes / size; i++) {
+    for (guint i = count; i > 0;) {
+        i--;
         a[i] = unpack(buf + i * size, type[0], size);
-        if (!isfinite(a[i]) && !(kind == LINE && isnan(a[i])))
+        if (!isfinite(a[i]) && !(kind == SAMPLE && isnan(a[i])))
             return NULL;
     }
     return g_steal_pointer(&a);
@@ -180,7 +227,7 @@ static gboolean read_row(yyjson_val *row, Column kind, guint width, double *out)
     size_t i, n;
     yyjson_val *item;
     yyjson_arr_foreach(row, i, n, item) {
-        if (kind == LINE && yyjson_is_null(item))
+        if (kind == SAMPLE && yyjson_is_null(item))
             out[i] = NAN;
         else if (!number(item, kind == INDEX, &out[i]))
             return FALSE;
@@ -188,16 +235,16 @@ static gboolean read_row(yyjson_val *row, Column kind, guint width, double *out)
     return TRUE;
 }
 
-/* A nonzero width requires an exact match. Only surface Z has a height. */
+/* A nonzero width requires an exact match. A height requests a matrix. */
 static double *read_array(yyjson_val *value, Column kind, guint *width, guint *height)
 {
     if (yyjson_is_obj(value))
         return typed_array(value, kind, width, height);
-    guint limit = kind == INDEX ? MAX_TRIANGLES : MAX_VERTICES;
+    guint limit = array_limit(kind, height);
     gsize rows = height ? yyjson_arr_size(value) : 1;
     gsize cols = yyjson_arr_size(height ? yyjson_arr_get_first(value) : value);
     if (!rows || !cols || cols > limit / rows || (*width && *width != cols) ||
-        (height && (rows < 2 || cols < 2)))
+        (height && !matrix_shape(kind, rows, cols, height)))
         return NULL;
     g_autofree double *a = g_new(double, rows * cols);
     if (height) {
@@ -233,22 +280,33 @@ static double *axis(yyjson_val *value, guint length, gboolean grid)
     return g_steal_pointer(&a);
 }
 
-static gboolean mesh_faces(yyjson_val *trace, IocMesh *mesh)
+static guint32 *append_faces(IocMesh *mesh, guint count)
+{
+    if (count > MAX_TRIANGLES - mesh->n_indices / 3)
+        return NULL;
+    mesh->indices = g_renew(guint32, mesh->indices, mesh->n_indices + 3 * count);
+    guint32 *start = mesh->indices + mesh->n_indices;
+    mesh->n_indices += 3 * count;
+    return start;
+}
+
+static gboolean mesh_faces(yyjson_val *trace, IocMesh *mesh, guint vertices)
 {
     const char *keys[] = { "i", "j", "k" };
     guint count = 0;
+    guint32 *indices = NULL;
     for (guint j = 0; j < 3; j++) {
         g_autofree double *column = read_array(yyjson_obj_get(trace, keys[j]), INDEX, &count, NULL);
         if (!column)
             return FALSE;
-        if (!j) {
-            mesh->n_indices = 3 * count;
-            mesh->indices = g_new(guint32, mesh->n_indices);
-        }
+        if (!j)
+            indices = append_faces(mesh, count);
+        if (!indices)
+            return FALSE;
         for (guint i = 0; i < count; i++) {
-            if (column[i] < 0 || column[i] >= mesh->n_vertices)
+            if (column[i] < 0 || column[i] >= vertices)
                 return FALSE;
-            mesh->indices[3 * i + j] = (guint32)column[i];
+            indices[3 * i + j] = mesh->n_vertices + (guint32)column[i];
         }
     }
     return TRUE;
@@ -258,14 +316,12 @@ static gboolean grid_faces(IocMesh *mesh, guint nx, guint ny)
 {
     /* nx * ny was bounded when reading Z. */
     guint count = 2 * (nx - 1) * (ny - 1);
-    if (count > MAX_TRIANGLES)
+    guint32 *next = append_faces(mesh, count);
+    if (!next)
         return FALSE;
-    mesh->n_indices = 3 * count;
-    mesh->indices = g_new(guint32, mesh->n_indices);
-    guint32 *next = mesh->indices;
     for (guint y = 0; y + 1 < ny; y++) {
         for (guint x = 0; x + 1 < nx; x++) {
-            guint a = y * nx + x;
+            guint a = mesh->n_vertices + y * nx + x;
             guint32 cell[] = { a, a + 1, a + nx + 1, a, a + nx + 1, a + nx };
             memcpy(next, cell, sizeof cell);
             next += 6;
@@ -274,26 +330,28 @@ static gboolean grid_faces(IocMesh *mesh, guint nx, guint ny)
     return TRUE;
 }
 
-static Point *geometry(yyjson_val *trace, gboolean grid, IocMesh *mesh, guint extra)
+static gboolean add_solid(yyjson_val *trace, gboolean grid, IocMesh *mesh, Geometry *g)
 {
     guint nx = 0, ny = 1;
     g_autofree double *z = read_array(yyjson_obj_get(trace, "z"), COORDINATE, &nx, grid ? &ny : NULL);
-    if (!z || nx * ny < 3)
-        return NULL;
+    guint count = nx * ny;
+    if (!z || count < 3 || count > MAX_VERTICES - mesh->n_vertices)
+        return FALSE;
     g_autofree double *x = axis(yyjson_obj_get(trace, "x"), nx, grid);
     g_autofree double *y = axis(yyjson_obj_get(trace, "y"), grid ? ny : nx, grid);
-    if (!x || !y)
-        return NULL;
-    mesh->n_vertices = nx * ny;
-    if (!(grid ? grid_faces(mesh, nx, ny) : mesh_faces(trace, mesh)))
-        return NULL;
-    Point *points = g_new(Point, mesh->n_vertices + extra);
-    for (guint i = 0; i < mesh->n_vertices; i++) {
-        points[i][0] = x[grid ? i % nx : i];
-        points[i][1] = y[grid ? i / nx : i];
-        points[i][2] = z[i];
+    guint start = mesh->n_indices;
+    if (!x || !y || !(grid ? grid_faces(mesh, nx, ny) : mesh_faces(trace, mesh, count)))
+        return FALSE;
+    g->solids[g->n_solids++] = (Solid){ trace, mesh->n_vertices, nx, ny, mesh->n_indices - start, NULL };
+    mesh->n_vertices += count;
+    g->points = g_renew(Point, g->points, mesh->n_vertices);
+    for (guint i = 0; i < count; i++) {
+        double *point = g->points[g->count++];
+        point[0] = x[grid ? i % nx : i];
+        point[1] = y[grid ? i / nx : i];
+        point[2] = z[i];
     }
-    return points;
+    return TRUE;
 }
 
 static gboolean parse_color(yyjson_val *value, float rgb[3], const float *backdrop)
@@ -352,10 +410,63 @@ static gboolean parse_color(yyjson_val *value, float rgb[3], const float *backdr
 
 static gboolean color(yyjson_val *value, float rgb[3])
 {
-    return parse_color(value, rgb, NULL);
+    if (parse_color(value, rgb, NULL))
+        return TRUE;
+    /* CSS named colors, independent of the desktop theme and GTK. */
+    static const struct { const char *name; guint hex; } named[] = {
+        { "black", 0 }, { "white", 0xffffff }, { "red", 0xff0000 }, { "green", 0x008000 },
+        { "blue", 0x0000ff }, { "yellow", 0xffff00 }, { "orange", 0xffa500 }, { "purple", 0x800080 },
+        { "aliceblue", 0xf0f8ff }, { "antiquewhite", 0xfaebd7 }, { "aqua", 0x00ffff }, { "aquamarine", 0x7fffd4 },
+        { "azure", 0xf0ffff }, { "beige", 0xf5f5dc }, { "bisque", 0xffe4c4 }, { "blanchedalmond", 0xffebcd },
+        { "blueviolet", 0x8a2be2 }, { "brown", 0xa52a2a }, { "burlywood", 0xdeb887 }, { "cadetblue", 0x5f9ea0 },
+        { "chartreuse", 0x7fff00 }, { "chocolate", 0xd2691e }, { "coral", 0xff7f50 }, { "cornflowerblue", 0x6495ed },
+        { "cornsilk", 0xfff8dc }, { "crimson", 0xdc143c }, { "cyan", 0x00ffff }, { "darkblue", 0x00008b },
+        { "darkcyan", 0x008b8b }, { "darkgoldenrod", 0xb8860b }, { "darkgray", 0xa9a9a9 }, { "darkgrey", 0xa9a9a9 },
+        { "darkgreen", 0x006400 }, { "darkkhaki", 0xbdb76b }, { "darkmagenta", 0x8b008b }, { "darkolivegreen", 0x556b2f },
+        { "darkorange", 0xff8c00 }, { "darkorchid", 0x9932cc }, { "darkred", 0x8b0000 }, { "darksalmon", 0xe9967a },
+        { "darkseagreen", 0x8fbc8f }, { "darkslateblue", 0x483d8b }, { "darkslategray", 0x2f4f4f },
+        { "darkslategrey", 0x2f4f4f }, { "darkturquoise", 0x00ced1 }, { "darkviolet", 0x9400d3 },
+        { "deeppink", 0xff1493 }, { "deepskyblue", 0x00bfff }, { "dimgray", 0x696969 }, { "dimgrey", 0x696969 },
+        { "dodgerblue", 0x1e90ff }, { "firebrick", 0xb22222 }, { "floralwhite", 0xfffaf0 }, { "forestgreen", 0x228b22 },
+        { "fuchsia", 0xff00ff }, { "gainsboro", 0xdcdcdc }, { "ghostwhite", 0xf8f8ff }, { "gold", 0xffd700 },
+        { "goldenrod", 0xdaa520 }, { "gray", 0x808080 }, { "grey", 0x808080 }, { "greenyellow", 0xadff2f },
+        { "honeydew", 0xf0fff0 }, { "hotpink", 0xff69b4 }, { "indianred", 0xcd5c5c }, { "indigo", 0x4b0082 },
+        { "ivory", 0xfffff0 }, { "khaki", 0xf0e68c }, { "lavender", 0xe6e6fa }, { "lavenderblush", 0xfff0f5 },
+        { "lawngreen", 0x7cfc00 }, { "lemonchiffon", 0xfffacd }, { "lightblue", 0xadd8e6 }, { "lightcoral", 0xf08080 },
+        { "lightcyan", 0xe0ffff }, { "lightgoldenrodyellow", 0xfafad2 }, { "lightgray", 0xd3d3d3 },
+        { "lightgrey", 0xd3d3d3 }, { "lightgreen", 0x90ee90 }, { "lightpink", 0xffb6c1 }, { "lightsalmon", 0xffa07a },
+        { "lightseagreen", 0x20b2aa }, { "lightskyblue", 0x87cefa }, { "lightslategray", 0x778899 },
+        { "lightslategrey", 0x778899 }, { "lightsteelblue", 0xb0c4de }, { "lightyellow", 0xffffe0 },
+        { "lime", 0x00ff00 }, { "limegreen", 0x32cd32 }, { "linen", 0xfaf0e6 }, { "magenta", 0xff00ff },
+        { "maroon", 0x800000 }, { "mediumaquamarine", 0x66cdaa }, { "mediumblue", 0x0000cd },
+        { "mediumorchid", 0xba55d3 }, { "mediumpurple", 0x9370db }, { "mediumseagreen", 0x3cb371 },
+        { "mediumslateblue", 0x7b68ee }, { "mediumspringgreen", 0x00fa9a }, { "mediumturquoise", 0x48d1cc },
+        { "mediumvioletred", 0xc71585 }, { "midnightblue", 0x191970 }, { "mintcream", 0xf5fffa },
+        { "mistyrose", 0xffe4e1 }, { "moccasin", 0xffe4b5 }, { "navajowhite", 0xffdead }, { "navy", 0x000080 },
+        { "oldlace", 0xfdf5e6 }, { "olive", 0x808000 }, { "olivedrab", 0x6b8e23 }, { "orangered", 0xff4500 },
+        { "orchid", 0xda70d6 }, { "palegoldenrod", 0xeee8aa }, { "palegreen", 0x98fb98 }, { "paleturquoise", 0xafeeee },
+        { "palevioletred", 0xdb7093 }, { "papayawhip", 0xffefd5 }, { "peachpuff", 0xffdab9 }, { "peru", 0xcd853f },
+        { "pink", 0xffc0cb }, { "plum", 0xdda0dd }, { "powderblue", 0xb0e0e6 }, { "rebeccapurple", 0x663399 },
+        { "rosybrown", 0xbc8f8f }, { "royalblue", 0x4169e1 }, { "saddlebrown", 0x8b4513 }, { "salmon", 0xfa8072 },
+        { "sandybrown", 0xf4a460 }, { "seagreen", 0x2e8b57 }, { "seashell", 0xfff5ee }, { "sienna", 0xa0522d },
+        { "silver", 0xc0c0c0 }, { "skyblue", 0x87ceeb }, { "slateblue", 0x6a5acd }, { "slategray", 0x708090 },
+        { "slategrey", 0x708090 }, { "snow", 0xfffafa }, { "springgreen", 0x00ff7f }, { "steelblue", 0x4682b4 },
+        { "tan", 0xd2b48c }, { "teal", 0x008080 }, { "thistle", 0xd8bfd8 }, { "tomato", 0xff6347 },
+        { "turquoise", 0x40e0d0 }, { "violet", 0xee82ee }, { "wheat", 0xf5deb3 }, { "whitesmoke", 0xf5f5f5 },
+        { "yellowgreen", 0x9acd32 }
+    };
+    const char *name = string(value);
+    for (guint i = 0; name && i < G_N_ELEMENTS(named); i++) {
+        if (!g_ascii_strcasecmp(name, named[i].name)) {
+            for (guint j = 0; j < 3; j++)
+                rgb[j] = ((named[i].hex >> (16 - 8 * j)) & 255) / 255.f;
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
-static guint colorscale(yyjson_val *value, Stop stops[MAX_STOPS])
+static guint colorscale(yyjson_val *value, Stop stops[IOC_MAX_STOPS])
 {
     if (!value) {
         stops[0] = (Stop){ 0, { .12f, .24f, .60f } };
@@ -363,7 +474,7 @@ static guint colorscale(yyjson_val *value, Stop stops[MAX_STOPS])
         stops[2] = (Stop){ 1, { 1.f, .84f, .25f } };
         return 3;
     }
-    if (yyjson_arr_size(value) < 2 || yyjson_arr_size(value) > MAX_STOPS)
+    if (yyjson_arr_size(value) < 2 || yyjson_arr_size(value) > IOC_MAX_STOPS)
         return 0;
     size_t i, n;
     yyjson_val *pair;
@@ -408,34 +519,163 @@ static double fraction(double z, double low, double high)
     return (z - low) / (high - low);
 }
 
-static gboolean paint(yyjson_val *trace, gboolean grid, IocMesh *mesh, const Point *points,
-                      double low, double high)
+static gboolean css_array(yyjson_val *value, guint count, RGB *out)
 {
-    if (!grid) {
-        float rgb[] = { .15f, .45f, .85f };
-        yyjson_val *value = yyjson_obj_get(trace, "color");
-        if (value && !color(value, rgb))
-            return FALSE;
-        for (guint i = 0; i < mesh->n_vertices; i++)
-            memcpy(mesh->vertices[i] + 3, rgb, sizeof rgb);
-        return TRUE;
-    }
-    Stop stops[MAX_STOPS];
-    guint n = colorscale(yyjson_obj_get(trace, "colorscale"), stops);
-    if (!n)
+    if (yyjson_arr_size(value) != count)
         return FALSE;
-    yyjson_val *min = yyjson_obj_get(trace, "cmin"), *max = yyjson_obj_get(trace, "cmax");
-    yyjson_val *zmin = yyjson_obj_get(trace, "zmin"), *zmax = yyjson_obj_get(trace, "zmax");
+    size_t i, n;
+    yyjson_val *item;
+    yyjson_arr_foreach(value, i, n, item) {
+        if (!color(item, out[i]))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean mesh_colors(yyjson_val *value, guint count, RGB *out)
+{
+    if (yyjson_is_str(yyjson_arr_get_first(value)))
+        return css_array(value, count, out);
+    guint channels = 0;
+    g_autofree double *rows = read_array(value, CHANNEL, &channels, &count);
+    if (!rows)
+        return FALSE;
+    for (guint i = 0; i < count; i++) {
+        const double *row = rows + i * channels;
+        if (channels == 4 && row[3] != 1)
+            return FALSE;
+        for (guint j = 0; j < 3; j++) {
+            if (row[j] < 0 || row[j] > 255 || trunc(row[j]) != row[j])
+                return FALSE;
+            out[i][j] = row[j] / 255.;
+        }
+    }
+    return TRUE;
+}
+
+typedef struct {
+    Stop stops[IOC_MAX_STOPS];
+    guint n;
+    double low, high;
+} Palette;
+
+/* Only a surface without a separate color field uses the original heights.
+ * Neither the shared camera fit nor other traces affect this domain. */
+static gboolean palette(yyjson_val *style, const double *values, const Point *points,
+                        guint count, Palette *p)
+{
+    p->n = colorscale(yyjson_obj_get(style, "colorscale"), p->stops);
+    if (!p->n)
+        return FALSE;
+    yyjson_val *min = yyjson_obj_get(style, "cmin"), *max = yyjson_obj_get(style, "cmax");
+    yyjson_val *zmin = yyjson_obj_get(style, "zmin"), *zmax = yyjson_obj_get(style, "zmax");
     if (zmin || zmax) {
         if (min || max)
             return FALSE;
         min = zmin;
         max = zmax;
     }
-    if ((min || max) && (!number(min, FALSE, &low) || !number(max, FALSE, &high) || low >= high))
+    double constant = 0;
+    if (min || max) {
+        if (!number(min, FALSE, &p->low) || !number(max, FALSE, &p->high))
+            return FALSE;
+        if (p->low < p->high)
+            return TRUE;
+        if (!zmin || p->low != p->high)
+            return FALSE;
+        constant = p->low;
+    }
+    p->low = p->high = values ? values[0] : points[0][2];
+    for (guint i = 1; i < count; i++) {
+        double v = values ? values[i] : points[i][2];
+        p->low = MIN(p->low, v);
+        p->high = MAX(p->high, v);
+    }
+    /* A flat grid can carry its exact constant as both z bounds. */
+    return !zmin || (p->low == constant && p->high == constant);
+}
+
+static void sample_color(const Palette *p, double v, RGB rgb)
+{
+    interpolate(p->stops, p->n, fraction(v, p->low, p->high), rgb);
+}
+
+static gboolean pack_palette(IocDraw *draw, const Palette *p)
+{
+    draw->n_stops = p->n;
+    draw->stops = g_malloc_n(p->n, sizeof *draw->stops);
+    for (guint i = 0; i < p->n; i++) {
+        float t = p->stops[i].t;
+        /* Preserve intentional steps, but never turn a gradient into one.
+         * GLES can flush subnormal intervals to zero. */
+        if (i && p->stops[i].t > p->stops[i - 1].t && t - draw->stops[i - 1][3] < G_MINFLOAT)
+            return FALSE;
+        memcpy(draw->stops[i], p->stops[i].rgb, sizeof(RGB));
+        draw->stops[i][3] = t;
+    }
+    return TRUE;
+}
+
+static gboolean paint(Geometry *g, guint k, IocMesh *mesh)
+{
+    Solid *s = &g->solids[k];
+    yyjson_val *trace = s->trace;
+    gboolean grid = s->ny > 1;
+    guint count = s->nx * s->ny;
+    float (*vertices)[9] = mesh->vertices + s->first;
+    const Point *points = g->points + s->first;
+    yyjson_val *base = yyjson_obj_get(trace, "color"), *faces = yyjson_obj_get(trace, "facecolor");
+    yyjson_val *colors = yyjson_obj_get(trace, "vertexcolor"), *mode = yyjson_obj_get(trace, "intensitymode");
+    yyjson_val *field = yyjson_obj_get(trace, grid ? "surfacecolor" : "intensity");
+    RGB rgb = { .15f, .45f, .85f };
+    if ((base && !color(base, rgb)) || (!!faces + !!colors + !!field > 1) ||
+        (mode && (!field || !yyjson_equals_str(mode, "vertex"))))
         return FALSE;
-    for (guint i = 0; i < mesh->n_vertices; i++)
-        interpolate(stops, n, fraction(points[i][2], low, high), mesh->vertices[i] + 3);
+    Palette p;
+    if (grid || field) {
+        guint width = s->nx, height = 0;
+        g_autofree double *values = NULL;
+        if (field) {
+            values = read_array(field, COORDINATE, &width, grid ? &height : NULL);
+            if (!values || (grid && height != s->ny))
+                return FALSE;
+        }
+        if (!palette(trace, values, points, count, &p))
+            return FALSE;
+        /* With two stops, mixing RGB gives the same result as mapping the
+         * mixed fraction. Plotly also mixes RGB on cyclic surfaces. All
+         * accepted stops are opaque, so RGB equality suffices. */
+        gboolean scalar = p.n > 2 && (!grid || memcmp(p.stops[0].rgb, p.stops[p.n - 1].rgb, sizeof(RGB)));
+        if (scalar) {
+            if (!mesh->draws) {
+                mesh->n_draws = g->n_solids;
+                mesh->draws = g_new0(IocDraw, mesh->n_draws);
+            }
+            if (!pack_palette(&mesh->draws[k], &p))
+                return FALSE;
+        }
+        for (guint i = 0; i < count; i++) {
+            double v = values ? values[i] : points[i][2];
+            if (scalar)
+                vertices[i][3] = fraction(v, p.low, p.high);
+            else
+                sample_color(&p, v, vertices[i] + 3);
+        }
+        return TRUE;
+    }
+    /* Some producers also supply an inert base color and scale. */
+    yyjson_val *scale = yyjson_obj_get(trace, "colorscale");
+    if ((scale && !colorscale(scale, p.stops)) || yyjson_obj_get(trace, "cmin") || yyjson_obj_get(trace, "cmax"))
+        return FALSE;
+    if (faces) {
+        s->faces = g_new(RGB, s->n_indices / 3);
+        return mesh_colors(faces, s->n_indices / 3, s->faces);
+    }
+    g_autofree RGB *array = colors ? g_new(RGB, count) : NULL;
+    if (colors && !mesh_colors(colors, count, array))
+        return FALSE;
+    for (guint i = 0; i < count; i++)
+        memcpy(vertices[i] + 3, array ? array[i] : rgb, sizeof rgb);
     return TRUE;
 }
 
@@ -446,85 +686,190 @@ typedef struct {
     float rgb[3], width;
 } Path;
 
-static gboolean line_color(yyjson_val *value, float rgb[3])
+static gboolean object_ok(yyjson_val *obj);
+
+static gboolean fields_ok(yyjson_val *obj, const char *const *fields)
 {
-    if (color(value, rgb))
-        return TRUE;
-    static const struct { const char *name; guint hex; } named[] = {
-        { "black", 0 }, { "white", 0xffffff }, { "gray", 0x808080 }, { "grey", 0x808080 },
-        { "red", 0xff0000 }, { "green", 0x008000 }, { "blue", 0x0000ff }, { "lime", 0x00ff00 },
-        { "cyan", 0x00ffff }, { "magenta", 0xff00ff }, { "yellow", 0xffff00 },
-        { "orange", 0xffa500 }, { "purple", 0x800080 }
-    };
-    const char *name = string(value);
-    for (guint i = 0; name && i < G_N_ELEMENTS(named); i++) {
-        if (!g_ascii_strcasecmp(name, named[i].name)) {
-            for (guint j = 0; j < 3; j++)
-                rgb[j] = ((named[i].hex >> (16 - 8 * j)) & 255) / 255.f;
-            return TRUE;
-        }
+    if (!object_ok(obj))
+        return FALSE;
+    size_t i, n;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(obj, i, n, key, value) {
+        if (!g_strv_contains(fields, yyjson_get_str(key)))
+            return FALSE;
     }
-    return FALSE;
+    return TRUE;
 }
 
-static gboolean line_paths(yyjson_val *trace, GArray *paths, Point *points, guint *used, guint *budget)
+static gboolean marker_colors(yyjson_val *style, yyjson_val *axis, IocMarker *markers, guint n, gboolean edge)
 {
-    yyjson_val *line = yyjson_obj_get(trace, "line");
-    yyjson_val *paint = yyjson_obj_get(line, "color"), *width = yyjson_obj_get(line, "width");
-    yyjson_val *dash = yyjson_obj_get(line, "dash");
-    Path path = { .first = *used, .rgb = { .12f, .12f, .12f }, .width = 2 };
+    yyjson_val *value = yyjson_obj_get(style, "color");
+    gboolean local = yyjson_obj_get(style, "colorscale") || yyjson_obj_get(style, "cmin") || yyjson_obj_get(style, "cmax");
+    RGB solid = { .15f, .45f, .85f };
+    if (edge)
+        memset(solid, 0, sizeof solid);
+    g_autofree RGB *colors = NULL;
+    g_autofree double *values = NULL;
+    Palette p;
+    if (yyjson_is_str(yyjson_arr_get_first(value))) {
+        colors = g_new(RGB, n);
+        if (!css_array(value, n, colors))
+            return FALSE;
+    } else if (yyjson_is_arr(value) || yyjson_is_obj(value)) {
+        values = read_array(value, COORDINATE, &n, NULL);
+        if (!values || (axis && local) || !palette(axis ? axis : style, values, NULL, n, &p))
+            return FALSE;
+    } else if (value && !color(value, solid)) {
+        return FALSE;
+    }
+    if (!values && (local || axis))
+        return FALSE;
+    for (guint i = 0; i < n; i++) {
+        float *rgb = edge ? markers[i].edge_rgb : markers[i].rgb;
+        if (values)
+            sample_color(&p, values[i], rgb);
+        else
+            memcpy(rgb, colors ? colors[i] : solid, sizeof solid);
+    }
+    return TRUE;
+}
+
+static gboolean marker_style(yyjson_val *marker, yyjson_val *axis, IocMarker *markers, guint n)
+{
+    static const char *const fields[] = {
+        "symbol", "size", "sizemode", "opacity", "line", "color", "colorscale", "cmin", "cmax",
+        "coloraxis", "colorbar", "showscale", NULL
+    };
+    static const char *const edges[] = { "color", "width", "colorscale", "cmin", "cmax", NULL };
+    yyjson_val *size = yyjson_obj_get(marker, "size");
+    yyjson_val *line = yyjson_obj_get(marker, "line"), *width = yyjson_obj_get(line, "width");
+    double d = 6, w = 0;
+    if (!fields_ok(marker, fields) || !fields_ok(line, edges) ||
+        (width && (!number(width, FALSE, &w) || w < 0 || w > 32 || (w && w < G_MINFLOAT))))
+        return FALSE;
+    g_autofree double *sizes = NULL;
+    if (yyjson_is_arr(size) || yyjson_is_obj(size)) {
+        sizes = read_array(size, COORDINATE, &n, NULL);
+        if (!sizes)
+            return FALSE;
+    } else if (size && !number(size, FALSE, &d)) {
+        return FALSE;
+    }
+    for (guint i = 0; i < n; i++) {
+        double diameter = sizes ? sizes[i] : d;
+        /* Subpixel coverage squares the diameter in binary32. GPUs may flush subnormals. */
+        if (diameter < sqrt(G_MINFLOAT) || diameter > 64)
+            return FALSE;
+        markers[i].diameter = diameter;
+        markers[i].edge_width = w;
+    }
+    return marker_colors(marker, axis, markers, n, FALSE) && marker_colors(line, NULL, markers, n, TRUE);
+}
+
+static gboolean line_style(yyjson_val *line, Path *path)
+{
+    static const char *const fields[] = { "color", "width", "dash", "shape", NULL };
+    yyjson_val *ink = yyjson_obj_get(line, "color"), *width = yyjson_obj_get(line, "width");
     double w;
-    gsize fields = (paint != NULL) + (width != NULL) + (dash != NULL);
-    if ((line && (!yyjson_is_obj(line) || yyjson_obj_size(line) != fields)) ||
-        (paint && !line_color(paint, path.rgb)) || (dash && !yyjson_equals_str(dash, "solid")) ||
-        (width && (!number(width, FALSE, &w) || w <= 0 || w > 32 || (float)w == 0)))
+    if (!fields_ok(line, fields) || (ink && !color(ink, path->rgb)) ||
+        (width && (!number(width, FALSE, &w) || w <= 0 || w > 32 || !(float)w)))
         return FALSE;
     if (width)
-        path.width = w;
+        path->width = w;
+    return TRUE;
+}
 
+static gboolean same_point(const Point a, const Point b)
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+static gboolean scatter(yyjson_val *trace, yyjson_val *axis, IocMesh *mesh, Geometry *g, GArray *paths, guint *budget)
+{
+    yyjson_val *mode = yyjson_obj_get(trace, "mode"), *marker = yyjson_obj_get(trace, "marker");
+    yyjson_val *line = yyjson_obj_get(trace, "line");
+    gboolean lines = !yyjson_equals_str(mode, "markers"), marks = !yyjson_equals_str(mode, "lines");
+    Path path = { .first = g->count, .rgb = { .12f, .12f, .12f }, .width = 2 };
+    if (lines ? !line_style(line, &path) : line != NULL)
+        return FALSE;
+    /* Express emits a circle symbol even for a pure path. */
+    if (!marks && marker && (yyjson_obj_size(marker) != 1 || !yyjson_equals_str(yyjson_obj_get(marker, "symbol"), "circle")))
+        return FALSE;
     guint n = 0;
-    g_autofree double *x = read_array(yyjson_obj_get(trace, "x"), LINE, &n, NULL);
+    g_autofree double *x = read_array(yyjson_obj_get(trace, "x"), SAMPLE, &n, NULL);
     if (!x || n > *budget)
         return FALSE;
     *budget -= n;
-    g_autofree double *y = read_array(yyjson_obj_get(trace, "y"), LINE, &n, NULL);
-    g_autofree double *z = read_array(yyjson_obj_get(trace, "z"), LINE, &n, NULL);
+    g_autofree double *y = read_array(yyjson_obj_get(trace, "y"), SAMPLE, &n, NULL);
+    g_autofree double *z = read_array(yyjson_obj_get(trace, "z"), SAMPLE, &n, NULL);
     if (!y || !z)
         return FALSE;
-    guint before = paths->len;
+    guint start = mesh->n_markers;
+    if (marks) {
+        mesh->markers = g_renew(IocMarker, mesh->markers, start + n);
+        g->centers = g_renew(guint, g->centers, start + n);
+        if (!marker_style(marker, axis, mesh->markers + start, n))
+            return FALSE;
+    }
+    g->points = g_renew(Point, g->points, g->count + n);
     for (guint i = 0; i <= n; i++) {
         if (i == n || isnan(x[i]) || isnan(y[i]) || isnan(z[i])) {
-            if (path.count >= 2) {
+            if (lines && path.count >= 2) {
                 g_array_append_val(paths, path);
-                path.first += path.count;
+                mesh->n_segments += path.count - 1;
             }
+            if (marks || path.count >= 2)
+                path.first += path.count;
             path.count = 0;
             continue;
         }
-        /* Some producers repeat intersections along the same path. */
-        double *point = points[path.first + path.count];
-        if (path.count) {
-            const double *last = points[path.first + path.count - 1];
-            if (last[0] == x[i] && last[1] == y[i] && last[2] == z[i])
-                continue;
+        /* Repeated samples share a path point, not a marker. Index all styles
+         * against the original column before compacting away coordinate gaps. */
+        Point point = { x[i], y[i], z[i] };
+        guint next = path.first + path.count;
+        const double *last = path.count ? g->points[next - 1] : NULL;
+        if (!last || !same_point(last, point)) {
+            memcpy(g->points[next], point, sizeof point);
+            path.count++;
         }
-        point[0] = x[i];
-        point[1] = y[i];
-        point[2] = z[i];
-        path.count++;
+        if (marks) {
+            g->centers[mesh->n_markers] = path.first + path.count - 1;
+            if (mesh->n_markers != start + i)
+                mesh->markers[mesh->n_markers] = mesh->markers[start + i];
+            mesh->n_markers++;
+        }
     }
-    *used = path.first;
-    return paths->len > before;
+    if (path.first == g->count)
+        return FALSE;
+    g->count = path.first;
+    return TRUE;
 }
 
-static void pack_segments(IocMesh *mesh, const Point *points, const GArray *paths, guint count)
+static gboolean pack_scatter(IocMesh *mesh, const Geometry *g, const GArray *paths)
 {
-    mesh->n_segments = count - mesh->n_vertices - paths->len;
+    const Point *points = g->points;
+    guint budget = MAX_MARKER_AREA;
+    mesh->markers = g_renew(IocMarker, mesh->markers, mesh->n_markers);
+    for (guint i = 0; i < mesh->n_markers; i++) {
+        IocMarker *m = &mesh->markers[i];
+        /* Charge a whole logical-pixel square with a full border on both sides.
+         * Repeated samples draw repeatedly; coordinate gaps have been removed. */
+        guint side = ceil(m->diameter + 2. * m->edge_width);
+        if (side * side > budget)
+            return FALSE;
+        budget -= side * side;
+        for (guint j = 0; j < 3; j++)
+            m->center[j] = points[g->centers[i]][j];
+    }
     mesh->segments = g_new(IocSegment, mesh->n_segments);
-    IocSegment *next = mesh->segments;
+    guint kept = 0;
     for (guint i = 0; i < paths->len; i++) {
         const Path *path = &g_array_index(paths, Path, i);
-        for (guint j = path->first; j + 1 < path->first + path->count; j++, next++) {
+        guint start = kept;
+        for (guint j = path->first; j + 1 < path->first + path->count; j++) {
+            if (same_point(points[j], points[j + 1]))
+                continue;
+            IocSegment *next = &mesh->segments[kept++];
             for (guint k = 0; k < 3; k++) {
                 next->start[k] = points[j][k];
                 next->end[k] = points[j + 1][k];
@@ -532,30 +877,50 @@ static void pack_segments(IocMesh *mesh, const Point *points, const GArray *path
             }
             next->width = path->width;
         }
+        /* Each gap-delimited path had a nonzero segment before normalization. */
+        if (kept == start)
+            return FALSE;
     }
+    if (kept < mesh->n_segments)
+        mesh->segments = g_renew(IocSegment, mesh->segments, kept);
+    mesh->n_segments = kept;
+    return TRUE;
 }
 
-static void drop_degenerate(IocMesh *mesh, const Point *points)
+static gboolean drop_degenerate(IocMesh *mesh, Geometry *g)
 {
-    guint kept = 0;
-    for (guint i = 0; i < mesh->n_indices; i += 3) {
-        guint32 a = mesh->indices[i], b = mesh->indices[i + 1], c = mesh->indices[i + 2];
-        Point u, v;
-        for (guint j = 0; j < 3; j++) {
-            u[j] = points[b][j] - points[a][j];
-            v[j] = points[c][j] - points[a][j];
+    const Point *points = g->points;
+    guint kept = 0, offset = 0;
+    for (guint k = 0; k < g->n_solids; k++) {
+        Solid *s = &g->solids[k];
+        guint start = kept;
+        for (guint i = 0; i < s->n_indices; i += 3, offset += 3) {
+            const guint32 *ids = mesh->indices + offset;
+            Point u, v;
+            for (guint j = 0; j < 3; j++) {
+                u[j] = points[ids[1]][j] - points[ids[0]][j];
+                v[j] = points[ids[2]][j] - points[ids[0]][j];
+            }
+            if (u[1] * v[2] == u[2] * v[1] && u[2] * v[0] == u[0] * v[2] && u[0] * v[1] == u[1] * v[0])
+                continue;
+            if (kept != offset)
+                memcpy(mesh->indices + kept, ids, 3 * sizeof *ids);
+            if (s->faces && kept - start != i)
+                memcpy(s->faces[(kept - start) / 3], s->faces[i / 3], sizeof(RGB));
+            kept += 3;
         }
-        if (u[1] * v[2] == u[2] * v[1] && u[2] * v[0] == u[0] * v[2] && u[0] * v[1] == u[1] * v[0])
-            continue;
-        mesh->indices[kept++] = a;
-        mesh->indices[kept++] = b;
-        mesh->indices[kept++] = c;
+        s->n_indices = kept - start;
+        if (!s->n_indices)
+            return FALSE;
     }
     mesh->n_indices = kept;
+    return TRUE;
 }
 
-static gboolean normalize(IocMesh *mesh, Point *points, guint count, const Point ratios, gboolean automatic)
+static gboolean normalize(IocMesh *mesh, Geometry *g, const Point ratios, gboolean automatic)
 {
+    Point *points = g->points;
+    guint count = g->count;
     /* Scale by powers of two before subtracting. Keep per-axis scales for
      * manual proportions, even with subnormals or +/-DBL_MAX on other axes. */
     Point origin, span, half;
@@ -571,17 +936,22 @@ static gboolean normalize(IocMesh *mesh, Point *points, guint count, const Point
         for (guint i = 0; i < count; i++)
             points[i][j] = span[j] ? scalbn(points[i][j], -exponents[j]) : 0;
     }
-    if (largest == G_MININT)
+    if (!drop_degenerate(mesh, g))
         return FALSE;
-    drop_degenerate(mesh, points);
+    /* A standalone marker can have no span on any axis. Keep its exact
+     * axis values and center it, without inventing a range around DBL_MAX. */
+    if (largest == G_MININT)
+        largest = 0;
     for (guint j = 0; j < 3; j++)
         half[j] = ratios[j] ? ratios[j] : scalbn(span[j], exponents[j] - largest);
     if (automatic && MAX(MAX(half[0], half[1]), half[2]) > 4 * MIN(MIN(half[0], half[1]), half[2]))
         half[0] = half[1] = half[2] = 1;
     /* Fit the whole frame, not only the most distant sampled vertex. */
     double radius = hypot(hypot(half[0], half[1]), half[2]);
-    if (!isfinite(radius) || radius <= 0)
+    if (!isfinite(radius))
         return FALSE;
+    if (!radius)
+        radius = 1;
     for (guint j = 0; j < 3; j++) {
         double extent = half[j] / radius;
         mesh->scene.axes[j].half = extent;
@@ -593,8 +963,7 @@ static gboolean normalize(IocMesh *mesh, Point *points, guint count, const Point
         }
     }
     /* A valid f64 triangle can still collapse in the upload buffer. */
-    drop_degenerate(mesh, points);
-    return mesh->n_indices != 0;
+    return drop_degenerate(mesh, g);
 }
 
 /* Average incident unit normals in display coordinates, after aspect scaling.
@@ -627,13 +996,94 @@ static void smooth_normals(IocMesh *mesh, Point *sums)
     }
 }
 
-static gboolean linear_axes(yyjson_val *object)
+/* Compute normals on the original shared topology. Only then split colored
+ * faces into independent corners; never smooth across unrelated solids. */
+static gboolean finish_solids(IocMesh *mesh, Geometry *g)
 {
+    guint count = 0;
+    gboolean split = FALSE;
+    for (guint i = 0; i < g->n_solids; i++) {
+        const Solid *s = &g->solids[i];
+        if (mesh->draws)
+            mesh->draws[i].n_indices = s->n_indices;
+        split |= s->faces != NULL;
+        count += s->faces ? s->n_indices : s->nx * s->ny;
+    }
+    if (count > MAX_VERTICES)
+        return FALSE;
+    smooth_normals(mesh, g->points);
+    if (!split)
+        return TRUE;
+    float (*out)[9] = g_malloc_n(count, sizeof *out);
+    guint base = 0;
+    guint32 *index = mesh->indices;
+    for (guint i = 0; i < g->n_solids; i++) {
+        const Solid *s = &g->solids[i];
+        if (s->faces) {
+            for (guint j = 0; j < s->n_indices; j++) {
+                memcpy(out[base], mesh->vertices[index[j]], sizeof *out);
+                memcpy(out[base] + 3, s->faces[j / 3], sizeof(RGB));
+                index[j] = base++;
+            }
+        } else {
+            memcpy(out + base, mesh->vertices + s->first, s->nx * s->ny * sizeof *out);
+            for (guint j = 0; j < s->n_indices; j++)
+                index[j] = base + (index[j] - s->first);
+            base += s->nx * s->ny;
+        }
+        index += s->n_indices;
+    }
+    g_free(mesh->vertices);
+    mesh->vertices = out;
+    mesh->n_vertices = count;
+    return TRUE;
+}
+
+/* Template objects supply missing leaves, not replacements for whole objects.
+ * Inspect only the relevant defaults; don't materialize copies of trace data. */
+static yyjson_val *effective(yyjson_val *obj, yyjson_val *defaults, const char *key)
+{
+    yyjson_val *value = yyjson_obj_get(obj, key);
+    if (!value || yyjson_is_null(value)) {
+        yyjson_val *fallback = yyjson_obj_get(defaults, key);
+        if (fallback)
+            return fallback;
+    }
+    return value;
+}
+
+/* Fields not explicitly handled or decorative must be overridden. */
+static gboolean defaults_ok(yyjson_val *obj, yyjson_val *defaults, const char *const *fields)
+{
+    if (!defaults)
+        return TRUE;
+    if (!object_ok(defaults) || !object_ok(obj))
+        return FALSE;
+    size_t i, n;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(defaults, i, n, key, value) {
+        const char *name = yyjson_get_str(key);
+        if (fields && g_strv_contains(fields, name))
+            continue;
+        yyjson_val *override = yyjson_obj_get(obj, name);
+        if (!override || yyjson_is_null(override) ||
+            (yyjson_is_obj(value) && yyjson_is_obj(override) && !defaults_ok(override, value, NULL)))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean linear_axes(yyjson_val *object, yyjson_val *defaults)
+{
+    static const char *const decoration[] = {
+        "type", "backgroundcolor", "showbackground", "gridcolor", "gridwidth", "linecolor", "linewidth",
+        "ticks", "tickcolor", "tickfont", "zeroline", "zerolinecolor", "zerolinewidth", NULL
+    };
     const char *keys[] = { "xaxis", "yaxis", "zaxis" };
     for (guint i = 0; i < 3; i++) {
-        yyjson_val *axis = yyjson_obj_get(object, keys[i]);
-        yyjson_val *type = yyjson_obj_get(axis, "type");
-        if ((axis && !yyjson_is_obj(axis)) || yyjson_obj_get(axis, "rangebreaks") ||
+        yyjson_val *axis = yyjson_obj_get(object, keys[i]), *base = yyjson_obj_get(defaults, keys[i]);
+        yyjson_val *type = effective(axis, base, "type");
+        if (!defaults_ok(axis, base, decoration) || (axis && !yyjson_is_obj(axis)) || yyjson_obj_get(axis, "rangebreaks") ||
             (type && !yyjson_equals_str(type, "linear") && !yyjson_equals_str(type, "-")))
             return FALSE;
     }
@@ -777,14 +1227,14 @@ static gboolean scene_axis(yyjson_val *obj, IocAxis *a, double low, double high,
     float luminance = bg[0] * .2126f + bg[1] * .7152f + bg[2] * .0722f;
     for (guint i = 0; i < 3; i++)
         a->ink[i] = luminance > .52f ? .13f : .97f;
-    if (ink && !line_color(ink, a->ink))
+    if (ink && !color(ink, a->ink))
         return FALSE;
     for (guint i = 0; i < 3; i++) {
         a->stroke[i] = .65f * a->ink[i] + .35f * bg[i];
         a->grid_color[i] = .22f * a->ink[i] + .78f * bg[i];
     }
-    return (!stroke || line_color(stroke, a->stroke)) &&
-           (!grid || parse_color(grid, a->grid_color, bg) || line_color(grid, a->grid_color)) && ticks(obj, a);
+    return (!stroke || color(stroke, a->stroke)) &&
+           (!grid || parse_color(grid, a->grid_color, bg) || color(grid, a->grid_color)) && ticks(obj, a);
 }
 
 static gboolean components(yyjson_val *obj, Point values, gboolean required)
@@ -835,24 +1285,26 @@ static gboolean camera(yyjson_val *obj, IocScene *scene)
     return TRUE;
 }
 
-static gboolean scene_layout(yyjson_val *layout, IocMesh *mesh, Point *points, guint count,
+static yyjson_val *scene_object(yyjson_val *layout)
+{
+    yyjson_val *scene = yyjson_obj_get(layout, "scene");
+    return yyjson_obj_size(scene) ? scene : yyjson_obj_get(layout, "scene1");
+}
+
+static gboolean scene_layout(yyjson_val *layout, IocMesh *mesh, Geometry *g,
                              const Point low, const Point high)
 {
     IocScene *scene = &mesh->scene;
-    yyjson_val *obj = yyjson_obj_get(layout, "scene");
-    if (!yyjson_obj_size(obj))
-        obj = yyjson_obj_get(layout, "scene1");
+    yyjson_val *obj = scene_object(layout);
     yyjson_val *defaults = yyjson_obj_get(yyjson_obj_get(layout, "template"), "layout");
-    yyjson_val *bg = yyjson_obj_get(obj, "bgcolor");
-    if (!bg)
-        bg = yyjson_obj_get(yyjson_obj_get(defaults, "scene"), "bgcolor");
+    yyjson_val *bg = effective(obj, scene_object(defaults), "bgcolor");
     if (!bg)
         bg = yyjson_obj_get(layout, "paper_bgcolor");
     if (!bg)
         bg = yyjson_obj_get(defaults, "paper_bgcolor");
     scene->background[0] = scene->background[1] = scene->background[2] = 1;
     yyjson_val *annotations = yyjson_obj_get(obj, "annotations");
-    if (!object_ok(obj) || (bg && !line_color(bg, scene->background)) ||
+    if (!object_ok(obj) || (bg && !color(bg, scene->background)) ||
         (annotations && (!yyjson_is_arr(annotations) || yyjson_arr_size(annotations))) ||
         !camera(yyjson_obj_get(obj, "camera"), scene))
         return FALSE;
@@ -883,14 +1335,14 @@ static gboolean scene_layout(yyjson_val *layout, IocMesh *mesh, Point *points, g
     } else if (mode && !automatic && !yyjson_equals_str(mode, "data")) {
         return FALSE;
     }
-    return normalize(mesh, points, count, sizes, automatic);
+    return normalize(mesh, g, sizes, automatic);
 }
 
 static gboolean layout_ok(yyjson_val *layout)
 {
     if (!layout)
         return TRUE;
-    if (!object_ok(layout) || !linear_axes(layout))
+    if (!object_ok(layout) || !linear_axes(layout, NULL))
         return FALSE;
     gboolean seen = FALSE;
     size_t i, n;
@@ -902,38 +1354,83 @@ static gboolean layout_ok(yyjson_val *layout)
             return FALSE;
         if (!yyjson_obj_size(value))
             continue;
-        if (seen || (!yyjson_equals_str(key, "scene") && !yyjson_equals_str(key, "scene1")) || !linear_axes(value))
+        if (seen || (!yyjson_equals_str(key, "scene") && !yyjson_equals_str(key, "scene1")))
             return FALSE;
         seen = TRUE;
+    }
+    static const char *const scene_fields[] = { "bgcolor", "xaxis", "yaxis", "zaxis", NULL };
+    yyjson_val *theme = yyjson_obj_get(layout, "template"), *defaults = yyjson_obj_get(theme, "layout");
+    if (!object_ok(theme) || !object_ok(defaults) || !object_ok(yyjson_obj_get(theme, "data")))
+        return FALSE;
+    yyjson_val *a = yyjson_obj_get(defaults, "scene"), *b = yyjson_obj_get(defaults, "scene1");
+    if (!object_ok(a) || !object_ok(b) || (yyjson_obj_size(a) && yyjson_obj_size(b)))
+        return FALSE;
+    yyjson_val *scene = scene_object(layout), *base = scene_object(defaults);
+    return defaults_ok(scene, base, scene_fields) && linear_axes(scene, base);
+}
+
+static gboolean scatter_modes_ok(yyjson_val *trace, yyjson_val *defaults)
+{
+    static const char *const lines[] = { "colorbar", "showscale", "dash", "shape", NULL };
+    static const char *const markers[] = { "colorbar", "showscale", "symbol", "sizemode", "opacity", "line", NULL };
+    static const char *const edges[] = { "colorbar", "showscale", NULL };
+    yyjson_val *mode = yyjson_obj_get(trace, "mode");
+    if (!yyjson_equals_str(mode, "markers")) {
+        yyjson_val *line = yyjson_obj_get(trace, "line"), *base = yyjson_obj_get(defaults, "line");
+        yyjson_val *dash = effective(line, base, "dash"), *shape = effective(line, base, "shape");
+        if (!defaults_ok(line, base, lines) || (dash && !yyjson_equals_str(dash, "solid")) ||
+            (shape && !yyjson_equals_str(shape, "linear")))
+            return FALSE;
+    }
+    if (!yyjson_equals_str(mode, "lines")) {
+        yyjson_val *marker = yyjson_obj_get(trace, "marker"), *base = yyjson_obj_get(defaults, "marker");
+        yyjson_val *symbol = effective(marker, base, "symbol"), *size = effective(marker, base, "sizemode");
+        yyjson_val *opacity = effective(marker, base, "opacity");
+        double alpha;
+        if (!defaults_ok(marker, base, markers) || (symbol && !yyjson_equals_str(symbol, "circle")) ||
+            (size && !yyjson_equals_str(size, "diameter")) || (opacity && (!number(opacity, FALSE, &alpha) || alpha != 1)) ||
+            !defaults_ok(yyjson_obj_get(marker, "line"), yyjson_obj_get(base, "line"), edges))
+            return FALSE;
     }
     return TRUE;
 }
 
-static gboolean trace_ok(yyjson_val *trace, gboolean grid, gboolean overlay)
+static gboolean trace_ok(yyjson_val *trace, gboolean grid, gboolean samples, yyjson_val *defaults)
 {
     /* Allow inert labels and presentation metadata, not arbitrary geometry,
      * transforms or styling. On a mesh, colorscale is unused without intensity. */
     static const char *const common[] = {
-        "type", "x", "y", "z", "scene", "visible", "opacity", "name", "uid", "ids", "meta",
+        "type", "scene", "visible", "opacity", "name", "uid", "ids", "meta",
         "customdata", "text", "hoverinfo", "hovertext", "hovertemplate", "hoverlabel", "uirevision",
         "legend", "legendgroup", "legendgrouptitle", "legendrank", "legendwidth", "showlegend",
-        "colorscale", "showscale", "colorbar", NULL
+        "showscale", "colorbar", NULL
     };
-    static const char *const surface[] = { "cmin", "cmax", "zmin", "zmax", NULL };
-    static const char *const mesh[] = { "i", "j", "k", "color", NULL };
-    static const char *const line[] = { "mode", "line", NULL };
-    const char *const *fields = overlay ? line : grid ? surface : mesh;
+    static const char *const surface[] = { "surfacecolor", "colorscale", "cmin", "cmax", "zmin", "zmax", NULL };
+    static const char *const mesh[] = {
+        "i", "j", "k", "color", "facecolor", "vertexcolor", "intensity", "intensitymode", "colorscale", "cmin", "cmax", NULL
+    };
+    static const char *const scatter_fields[] = { "mode", "line", "marker", "zmin", "zmax", NULL };
+    const char *const *fields = samples ? scatter_fields : grid ? surface : mesh;
     static const char *const disabled[] = {
         "hidesurface", "connectgaps", "reversescale", "autocolorscale", "transpose", NULL
     };
-    yyjson_val *scene = yyjson_obj_get(trace, "scene");
-    yyjson_val *visible = yyjson_obj_get(trace, "visible");
-    yyjson_val *opacity = yyjson_obj_get(trace, "opacity");
+    if (!object_ok(defaults))
+        return FALSE;
+    yyjson_val *scene = effective(trace, defaults, "scene");
+    yyjson_val *visible = effective(trace, defaults, "visible");
+    yyjson_val *opacity = effective(trace, defaults, "opacity");
     double alpha;
     if ((scene && !yyjson_equals_str(scene, "scene") && !yyjson_equals_str(scene, "scene1")) ||
         (visible && !yyjson_is_true(visible)) ||
         (opacity && !yyjson_is_null(opacity) && (!number(opacity, FALSE, &alpha) || alpha != 1)))
         return FALSE;
+    if (samples) {
+        /* Scatter traces can inherit inert color limits from a surface. */
+        yyjson_val *min = yyjson_obj_get(trace, "zmin"), *max = yyjson_obj_get(trace, "zmax");
+        double a, b;
+        if ((min || max) && (!number(min, FALSE, &a) || !number(max, FALSE, &b) || a > b))
+            return FALSE;
+    }
     size_t i, n;
     yyjson_val *key, *value;
     yyjson_obj_foreach(trace, i, n, key, value) {
@@ -944,12 +1441,28 @@ static gboolean trace_ok(yyjson_val *trace, gboolean grid, gboolean overlay)
             (g_str_equal(name, "yaxis") && yyjson_equals_str(value, "y")) ||
             (g_str_equal(name, "zaxis") && yyjson_equals_str(value, "z")))
             continue;
-        if (g_strv_contains(common, name) || g_strv_contains(fields, name))
+        if (g_str_equal(name, "x") || g_str_equal(name, "y") || g_str_equal(name, "z") ||
+            g_strv_contains(common, name) || g_strv_contains(fields, name))
             continue;
         if (!g_strv_contains(disabled, name) || !yyjson_is_false(value))
             return FALSE;
     }
-    return TRUE;
+    yyjson_obj_foreach(defaults, i, n, key, value) {
+        const char *name = yyjson_get_str(key);
+        yyjson_val *override = yyjson_obj_get(trace, name);
+        if (g_strv_contains(common, name) || (override && !yyjson_is_null(override)) ||
+            (g_strv_contains(disabled, name) && yyjson_is_false(value)) ||
+            (samples && (g_str_equal(name, "line") || g_str_equal(name, "marker"))))
+            continue;
+        /* The preview uses its own gradient, but never substitute it for transparency. */
+        if (grid && g_str_equal(name, "colorscale")) {
+            Stop stops[IOC_MAX_STOPS];
+            if (colorscale(value, stops))
+                continue;
+        }
+        return FALSE;
+    }
+    return !samples || scatter_modes_ok(trace, defaults);
 }
 
 static gboolean bounded_depth(yyjson_val *value, guint remaining)
@@ -969,29 +1482,54 @@ static gboolean bounded_depth(yyjson_val *value, guint remaining)
     return TRUE;
 }
 
-static yyjson_val *solid_trace(yyjson_val *data)
-{
-    if (!yyjson_arr_size(data) || yyjson_arr_size(data) > MAX_LINES + 1)
-        return NULL;
-    yyjson_val *solid = NULL, *trace;
-    size_t i, n;
-    yyjson_arr_foreach(data, i, n, trace) {
-        yyjson_val *type = yyjson_obj_get(trace, "type");
-        if (yyjson_equals_str(type, "scatter3d")) {
-            if (!yyjson_equals_str(yyjson_obj_get(trace, "mode"), "lines"))
-                return NULL;
-            continue;
-        }
-        if (solid || !(yyjson_equals_str(type, "mesh3d") || yyjson_equals_str(type, "surface")))
-            return NULL;
-        solid = trace;
-    }
-    return solid;
-}
-
 gboolean ioc_mesh_candidate(yyjson_val *plot)
 {
-    return solid_trace(yyjson_obj_get(plot, "data")) != NULL;
+    yyjson_val *data = yyjson_obj_get(plot, "data"), *trace;
+    if (!yyjson_arr_size(data) || yyjson_arr_size(data) > MAX_SOLIDS + MAX_SCATTER)
+        return FALSE;
+    guint solids = 0, samples = 0;
+    size_t i, n;
+    yyjson_arr_foreach(data, i, n, trace) {
+        if (yyjson_obj_size(trace) > 128)
+            return FALSE;
+        yyjson_val *type = yyjson_obj_get(trace, "type");
+        if (yyjson_equals_str(type, "scatter3d")) {
+            yyjson_val *mode = yyjson_obj_get(trace, "mode");
+            if (++samples > MAX_SCATTER || !(yyjson_equals_str(mode, "lines") || yyjson_equals_str(mode, "markers") ||
+                                             yyjson_equals_str(mode, "lines+markers")))
+                return FALSE;
+        } else if (++solids > MAX_SOLIDS || !(yyjson_equals_str(type, "mesh3d") || yyjson_equals_str(type, "surface"))) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static gboolean add_scatter(yyjson_val *data, yyjson_val *layout, IocMesh *mesh, Geometry *g, GArray *paths)
+{
+    static const char *const fields[] = { "colorscale", "cmin", "cmax", "showscale", "colorbar", NULL };
+    guint budget = MAX_SAMPLES;
+    gboolean used_axis = FALSE;
+    size_t i, n;
+    yyjson_val *trace;
+    yyjson_arr_foreach(data, i, n, trace) {
+        if (!yyjson_equals_str(yyjson_obj_get(trace, "type"), "scatter3d"))
+            continue;
+        yyjson_val *ref = yyjson_obj_get(yyjson_obj_get(trace, "marker"), "coloraxis"), *axis = NULL;
+        if (ref) {
+            /* No implicit cross-trace range: only one consumer of this axis. */
+            static const char *const decoration[] = { "colorbar", "showscale", NULL };
+            yyjson_val *defaults = yyjson_obj_get(yyjson_obj_get(layout, "template"), "layout");
+            axis = yyjson_obj_get(layout, "coloraxis");
+            if (used_axis || !yyjson_equals_str(ref, "coloraxis") || !fields_ok(axis, fields) ||
+                !defaults_ok(axis, yyjson_obj_get(defaults, "coloraxis"), decoration) || !yyjson_obj_get(axis, "colorscale"))
+                return FALSE;
+            used_axis = TRUE;
+        }
+        if (!scatter(trace, axis, mesh, g, paths, &budget))
+            return FALSE;
+    }
+    return TRUE;
 }
 
 IocMesh *ioc_mesh_decode(yyjson_val *plot)
@@ -999,51 +1537,56 @@ IocMesh *ioc_mesh_decode(yyjson_val *plot)
     yyjson_val *data = yyjson_obj_get(plot, "data");
     yyjson_val *layout = yyjson_obj_get(plot, "layout");
     yyjson_val *config = yyjson_obj_get(plot, "config");
-    yyjson_val *trace = solid_trace(data);
-    if (!trace || yyjson_obj_size(plot) != 1u + !!layout + !!config ||
-        (config && !yyjson_is_obj(config)) || !layout_ok(layout) || !bounded_depth(plot, 32))
-        return NULL;
-    gboolean grid = yyjson_equals_str(yyjson_obj_get(trace, "type"), "surface");
-    if (!trace_ok(trace, grid, FALSE))
+    if (!ioc_mesh_candidate(plot) || yyjson_obj_size(plot) != 1u + !!layout + !!config ||
+        (config && !yyjson_is_obj(config)) || !bounded_depth(plot, 32) || !layout_ok(layout))
         return NULL;
 
-    guint budget = yyjson_arr_size(data) > 1 ? MAX_SAMPLES : 0;
     g_autoptr(IocMesh) mesh = g_new0(IocMesh, 1);
-    g_autofree Point *points = geometry(trace, grid, mesh, budget);
-    if (!points)
-        return NULL;
-    Point low, high;
-    for (guint j = 0; j < 3; j++) {
-        low[j] = high[j] = points[0][j];
-        for (guint i = 1; i < mesh->n_vertices; i++) {
-            low[j] = MIN(low[j], points[i][j]);
-            high[j] = MAX(high[j], points[i][j]);
-        }
-    }
-    mesh->vertices = g_malloc0_n(mesh->n_vertices, sizeof *mesh->vertices);
-    /* Line extents affect the shared camera fit, not the surface color scale. */
-    if (!paint(trace, grid, mesh, points, low[2], high[2]))
-        return NULL;
-    guint count = mesh->n_vertices;
-    g_autoptr(GArray) paths = g_array_new(FALSE, FALSE, sizeof(Path));
-    yyjson_val *overlay;
+    g_auto(Geometry) g = { 0 };
+    yyjson_val *templates = yyjson_obj_get(yyjson_obj_get(layout, "template"), "data");
+    guint occurrences[3] = { 0 };
     size_t i, n;
-    yyjson_arr_foreach(data, i, n, overlay) {
-        if (overlay != trace && (!trace_ok(overlay, FALSE, TRUE) ||
-                                 !line_paths(overlay, paths, points, &count, &budget)))
+    yyjson_val *trace;
+    yyjson_arr_foreach(data, i, n, trace) {
+        yyjson_val *type = yyjson_obj_get(trace, "type");
+        gboolean grid = yyjson_equals_str(type, "surface"), samples = yyjson_equals_str(type, "scatter3d");
+        /* Plotly cycles each type's defaults independently, in source order. */
+        yyjson_val *entries = yyjson_obj_get(templates, yyjson_get_str(type));
+        if (entries && !yyjson_is_arr(entries))
+            return NULL;
+        size_t count = yyjson_arr_size(entries);
+        guint kind = samples ? 2 : grid ? 1 : 0;
+        yyjson_val *defaults = count ? yyjson_arr_get(entries, occurrences[kind]++ % count) : NULL;
+        if (!trace_ok(trace, grid, samples, defaults) || (!samples && !add_solid(trace, grid, mesh, &g)))
             return NULL;
     }
-    for (guint k = mesh->n_vertices; k < count; k++) {
-        for (guint j = 0; j < 3; j++) {
-            low[j] = MIN(low[j], points[k][j]);
-            high[j] = MAX(high[j], points[k][j]);
+    /* Keep potentially large typed face-color decoding separate from both
+     * coordinate columns and scatter storage. No split buffer for ordinary meshes. */
+    mesh->vertices = g_malloc0_n(mesh->n_vertices, sizeof *mesh->vertices);
+    for (guint k = 0; k < g.n_solids; k++) {
+        if (!paint(&g, k, mesh))
+            return NULL;
+    }
+    g_autoptr(GArray) paths = NULL;
+    if (g.n_solids < yyjson_arr_size(data)) {
+        paths = g_array_new(FALSE, FALSE, sizeof(Path));
+        if (!add_scatter(data, layout, mesh, &g, paths))
+            return NULL;
+    }
+    Point low, high;
+    for (guint j = 0; j < 3; j++) {
+        low[j] = high[j] = g.points[0][j];
+        for (guint k = 1; k < g.count; k++) {
+            low[j] = MIN(low[j], g.points[k][j]);
+            high[j] = MAX(high[j], g.points[k][j]);
         }
     }
-    if (!scene_layout(layout, mesh, points, count, low, high))
+    if (!scene_layout(layout, mesh, &g, low, high))
         return NULL;
-    if (paths->len)
-        pack_segments(mesh, points, paths, count);
-    smooth_normals(mesh, points);
+    if (paths && !pack_scatter(mesh, &g, paths))
+        return NULL;
+    if (g.n_solids && !finish_solids(mesh, &g))
+        return NULL;
     mesh->indices = g_renew(guint32, mesh->indices, mesh->n_indices);
     return g_steal_pointer(&mesh);
 }

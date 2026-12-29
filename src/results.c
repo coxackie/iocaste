@@ -2,6 +2,7 @@
 #include "results.h"
 #include "image.h"
 #include "mesh.h"
+#include "presentation.h"
 #include "viewer.h"
 #include "widgets.h"
 
@@ -235,6 +236,7 @@ GtkWidget *ioc_result_text(const char *text, GArray *spans, const char *plain, G
 typedef struct {
     GtkWidget *previous;  /* Borrowed while previous owns this slot. */
     GtkWidget *next;
+    GtkWidget *table_link;  /* Owned until we know whether a literal fallback is needed. */
     IocResultGroup *group;  /* Borrowed only while staged and loading. */
     gboolean loading;
 } Frame;
@@ -254,8 +256,10 @@ static void discard_next(Frame *frame)
 
 static void frame_free(gpointer data)
 {
-    discard_next(data);
-    g_free(data);
+    Frame *frame = data;
+    discard_next(frame);
+    g_clear_object(&frame->table_link);
+    g_free(frame);
 }
 
 static void frame_parent(GtkWidget *slot, GParamSpec *spec, Frame *frame)
@@ -464,6 +468,29 @@ void ioc_result_group_render(IocResultGroup *group, GtkWidget *box, GPtrArray *b
     ioc_result_group_stage(group, box, slots);
 }
 
+static GtkWidget *with_table(GtkWidget *text, GtkWidget *link)
+{
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    if (text)
+        gtk_box_append(GTK_BOX(box), text);
+    gtk_box_append(GTK_BOX(box), link);
+    return box;
+}
+
+/* A producer may also offer non-math LaTeX. Keep the same table shortcut
+ * when decoding falls back to text as when text was chosen up front. */
+static void table_fallback(GtkWidget *slot, GtkWidget *link)
+{
+    AdwClamp *clamp = ADW_CLAMP(slot);
+    GtkWidget *child = adw_clamp_get_child(clamp);
+    if (GTK_IS_LABEL(child) || GTK_IS_SCROLLED_WINDOW(child)) {
+        g_object_ref(child);
+        adw_clamp_set_child(clamp, NULL);
+        adw_clamp_set_child(clamp, with_table(child, link));
+        g_object_unref(child);
+    }
+}
+
 void ioc_result_ready(GtkWidget *slot)
 {
     Frame *frame = frame_of(slot);
@@ -472,6 +499,10 @@ void ioc_result_ready(GtkWidget *slot)
     if (frame->group && start_fallback(slot))
         return;
     frame->loading = FALSE;
+    if (frame->table_link) {
+        table_fallback(slot, frame->table_link);
+        g_clear_object(&frame->table_link);
+    }
     if (frame->group) {
         IocResultGroup *group = g_steal_pointer(&frame->group);
         group->waiting--;
@@ -492,7 +523,7 @@ void ioc_result_ready(GtkWidget *slot)
 
 /* One attachment point for both live and restored MIME bundles. Only the
  * selected representation becomes a widget; the document retains all of them. */
-GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old)
+static GtkWidget *render(const IocBlock *block, GtkWidget *old, GtkWidget *card)
 {
     GtkWidget *current = old;
     yyjson_val *plot = yyjson_obj_get(block->data, IOC_MESH_MIME);
@@ -505,8 +536,19 @@ GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old)
         plain = ioc_output_copy_plain(block->data);
     g_autofree char *notice = block->data && !*block->text ? unsupported(block->data) : NULL;
     GtkWidget *widget = block->data ? ioc_image_result(block, plain, notice, mode) : NULL;
-    if (!widget)
+    GtkWidget *link = block->record && !yyjson_is_obj(plot) ? ioc_presentation_table_button(block, card) : NULL;
+    if (widget && link) {
+        Frame *frame = frame_of(widget);
+        if (frame && frame->loading)
+            frame->table_link = g_object_ref_sink(link);
+        else
+            table_fallback(widget, link);
+    } else if (link) {
+        GtkWidget *text = *block->text ? ioc_result_text(block->text, block->spans, plain, NULL) : NULL;
+        widget = with_table(text, link);
+    } else if (!widget) {
         widget = ioc_result_text(notice ? notice : block->text, block->spans, plain, old);
+    }
     if (yyjson_is_obj(plot)) {
         GtkWidget *panel = ioc_viewer_new(plot, widget);
         if (panel != widget)
@@ -524,6 +566,11 @@ GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old)
         return current;
     }
     return widget;
+}
+
+GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old)
+{
+    return render(block, old, NULL);
 }
 
 static GtkWidget *ordinary_slot(GtkWidget *card, guint ordinal)
@@ -560,7 +607,7 @@ gboolean ioc_results_present(GtkWidget *card, IocCell *cell, guint ordinal, cons
             continue;
         GtkWidget *widget;
         if (!mime) {
-            widget = ioc_result_render(block, NULL);
+            widget = render(block, NULL, card);
         } else if (text) {
             const char *end;
             g_autofree char *shortened = NULL;
@@ -610,6 +657,7 @@ static void show_results(GtkWidget *card, IocCell *cell, IocOutput *live, const 
     GtkRoot *root = live || changes ? gtk_widget_get_root(card) : NULL;
     IocWidgets *widgets = IOC_IS_WINDOW(root) ? IOC_WINDOW(root)->widgets : NULL;
     GtkWidget *old = gtk_widget_get_first_child(box), *previous = NULL;
+    GtkWidget *errors = NULL;
     guint change = 0;
     for (guint i = 0; i < blocks->len; i++) {
         IocBlock *block = g_ptr_array_index(blocks, i);
@@ -620,12 +668,13 @@ static void show_results(GtkWidget *card, IocCell *cell, IocOutput *live, const 
             /* Text runs coalesce and can appear/disappear at the preview
              * limit. Match bundles by output ordinal, not child position. */
             guint prior = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(old), "ioc-slot"));
-            if (slot && !prior) {
+            while (slot && old && !prior) {
                 gtk_box_remove(GTK_BOX(box), old);
                 old = next;
                 next = old ? gtk_widget_get_next_sibling(old) : NULL;
                 prior = old ? GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(old), "ioc-slot")) : 0;
-            } else if (!slot && prior) {
+            }
+            if (!slot && prior) {
                 next = old;
                 old = NULL;
             }
@@ -646,8 +695,23 @@ static void show_results(GtkWidget *card, IocCell *cell, IocOutput *live, const 
             widget = ioc_widgets_view(widgets, block);
             if (widget)
                 g_object_set_data(G_OBJECT(widget), "revision", GUINT_TO_POINTER(block->revision));
-            else
-                widget = ioc_result_render(block, old);
+            else if (cell && block->error) {
+                /* Keep one child per Find target. Put supplemental summaries
+                 * outside scrollable tracebacks, with their reader shortcuts. */
+                if (!errors)
+                    errors = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+                g_autofree char *trace = NULL;
+                if (block->trace_len) {
+                    trace = g_strndup(block->text, block->trace_len);
+                    const char *summary = block->text + block->trace_len;
+                    GtkWidget *label = ioc_result_text(*summary == '\n' ? summary + 1 : summary, NULL, NULL, NULL);
+                    gtk_box_append(GTK_BOX(errors), label);
+                }
+                gtk_box_append(GTK_BOX(errors), ioc_presentation_error_button(card, block->ordinal));
+                widget = ioc_result_text(trace ? trace : block->text, block->spans, NULL, old);
+            } else {
+                widget = render(block, old, card);
+            }
             /* A new execution or display replacement restores automatic,
              * even when the previous label or log widget was reused. */
             g_object_set_data(G_OBJECT(widget), "ioc-presentation", NULL);
@@ -669,6 +733,8 @@ static void show_results(GtkWidget *card, IocCell *cell, IocOutput *live, const 
         gtk_box_remove(GTK_BOX(box), old);
         old = next;
     }
+    if (errors)
+        gtk_box_append(GTK_BOX(box), errors);
     gtk_widget_set_visible(box, blocks->len != 0);
 }
 

@@ -25,16 +25,39 @@ static gboolean changed(const char *path, GError **error)
     return FALSE;
 }
 
+static gboolean lock_directory(int dir, int mode, const char *parent, GError **error)
+{
+    /* Let brief cooperating saves finish, but never leave a file job waiting
+     * indefinitely with the window's recovery checkpoints suspended. */
+    gint64 deadline = g_get_monotonic_time() + 500 * G_TIME_SPAN_MILLISECOND;
+    do {
+        if (flock(dir, mode | LOCK_NB) == 0)
+            return TRUE;
+        if (errno != EWOULDBLOCK && errno != EINTR)
+            return io_error(error, "Locking", parent);
+        g_usleep(10 * G_TIME_SPAN_MILLISECOND);
+    } while (g_get_monotonic_time() < deadline);
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                "The folder %s is busy. Try saving again or use Save As.", parent);
+    return FALSE;
+}
+
 static gboolean same_access(const struct stat *a, const struct stat *b)
 {
     return a->st_uid == b->st_uid && a->st_gid == b->st_gid && a->st_mode == b->st_mode;
 }
 
-static gboolean same_file(const struct stat *a, const struct stat *b)
+static gboolean same_entry(const struct stat *a, const struct stat *b)
 {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
            same_access(a, b) && a->st_nlink == b->st_nlink &&
-           a->st_size == b->st_size && a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+           a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+static gboolean same_file(const struct stat *a, const struct stat *b)
+{
+    return same_entry(a, b) && a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
@@ -188,9 +211,9 @@ gboolean ioc_verify_original(const char *path, const char *expected, GError **er
     g_autofree char *name = g_path_get_basename(path);
     g_autofd int dir = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0)
-        return errno == ENOENT ? changed(path, error) : io_error(error, "Opening", parent);
-    if (flock(dir, LOCK_SH) < 0)
-        return io_error(error, "Locking", parent);
+        return errno == ENOENT || errno == ENOTDIR ? changed(path, error) : io_error(error, "Opening", parent);
+    if (!lock_directory(dir, LOCK_SH, parent, error))
+        return FALSE;
     g_autofd int fd = -1;
     struct stat before;
     return open_original(dir, name, path, O_RDONLY, &fd, &before, error) &&
@@ -214,8 +237,9 @@ static gboolean publish(int dir, const char *parent, const char *tmp, const stru
 }
 
 static IocWriteResult write_atomic(const char *path, const char *data, gsize length,
-                                   const char *expected, GError **error)
+                                   const char *baseline, const struct stat *selected, GError **error)
 {
+    gboolean replace = baseline || selected;
     g_autofree char *parent = g_path_get_dirname(path);
     g_autofree char *name = g_path_get_basename(path);
     if (g_str_has_suffix(path, "/")) {
@@ -224,13 +248,20 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
     }
     g_autofd int dir = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) {
-        io_error(error, "Opening", parent);
+        if (replace && (errno == ENOENT || errno == ENOTDIR))
+            changed(path, error);
+        else
+            io_error(error, "Opening", parent);
         return IOC_WRITE_FAILED;
     }
     struct stat before;
     g_autofd int original = -1;
-    if (expected && !open_original(dir, name, path, O_RDWR, &original, &before, error))
+    if (replace && !open_original(dir, name, path, O_RDWR, &original, &before, error))
         return IOC_WRITE_FAILED;
+    if (selected && !same_file(selected, &before)) {
+        changed(path, error);
+        return IOC_WRITE_FAILED;
+    }
 
     g_autofree char *id = g_uuid_string_random();
     g_autofree char *tmp = g_strconcat(".iocaste-", id, NULL);
@@ -242,21 +273,20 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
         io_error(error, "Creating temporary file in", parent);
         return IOC_WRITE_FAILED;
     }
-    gboolean ok = !expected || prepare_access(fd, original, &before, path, error);
+    gboolean ok = !replace || prepare_access(fd, original, &before, path, error);
     if (ok)
         ok = stage(fd, path, data, length, error);
-    /* Sync private data before serializing cooperating writers. Read the
-     * baseline once under lock, then recheck identities up to rename. */
-    if (ok && expected && flock(dir, LOCK_EX) < 0)
-        ok = io_error(error, "Locking", parent);
-    if (ok && expected)
-        ok = check_original(original, path, expected, error) &&
+    /* Recheck identities under lock up to rename. Notebook saves also
+     * compare the original bytes; binary exports have no text baseline. */
+    if (ok && replace)
+        ok = lock_directory(dir, LOCK_EX, parent, error) &&
+             (!baseline || check_original(original, path, baseline, error)) &&
              check_destination(dir, parent, name, path, &before, error);
     if (ok)
-        ok = finish_stage(fd, named, expected ? &before : NULL, path, error);
+        ok = finish_stage(fd, named, replace ? &before : NULL, path, error);
     /* The destination could have moved during the mode sync. Check again
      * before making a shared inode visible, not just before rename. */
-    if (ok && expected && (before.st_mode & 0077))
+    if (ok && replace && (before.st_mode & 0077))
         ok = check_destination(dir, parent, name, path, &before, error);
     if (ok && !named) {
         named = link_stage(fd, dir, tmp);
@@ -267,21 +297,30 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
     gboolean identified = fstat(fd, &staged) == 0;
     if (ok && !identified)
         ok = io_error(error, "Checking temporary file for", path);
-    if (ok && expected)
+    if (ok && replace)
         ok = same_access(&before, &staged) ? plain_mode(fd, path, error) : unsafe_access(path, error);
     if (close(fd) < 0 && ok)
         ok = io_error(error, "Closing temporary file for", path);
-    if (!ok || !publish(dir, parent, tmp, &staged, name, path, expected ? &before : NULL, error)) {
+    if (!ok || !publish(dir, parent, tmp, &staged, name, path, replace ? &before : NULL, error)) {
         struct stat current;
         if (named && identified && fstatat(dir, tmp, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
             current.st_dev == staged.st_dev && current.st_ino == staged.st_ino)
             unlinkat(dir, tmp, 0);
         return IOC_WRITE_FAILED;
     }
-    if (expected)
+    if (replace)
         flock(dir, LOCK_UN);
     if (fsync(dir) < 0) {
         io_error(error, "Saved, but could not sync directory", parent);
+        return IOC_WRITE_UNCERTAIN;
+    }
+    /* Rename can change ctime. Check the requested path after sync, not just
+     * the pinned directory. This detects displacement, not a compare-and-swap. */
+    if (!check_destination(dir, parent, name, path, NULL, error))
+        return IOC_WRITE_UNCERTAIN;
+    struct stat current;
+    if (lstat(path, &current) < 0 || !same_entry(&staged, &current)) {
+        changed(path, error);
         return IOC_WRITE_UNCERTAIN;
     }
     return IOC_WRITE_PUBLISHED;
@@ -290,10 +329,10 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
 IocWriteResult ioc_write_atomic(const char *path, const char *json, const char *expected,
                                 GError **error)
 {
-    return write_atomic(path, json, strlen(json), expected, error);
+    return write_atomic(path, json, strlen(json), expected, NULL, error);
 }
 
-IocWriteResult ioc_create_bytes(const char *path, GBytes *bytes, GError **error)
+IocWriteResult ioc_write_bytes(const char *path, GBytes *bytes, const struct stat *selected, GError **error)
 {
-    return write_atomic(path, g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), NULL, error);
+    return write_atomic(path, g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), NULL, selected, error);
 }

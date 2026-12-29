@@ -2,8 +2,8 @@
 
 [Iocaste](../README.md) · [User guide](GUIDE.md) · [Running code](GUIDE.md#running-code)
 
-- [Markdown](#markdown-preview) · [Mathematics](#mathematics) · [Inline results](#inline-results) · [Export an HTML report](#export-an-html-report)
-- [3D previews](#interactive-3d-previews) · [Animations](#playing-animations) · [Live controls](#live-controls)
+- [Markdown](#markdown-preview) · [Mathematics](#mathematics) · [Inline results](#inline-results) · [Export a report](#export-a-report)
+- [Tables](#native-tables) · [HTML Preview](#html-preview) · [3D previews](#interactive-3d-previews) · [Animations](#playing-animations) · [Live controls](#live-controls)
 
 Try [Damped oscillations](oscillations.ipynb) offline to see Markdown, a displayed equation and a saved plot together. Other examples under `tests/fixtures/` are in the source tree.
 
@@ -61,15 +61,34 @@ Open `tests/fixtures/m9-producers.ipynb` offline to compare saved results from P
 
 **Cell … of … → Show or Hide Outputs** folds the current cell's result area, including a live stream, without clearing it. Use **Show Outputs** or Find to reveal it. Reading Mode restores the previous folds on exit.
 
-**Cell … of … → Output Options…** works on one cell with completed results in either mode. Choose an output number and, when available, a representation. **Show Inline** changes just that preview; **Automatic** restores normal selection. Choices are not saved. Interactive slots can restrict switching. The separate reader handles up to 1 MiB of text per record (64 JSON levels). **Copy Text** and **Save As…** use the readable text without terminal styling, JSON, or literal Markdown, CSV or TeX source as text. PNG/APNG, JPEG and GIF can be saved as original image bytes. No raw HTML or SVG export. Choose a new local filename; existing files are never replaced.
+**Cell … of … → Output Options…** works on one cell with completed results in either mode. Choose an output number and, when available, a representation. **Show Inline** changes just that preview; **Automatic** restores normal selection. Choices are not saved. Interactive slots can restrict switching. The separate reader handles up to 1 MiB of text per record (64 JSON levels).
 
-### Export an HTML report
+**Find in output** (`Ctrl+F` in the reader) searches the current text representation, including text beyond the inline preview. It ignores case and matches literal text. Use Enter or F3 for the next match and Shift+Enter or Shift+F3 for the previous one. Switching records or formats resets the search. **Open in Reader** from notebook Find starts at the first hit in the first matching readable format, not necessarily the same occurrence or inline format. Unavailable text is distinct from a search with no matches.
 
-**F10 → Export HTML Report → With Code… / Without Code…** writes a standalone local `.html` file from a snapshot, including unsaved edits and committed outputs, without starting a kernel. Reports include Markdown, math, plots and text. Use browser print for paper or PDF.
+**Copy Text** and **Save As…** use the readable text without terminal styling, JSON, or literal Markdown, CSV or TeX source as text. PNG/APNG, JPEG and GIF can be saved as original image bytes. No raw HTML or SVG export. Choose a new local filename; existing files are never replaced.
 
-For plots and Markdown attachments, Iocaste prefers a usable raster image. If none is available, it renders SVG in the image sandbox. Reports embed only fresh PNGs, never raw SVG. Animations become stills. Unsupported, oversized or interactive content uses a static fallback. Reports are capped at 64 MiB and contain no scripts or network resources.
+**View Error** below a cell’s results opens **Output Options** at that error, even offline. Wait until the cell is no longer running or queued. Try cell 2 in `tests/fixtures/mixed.ipynb`: the button opens output 5 (`ValueError: invalid`), not the earlier `stderr` warning. A saved error doesn’t set [Last Failed Cell](GUIDE.md#running-code), which follows runs in this session.
 
-**Without Code hides code inputs, not raw cells, output, tracebacks or code echoed by a kernel.** Folds are not redaction. Review before sharing; keep the `.ipynb` as the original.
+### Export a report
+
+Open [Free fall, frame by frame](report.ipynb) and choose **F10 → Export Report…**. Try **PDF → Without code** for an illustrated explanation. Choose **Export…** and a local `.pdf` filename. To update an existing PDF, confirm **Replace** in the file chooser. The example already contains the measurements, plot and table. No kernel, browser or TeX installation is needed.
+
+- **Format:** PDF adds page numbers and bookmarks for Markdown headings. Choose A4 or Letter, portrait or landscape and 10–35 mm margins (default 20 mm). HTML produces a self-contained `.html` page that adapts to the reader’s window.
+- **Content:** **With code** includes inputs. **Without code** keeps Markdown, raw cells and committed outputs. **Results only** omits all cell inputs, including Markdown and raw cells. Cell and execution numbers keep their original values.
+- **Scope:** export the whole notebook, exactly the selected cells in notebook order or the current heading section, including its subsections. Only available scopes appear. Folds and hidden outputs do not exclude content.
+- **Report Details:** enter an optional title and author. A blank title uses the notebook filename, not its folder. No author is inferred.
+
+Confirming the destination captures unsaved edits and committed results, not work still running. You can continue editing or close the window. **Cancel** stops generation, not a write already in progress. PDF replacement is atomic and refuses links, read-only files and destinations that change during generation. HTML reports still need a new filename. Export does not run code, connect to widgets or change the notebook.
+
+PDF keeps ordinary text, code and table values searchable. Equations and figures are images, not selectable text. PDF prefers sandbox-rendered SVG for print detail; HTML prefers a saved bitmap and embeds only freshly encoded PNGs. Neither includes raw SVG, executable HTML, scripts or network resources. Markdown links retain the label, not the destination.
+
+Animations show the first decoded frame. Widgets and Plotly figures use committed alternatives, not live values or your camera position. For a different 3D view, [export it separately as PNG](#interactive-3d-previews). Unsupported content can appear as literal text or an omission notice.
+
+Reports prefer the usual image, math and text alternatives, including plain text and literal CSV. Otherwise a supported [Data Resource](#native-tables) can supply a static table with escaped headings and values, marked nulls, the supplied row count and a warning. It uses source order, not your sort or selection. If earlier output exhausts the text budget, Iocaste does not substitute a table for a skipped text alternative. Reports never import the producer’s HTML or convert CSV to a grid.
+
+Reports allow 1 MiB of output text per cell, independently of the 32 KiB editor preview. Check for truncation notices. A report over 64 MiB or 2,000 PDF pages fails rather than writing a partial document. Try a smaller selection, or HTML if a PDF font is unavailable.
+
+**Omitting code is not redaction.** Outputs can include tracebacks, echoed code or sensitive values. Review before sharing and keep the `.ipynb` as the original.
 
 ### Preview formats and limits
 
@@ -79,7 +98,52 @@ The result view (`src/results.c`) uses the same ordered blocks for provisional, 
 - Text fallbacks include indented `application/json`, literal `text/markdown`, `text/plain`, literal `text/csv` and finally the original TeX. Markdown paired with HTML or TeX prefers a usable plain alternative so table syntax does not hide values. A JSON string stays a quoted string. Output Markdown is not a Markdown cell. Where available, **Copy Plain Text** copies the unformatted plain alternative.
 - Image decoding runs asynchronously in Glycin's Bubblewrap sandbox. Missing loaders, disabled sandbox support, corrupt payloads or exhausted budgets produce fallbacks, not an unsandboxed retry. Image limits: 10 seconds per Glycin attempt, 16 MiB encoded per candidate, 8192 pixels per side and 16,777,216 pixels per image. Images and math share two concurrent jobs, up to 1,024 waiting jobs, 128 MiB for queued/active input buffers and 256 MiB for retained texture pixels. These are not total memory limits: original JSON, decoded notebook state, widgets and decoder processes cost additional memory.
 - For image-heavy notebooks, Iocaste can release distant saved still PNG textures after 3.5 seconds of idle time or immediately under pixel pressure. It keeps the layout and re-decodes eligible images on approach. A distant jump can briefly show reserved space. The cache is bounded (128 images, 1 MiB charged per image at most, 16 MiB total); large encoded files and other formats can still fall back. This does not alter the notebook.
+- For a Jupyter `error` record, the preview reserves space for a short exception name and message even after a long stream. It adds the summary if the traceback doesn’t already include it. Ordinary `stderr` stays stream text. Block and traversal limits can still hide a later error; choose its output number directly in **Output Options**.
 - Live previews coalesce events at 50 ms intervals. Text distinguishes stderr and substitutes visible NULs. Carriage returns replace progress lines, including across consecutive chunks of the same stream. Basic ANSI bold and foreground colors adapt to the theme; other terminal commands are not executed. These presentation changes do not rewrite the saved stream. Long text blocks (over 4 KiB) use a selectable read-only scrolling view instead of rewrapping a full label on every update. Per-cell display limits (32 KiB text, 256 blocks plus a truncation notice, bounded traversal) do not truncate stored outputs. The document keeps the whole bundle, including nested JSON, metadata and unrendered formats.
+
+### Native tables
+
+Open `tests/fixtures/tables.ipynb` offline to explore saved Python, R and Julia results. Choose **Cell … of … → Output Options…**, then the output number and representation. This works in Reading Mode too.
+
+In **Automatic**, look for **View Table** below the usual text or in place of an unsupported output notice. Plots, images, formulas and live controls keep their inline priority. **View Table** on a completed result opens **Output Options** at that output, with the first available view in this order:
+
+- **Table** (`application/vnd.dataresource+json`) uses the schema’s field order, including any index column. Each row must supply each field exactly once. Values can be strings, numbers, booleans or JSON nulls. Numbers keep their original spelling. Short annotations such as a column description stay in **Data Resource JSON**. If the schema requests an unsupported conversion, the table view is unavailable rather than guessing at values.
+- **CSV Table** (`text/csv`) gives columns numbered headings. **The first row is data**, even if it looks like a header. All fields are text. Use comma-separated rows of equal width with LF or CRLF endings. Double quotes can enclose commas and line breaks; double a quote inside a quoted field.
+- **Table Preview (HTML)** (`text/html`) accepts a single rectangular table from any kernel, with up to two heading rows and optional row labels, caption and footer. It preserves duplicate headings, spaces, literal pipes and omission marks. All values are text, even if they look like numbers. There is no sort. For merged cells or mixed results, look for [HTML Preview](#html-preview) instead.
+
+For example, run `import polars as pl` and then `pl.DataFrame({"item": ["α", "β"], "n": [1, 2]})` in a Python kernel with Polars. Choose **View Table**. The default Polars 2.2.0 preview keeps the shape, column names, types and displayed quotes. A row of `…` can stand for omitted rows. If the producer omits columns or uses an unsupported layout, use the plain text instead.
+
+In Julia, try `using DataFrames; frame = DataFrame(item=["α", "β"], n=[12, missing])`. **View Table** keeps the row numbers and displayed type labels. The explicit `pretty_table(HTML, frame)` output can also supply a grid. Labels such as `Int64?` are display text, not a schema. Plain text boxes from `PrettyTable(frame)` stay text. For a larger table, publish `text/csv` explicitly.
+
+**How much did the kernel send?** Table and CSV Table count the rows supplied and warn **Data may be partial or rounded**. In **Where the views disagree**, choose **Table** and sort `n` descending. The largest of the 60 supplied values is `59`, though pandas shows `64` and reports 65 rows in HTML. In **Precision**, compare `0.0` in Table with `1.250000e-12` in Plain Text. **Producer preview · May omit or format values** means the HTML view shows what the producer chose to display. Iocaste never fetches missing rows or combines representations.
+
+**Sizing.** Small tables and live snapshots open in compact dialogs. Wider or taller tables scroll. Initial column widths use the headings and up to 32 sampled rows. Drag column boundaries to resize; scrolling and sorting keep your widths.
+
+**Inspect and sort.** Click a cell or use the arrow keys to read its full value below the grid. The grid shortens values after 128 characters and headings after 64. Hover over the detail label below the grid for the full heading. **Ctrl+click** toggles rows and **Shift+click** selects a range. Click a sortable heading or choose **Sort → Ascending / Descending** and a column. Ties keep source order and selected rows stay selected. **Sort → Reset Sort** restores the supplied order.
+
+Only columns with one non-null value type can sort. Numbers compare as exact decimals, `false` precedes `true` and text uses UTF-8 byte order, including dates and CSV (`10` before `2`). Nulls come last ascending and first descending. Mixed, all-null and numeric columns with exponents outside the signed 32-bit range cannot sort.
+
+- **Copy Value** copies the full focused value, regardless of row selection. **Empty string** copies as empty text. A JSON **Null** disables the button and leaves the clipboard unchanged.
+- Select one or more rows and choose **Copy Rows**. Set **First column** and **Last column** (inclusive, starting at 1, initially all columns), then **Copy TSV** or **Copy CSV**. Rows follow display order, separated by LF, with no added headings. A final newline is added only to preserve a last row consisting of a single null. Nulls give unquoted empty fields and empty strings give `""`. Fields containing the separator, quotes or line breaks are quoted, with internal quotes doubled. If the result exceeds 1 MiB, select less; nothing is copied.
+- With the grid focused, **Ctrl+C** copies the value with zero or one row selected, or the selected rows as TSV using the current column range. **Check untrusted values before pasting into a spreadsheet.** A spreadsheet may interpret text such as `=1+2` as a formula.
+
+These read-only views neither call the kernel nor edit the notebook. Switching representations or closing the dialog discards the sort and selection. The grid has no **Show Inline** or **Save As…**. To copy or save the supplied representation rather than selected rows, switch to **Data Resource JSON** (indented `.json`) or **CSV Source** (`.txt`) in **Output Options**. The separate text reader limits apply.
+
+**Preview limits.** Table and CSV Table each allow 2,048 rows, 32 columns, 16,384 cells and 16 KiB per text field. The 1 MiB budget covers JSON keys, strings and number tokens or the joined CSV text (up to 4,096 parts). HTML allows 32 KiB in up to 1,024 parts, 64 rows, 16 columns and 256 cells including headings, with 1 KiB per decoded field. An invalid or oversized representation loses that view, not the saved data or other alternatives. Iocaste does not infer tables from aligned text, Markdown or ordinary JSON.
+
+**Live results.** Inside a [live Output widget](#live-controls), **View Table** opens a **Table Snapshot** of that result, not the cell’s **Output Options**. An open snapshot stays fixed. Close it and choose **View Table** again to see a replacement. Run `tests/fixtures/tables-python.ipynb` in order with a trusted Python kernel, pandas and ipywidgets 8. Move **Stops** from **2** to **4**, then **1**. Check the last `total` each time: **14 → 41 → 2**. Save and report export use the cell’s original output, not the widget’s later tables. Reopening the notebook does not restore the live snapshot.
+
+### HTML Preview
+
+Select a cell with a completed result, open **Cell … of … → Output Options…** and choose **HTML Preview**. Try the field note and morning report in `tests/fixtures/html.ipynb`, or the grouped `width` heading in `tests/fixtures/tables.ipynb`. No kernel is needed.
+
+This read-only view combines headings, paragraphs, emphasis, simple lists, preformatted code and tables. Merged headings span their columns; they are not duplicated as values. You can select and copy text, but formatting such as superscripts doesn’t transfer to plain text. For a standalone rectangular table, use **View Table** instead.
+
+A paragraph containing just `$$…$$` or `\[…\]` can show a [display formula](#mathematics). Code, table contents and dollar signs in prose stay literal. For a standalone mathematical result, prefer `text/latex`.
+
+Iocaste reads a subset of HTML, not a web page. It does not run scripts, fetch resources, follow links or reproduce CSS layouts. Unsupported content such as a form, embedded image, link, hidden element, unrecognized style, nested or ragged table can rule out the entire preview. Other representations and the original saved HTML stay intact. This does not change Markdown cells, automatic inline selection or report export.
+
+The [HTML table limits](#native-tables) apply here too, counting every position covered by a span across all tables. Up to 128 text blocks (8 KiB each) and 16 display formulas (4 KiB each) fit within the same 32 KiB input limit.
 
 ### Interactive 3D previews
 
@@ -87,9 +151,23 @@ The result view (`src/results.c`) uses the same ordered blocks for provisional, 
 
 With the plot focused, **arrows** orbit, **Shift+arrows** pan, **+ / −** zoom, **Page Up / Down** shrink or grow the plot and **Home** resets the view.
 
-**Right-click the plot → Export as PNG…** (keyboard: focus the plot, then **Shift+F10** or the Menu key). Choose a local `.png` file. Iocaste captures the current view, including the background, visible lines, axes and labels, but not the controls. Resize the plot first to change the export resolution. The limit is 8,192 pixels per side and 16,777,216 pixels total at the GTK scale factor. This is a separate image: it neither edits the notebook nor calls the kernel. Older saved images remain in the MIME bundle for automatic fallback.
+**Right-click the plot → Export as PNG…** (keyboard: focus the plot, then **Shift+F10** or the Menu key). Choose a local `.png` file. Iocaste captures the current view, including the background, visible lines and markers, axes and labels, but not the controls. Resize the plot first to change the export resolution. The limit is 8,192 pixels per side and 16,777,216 pixels total at the GTK scale factor. This is a separate image: it neither edits the notebook nor calls the kernel. Older saved images remain in the MIME bundle for automatic fallback.
 
-Any kernel can supply `application/vnd.plotly.v1+json`. For the Python examples below, select Plotly’s MIME renderer once per session:
+Iocaste reads `application/vnd.plotly.v1+json` from any kernel. The same rules apply to live and [saved figures](GUIDE.md#more-examples), regardless of which library produced them. Viewing needs no JavaScript, network access or Plotly installation.
+
+**One scene, one camera.** Combine up to 16 opaque solids and 32 `scatter3d` traces, or use scatter alone. All traces rotate together. Solids hide lines and markers behind them. Lists and common little-endian Plotly typed arrays work.
+
+- **`mesh3d`:** supply explicit zero-based triangle indices (`i`, `j`, `k`). Use a single `color`, one `facecolor` per triangle, one `vertexcolor` per vertex or numeric `intensity` per vertex. Face and vertex colors can be strings or RGB rows (integer channels 0–255, optional alpha 1).
+- **`surface`:** supply a rectangular grid of finite heights with increasing numeric `x` and `y` axes, or omit the axes to use indices. Color by height or supply a matching `surfacecolor` grid.
+- **`scatter3d`:** set `mode` to `lines`, `markers` or `lines+markers`. A `null` coordinate (NaN in a typed array) breaks the path and skips the marker. Per-sample style arrays still need an entry at each gap.
+
+**Lines and markers.** Use straight, solid lines with one color and width per trace. Set a positive marker diameter per trace or sample, up to 64 logical pixels. Lines and marker outlines can be up to 32 logical pixels wide. Markers are flat discs at their centers’ depth, not spheres. Zooming leaves their diameters unchanged.
+
+**Colors.** Use CSS color names, `#RRGGBB`, `rgb(r,g,b)` or `rgba(r,g,b,1)`. Marker fills and outlines accept a single color, per-sample colors or numeric arrays. For numeric data, use the default palette or specify `colorscale` as 2–256 ordered `[position, color]` stops from 0 to 1. Set `cmin` and `cmax` together or omit both. Only one marker trace may use an explicit `layout.coloraxis` scale instead.
+
+Within a triangle, numeric color fields interpolate the normalized value before looking up its color. Explicit vertex colors interpolate RGB instead. As in Plotly, a surface palette with identical first and last colors uses vertex RGB interpolation too; sample such a field densely enough to capture intermediate colors.
+
+For the Python examples below, select Plotly’s MIME renderer once per session:
 
 ```python
 import plotly.graph_objects as go
@@ -109,9 +187,7 @@ xs = -2:0.1:2; ys = -1.5:0.1:1.5
 surface(xs, ys, [sin(x*y) for y in ys, x in xs])
 ```
 
-Use one opaque `mesh3d` with explicit zero-based triangle indices, or a rectangular `surface` with finite heights and increasing numeric axes. Lists and common little-endian Plotly typed arrays work. The viewer needs no JavaScript, external resources or Plotly installation.
-
-**The whole frame rotates.** Use `layout.scene` to set `bgcolor`, axis visibility, linear ranges enclosing the data, grid lines, ticks, titles, proportions and the initial camera. The background follows the figure, not the desktop theme. Labels stay upright; crowded tick labels may be omitted. **Reset** returns to the supplied viewing direction. For example:
+Use `layout.scene` to set `bgcolor`, axis visibility, linear ranges enclosing the data, grid lines, ticks, titles, proportions and the initial camera. The background follows the figure, not the desktop theme. Labels stay upright; crowded tick labels may be omitted. For example:
 
 ```python
 fig = go.Figure(go.Surface(z=[[0, 1, 0], [1, 2, 1], [0, 1, 0]]))
@@ -121,9 +197,9 @@ fig.update_layout(scene=dict(
     camera=dict(eye=dict(x=1, y=-2, z=1.4), projection=dict(type='perspective'))))
 ```
 
-Set `layout.meta.sceneBox` to `true` or `false` to control the bounding box separately from the axes. This optional hint is not a standard Plotly drawing option. Lighting, tick placement and camera distance are approximations, not a reproduction of every chart style. Older outputs without scene details use defaults. Re-run a trusted cell with a producer that exports those settings to recover its intended presentation.
+Set `layout.meta.sceneBox` to `true` or `false` to control the bounding box separately from the axes. This optional hint is not a standard Plotly drawing option.
 
-Add **3D line overlays** with `scatter3d` traces in `mode: "lines"` in the same scene. Use `null` to separate paths (`None` in Python), a solid opaque line color and a width up to 32 logical pixels. The lines rotate with the solid; parts behind it are hidden. Try the saved example (`tests/fixtures/line-overlays.ipynb`) without running a kernel. Orbit underneath to see the blue line.
+Use `None` in Python to separate paths. Try orbiting underneath the saved surface in `tests/fixtures/line-overlays.ipynb` to see the blue line.
 
 ```python
 fig = go.Figure(go.Surface(x=[-1,1], y=[-1,1], z=[[0,0],[0,0]]))
@@ -131,7 +207,11 @@ fig.add_scatter3d(mode='lines', x=[-1,-.2,None,.2,1], y=[0,0,None,0,0],
                   z=[0,0,None,0,0], line=dict(color='#e63946', width=4))
 ```
 
-OpenGL 3.3 or GLES 3.0 is needed for the preview only. Unsupported figures (including multiple solids, markers, dashed lines, holes and animation), unavailable GL and exhausted budgets use the usual image or text fallback for the **whole figure**. If the kernel sent only Plotly JSON or HTML, a placeholder may be all that is available. The full bundle is preserved. Per-figure ceilings: 16 MiB, 131,072 solid vertices, 262,144 triangles, 32 line traces and 65,536 line samples combined, including gaps.
+**Preview limits.** Lighting, default palettes, tick placement and camera distance can differ from Plotly. The preview omits legends, color bars and hover text. It does not support multiple scenes, transparency, hidden traces, holes in surfaces, dashed lines, noncircular markers or animation. Unsupported settings inherited from `layout.template` also rule out the **whole figure**. For example, setting marker size does not override an inherited square symbol. Set `marker.symbol` to `circle` explicitly or remove that default.
+
+**Per figure:** 16 MiB of Plotly JSON, 131,072 solid vertices (both before and after expanding face colors), 262,144 triangles and 65,536 scatter samples across all traces, including gaps. The marker budget is 16,777,216 square logical pixels. Each marker costs `ceil(diameter + 2 × outline width)²`, even at repeated coordinates. Gaps cost no marker area.
+
+Only the preview needs OpenGL 3.3 or GLES 3.0. Up to 16 previews can be open across all windows. If GL is unavailable, a limit is reached or a trace is unsupported, Iocaste falls back to an image, text or a placeholder for the whole figure. The full bundle is preserved.
 
 ### Playing animations
 

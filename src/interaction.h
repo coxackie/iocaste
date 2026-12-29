@@ -14,5 +14,9 @@ CylleneRunPolicy ioc_interaction_policy(IocWindow *self, CylleneExecution *optio
 void ioc_interaction_input(IocWindow *self, GtkWidget *card, CylleneSession *session,
                            CylleneInput *input, CylleneInputEvent event);
 
+/* Stop unsent work for the explicitly dismissed prompt, or NULL for the
+ * toolbar. Only the latter needs to request an interrupt via the Run token. */
+void ioc_execution_interrupt(IocWindow *self, CylleneInput *prompt);
+
 /* A transient, single-line editor. NULL if masking cannot be guaranteed. */
 GtkWidget *ioc_interaction_entry_new(gboolean password);

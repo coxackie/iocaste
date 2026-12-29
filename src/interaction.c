@@ -94,8 +94,14 @@ static void dismiss(Interaction *state, Dismissal reason)
 static void close_attempt(AdwDialog *dialog, IocWindow *self)
 {
     Panel *p = active(self);
-    if (p && p->dialog == dialog)
-        dismiss(interaction(self), CANCEL);
+    if (!p || p->dialog != dialog)
+        return;
+    /* Only a user close (including Escape) stops the queue. A revoked
+     * handle may lose the race with the reply; never send a second signal. */
+    g_autoptr(CylleneInput) prompt = p->input ? cyllene_input_ref(p->input) : NULL;
+    dismiss(interaction(self), CANCEL);
+    if (prompt)
+        ioc_execution_interrupt(self, prompt);
 }
 
 static void closed(AdwDialog *dialog, IocWindow *self)
@@ -121,7 +127,7 @@ static GtkWidget *label(const char *text)
 }
 
 static Panel *panel_new(IocWindow *self, CylleneSession *session, guint index,
-                        const char *title, const char *button)
+                        const char *title, const char *cancel_label, const char *button)
 {
     Panel *p = g_new0(Panel, 1);
     p->session = g_object_ref(session);
@@ -138,7 +144,7 @@ static Panel *panel_new(IocWindow *self, CylleneSession *session, guint index,
     AdwHeaderBar *bar = ADW_HEADER_BAR(adw_header_bar_new());
     adw_header_bar_set_show_start_title_buttons(bar, FALSE);
     adw_header_bar_set_show_end_title_buttons(bar, FALSE);
-    GtkWidget *cancel = gtk_button_new_with_mnemonic("_Cancel");
+    GtkWidget *cancel = gtk_button_new_with_mnemonic(cancel_label);
     g_signal_connect_object(cancel, "clicked", G_CALLBACK(cancel_clicked), p->dialog, 0);
     adw_header_bar_pack_start(bar, cancel);
     p->submit = gtk_button_new_with_mnemonic(button);
@@ -257,7 +263,8 @@ void ioc_interaction_input(IocWindow *self, GtkWidget *card, CylleneSession *ses
         adw_toast_overlay_add_toast(self->overlay, adw_toast_new("Cannot safely hide password input"));
         return;
     }
-    p = panel_new(self, session, index, password ? "Kernel Password" : "Kernel Input", "_Send");
+    p = panel_new(self, session, index, password ? "Kernel Password" : "Kernel Input",
+                  "_Interrupt and Stop Queue", "_Send");
     p->input = cyllene_input_ref(input);
     p->entry = entry;
     GtkWidget *prompt = label(cyllene_input_prompt(input));
@@ -273,7 +280,8 @@ void ioc_interaction_input(IocWindow *self, GtkWidget *card, CylleneSession *ses
     gtk_widget_add_css_class(p->warning, "error");
     gtk_widget_set_visible(p->warning, FALSE);
     gtk_box_append(p->body, p->warning);
-    gtk_box_append(p->body, label("Only reply to a trusted kernel. It can save or display your answer. Cancel interrupts the run."));
+    gtk_box_append(p->body, label("Only reply to a trusted kernel. It can save or display your answer. "
+                                  "Closing this prompt requests an interrupt and stops all queued cells."));
     g_signal_connect_object(entry, "activate", G_CALLBACK(send_input), self, 0);
     g_signal_connect_object(p->submit, "clicked", G_CALLBACK(send_input), self, 0);
     adw_dialog_set_focus(p->dialog, entry);
@@ -431,7 +439,7 @@ static void open_history(GSimpleAction *action, GVariant *parameter, gpointer da
     if (!target || active(self) || !interaction(self))
         return;
     ioc_assist_dismiss(self);
-    Panel *p = panel_new(self, ioc_execution_idle_session(self), self->selected, "Kernel History", "_Insert");
+    Panel *p = panel_new(self, ioc_execution_idle_session(self), self->selected, "Kernel History", "_Cancel", "_Insert");
     p->target = target;
     p->revision = ioc_notebook_revision(self->book);
     p->cursor = offset(target, gtk_text_buffer_get_insert(target));

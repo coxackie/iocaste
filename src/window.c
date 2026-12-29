@@ -1,5 +1,6 @@
 #include "window.h"
 #include "cell-menu.h"
+#include "commands.h"
 #include "quick-bar.h"
 #include "widgets.h"
 #include "recovery.h"
@@ -19,7 +20,7 @@ G_DEFINE_FINAL_TYPE(IocWindow, ioc_window, ADW_TYPE_APPLICATION_WINDOW)
 static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { .title = "Navigation" },
     { "win.outline", "<Control><Shift>o", "Notebook Outline", NULL },
-    { "win.go-cell", "<Control>g", "Go to Cell by Number", "Choose Add to Selection to select another cell without the mouse." },
+    { "win.go-cell", "<Control>g", "Go to Cell by Number", "Add a cell to the selection or remove a selected cell by number." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
     { "win.previous", "<Alt>Up", "Previous Cell", NULL },
@@ -27,6 +28,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { NULL, "F6", "Switch Between Notebook and Toolbar", NULL },
     { NULL, "<Control>Tab", "Leave the Editor Without Indenting", NULL },
     { .title = "Search" },
+    { "win.commands", "<Control><Shift>p", "Search Commands", NULL },
     { "win.find", "<Control>f", "Find in Notebook", "Turn on Outputs to include saved result text." },
     { "win.replace", "<Control>h", "Replace in Sources", NULL },
     { "win.find-next", "F3", "Next Match", NULL },
@@ -49,7 +51,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.undo-cells", "<Control><Alt>z", "Undo Cell Operation", "Use Ctrl+Z inside an editor to undo typing." },
     { "win.redo-cells", "<Control><Alt><Shift>z", "Redo Cell Operation", NULL },
     { .title = "Running and Previewing" },
-    { "win.run", "<Control>Return", "Run Code or Preview Markdown", "Use the Run menu to run a selection or section." },
+    { "win.run", "<Control>Return", "Run or Preview Active Cell", "Use Run Selected to run all selected code cells." },
     { "win.run-next", "<Shift>Return", "Run or Preview and Advance", NULL },
     { "win.run-insert", "<Alt>Return", "Run or Preview and Insert Below", NULL },
     { NULL, "Return", "Edit a Markdown Preview", NULL },
@@ -160,7 +162,8 @@ void ioc_window_enable(IocWindow *self, const char *name, gboolean enabled)
 
 gboolean ioc_window_needs_save(IocWindow *self)
 {
-    return self->recovered || ioc_notebook_uncertain(self->book) || ioc_notebook_is_dirty(self->book);
+    return self->recovered || self->backing_conflict || ioc_notebook_uncertain(self->book) ||
+           ioc_notebook_is_dirty(self->book);
 }
 
 static gboolean running(IocWindow *self)
@@ -187,8 +190,10 @@ void ioc_window_update(IocWindow *self)
     ioc_window_enable(self, "go-back", ready && self->back.length);
     ioc_window_enable(self, "go-edit", ready && self->last_edit && self->last_edit != card);
     ioc_window_enable(self, "line-numbers", ready);
-    ioc_window_enable(self, "export-html", ready);
-    ioc_window_enable(self, "export-html-no-code", ready);
+    gboolean can_export = ready && self->book && !g_object_get_data(G_OBJECT(self), "ioc-report-export");
+    ioc_window_enable(self, "export-report", can_export);
+    ioc_window_enable(self, "export-html", can_export);
+    ioc_window_enable(self, "export-html-no-code", can_export);
     ioc_window_enable(self, "reading", ready);
     ioc_window_enable(self, "shortcuts", ready);
     ioc_window_enable(self, "about", ready);
@@ -201,6 +206,7 @@ void ioc_window_update(IocWindow *self)
     ioc_execution_update(self, ready);
     ioc_interaction_update(self, ready);
     ioc_presentation_update(self, ready);
+    ioc_commands_update(self, ready);
     update_toolbar(self);
     ioc_quick_bar_update(self, ready);
     gtk_widget_set_sensitive(self->scroll, !self->busy && !self->closing);
@@ -214,7 +220,8 @@ void ioc_window_update(IocWindow *self)
     const char *path = ioc_notebook_path(self->book);
     g_autofree char *base = path ? g_filename_display_basename(path) :
                             g_strdup(self->recovered ? "Recovered Notebook" : "Untitled Notebook");
-    g_autofree char *title = g_strconcat(dirty ? "• " : "", base, NULL);
+    const char *prefix = self->backing_conflict ? "• Original changed or missing — " : dirty ? "• " : "";
+    g_autofree char *title = g_strconcat(prefix, base, NULL);
     gtk_window_set_title(GTK_WINDOW(self), title);
     adw_window_title_set_title(self->title, title);
 
@@ -288,15 +295,19 @@ static void file_finished(GObject *source, GAsyncResult *result, gpointer data)
     g_autoptr(GError) error = NULL;
     if (job->save) {
         gboolean saved = g_task_propagate_boolean(task, &error);
+        gboolean conflict = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
         if (saved || ioc_notebook_uncertain(job->save)) {
             if (ioc_notebook_rebase(self->book, job->save)) {
                 self->recovered = FALSE;
+                self->backing_conflict = conflict;
             } else {
                 saved = FALSE;
                 if (!error)
                     g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_FAILED,
                                         "The saved copy no longer matches the open document. Use Save As.");
             }
+        } else if (!job->path && conflict) {
+            self->backing_conflict = TRUE;
         }
         /* Rebase the exact published revision before replaying a pending paste. */
         ioc_editor_flush(self);
@@ -435,7 +446,7 @@ static void choose_file(IocWindow *self, gboolean save)
 
 static void save_current(IocWindow *self)
 {
-    if (ioc_notebook_path(self->book))
+    if (ioc_notebook_path(self->book) && !(self->close_after_save && self->backing_conflict))
         ioc_window_save(self, NULL);
     else
         choose_file(self, TRUE);
@@ -504,12 +515,14 @@ static gboolean request_close(GtkWindow *window)
     }
     self->close_revision = ioc_notebook_revision(self->book);
     const char *body = running(self) ? "Closing stops the kernel. Unfinished results and queued work will be lost." :
-                                      "Unsaved changes to this notebook will be lost.";
-    AdwDialog *dialog = adw_alert_dialog_new(dirty ? "Save Changes?" : "Stop Running Work?", body);
+                       self->backing_conflict ? "The original changed or is missing. Discarding will lose this copy." :
+                       "Unsaved changes to this notebook will be lost.";
+    const char *heading = self->backing_conflict ? "Save a Copy?" : dirty ? "Save Changes?" : "Stop Running Work?";
+    AdwDialog *dialog = adw_alert_dialog_new(heading, body);
     AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
     adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "discard", dirty ? "_Discard" : "_Stop and Close", NULL);
     if (dirty)
-        adw_alert_dialog_add_response(alert, "save", "_Save");
+        adw_alert_dialog_add_response(alert, "save", self->backing_conflict ? "_Save As…" : "_Save");
     adw_alert_dialog_set_close_response(alert, "cancel");
     adw_alert_dialog_set_default_response(alert, dirty ? "save" : "cancel");
     adw_alert_dialog_set_response_appearance(alert, "discard", ADW_RESPONSE_DESTRUCTIVE);
@@ -570,10 +583,7 @@ static GtkWidget *header(IocWindow *self)
     g_menu_append(menu, "_Open…", "win.open");
     g_menu_append(menu, "_Save", "win.save");
     g_menu_append(menu, "Save _As…", "win.save-as");
-    g_autoptr(GMenu) reports = g_menu_new();
-    g_menu_append(reports, "_With Code…", "win.export-html");
-    g_menu_append(reports, "_Without Code…", "win.export-html-no-code");
-    g_menu_append_submenu(menu, "_Export HTML Report", G_MENU_MODEL(reports));
+    g_menu_append(menu, "_Export Report…", "win.export-report");
     g_menu_append(menu, "Keep _Recovery Drafts", "win.drafts");
     g_autoptr(GMenu) search = g_menu_new();
     g_menu_append(search, "_Find in Notebook…", "win.find");
@@ -591,6 +601,7 @@ static GtkWidget *header(IocWindow *self)
     g_menu_append_section(menu, NULL, G_MENU_MODEL(search));
     ioc_assist_setup(self, menu);
 
+    g_menu_append(menu, "Search Co_mmands…", "win.commands");
     g_menu_append(menu, "_Keyboard Shortcuts", "win.shortcuts");
     g_menu_append(menu, "A_bout Iocaste", "win.about");
     g_menu_append(menu, "_Close Window", "win.close");
@@ -666,24 +677,41 @@ static void update_toolbar(IocWindow *self)
 
     gboolean code = card && g_object_get_data(G_OBJECT(card), "prompt") &&
                     GTK_IS_TEXT_VIEW(ioc_editor_input(self, self->selected));
-    gtk_widget_set_visible(self->run_button, code);
+    gboolean many = gtk_bitset_get_size(self->selection) > 1;
+    const char *run = many ? "win.run-selected" : "win.run";
+    if (g_strcmp0(gtk_actionable_get_action_name(GTK_ACTIONABLE(self->run_button)), run)) {
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(self->run_button), run);
+        gtk_button_set_label(GTK_BUTTON(self->run_button), many ? "Run Selected" : "Run");
+        gtk_widget_set_tooltip_text(self->run_button, many ? "Run selected code cells in notebook order · Ctrl+Enter runs only the active cell" :
+                                                           "Run Code (Ctrl+Enter)");
+    }
+    gtk_widget_set_visible(self->run_button, code || many);
     gtk_widget_set_visible(GTK_WIDGET(self->run_menu), card != NULL);
     const char *label = code ? NULL : toggle ? "Run" : "Actions";
     GtkWidget *child = gtk_menu_button_get_child(self->run_menu);
+    if (child)
+        gtk_widget_set_visible(child, !many);
     if (!card || (gtk_menu_button_get_menu_model(self->run_menu) &&
                   !g_strcmp0(child ? gtk_label_get_text(GTK_LABEL(child)) : NULL, label)))
         return;
-    gtk_menu_button_set_child(self->run_menu, label ? gtk_label_new(label) : NULL);
+    child = label ? gtk_label_new(label) : NULL;
+    if (child)
+        gtk_widget_set_visible(child, !many);
+    gtk_menu_button_set_child(self->run_menu, child);
     g_autoptr(GMenu) menu = g_menu_new();
     g_menu_append(menu, code ? "Run and _Advance" : toggle ? "Preview and _Advance" : "_Advance", "win.run-next");
     g_menu_append(menu, code ? "Run and _Insert Below" : toggle ? "Preview and _Insert Below" : "_Insert Code Below", "win.run-insert");
     g_autoptr(GMenu) ranges = g_menu_new();
+    if (code)
+        g_menu_append(ranges, "Run _Active Cell", "win.run");
     g_menu_append(ranges, "Run _Selected Cells", "win.run-selected");
+    g_menu_append(ranges, "Repeat Last Selection", "win.repeat-selected");
     g_menu_append(ranges, "Run S_ection", "win.run-section");
     g_menu_append(ranges, "Run Cells A_bove", "win.run-above");
     g_menu_append(ranges, "Run from _Here to End", "win.run-below");
     g_menu_append(ranges, "_Run All Code Cells", "win.run-all");
     g_menu_append_section(menu, NULL, G_MENU_MODEL(ranges));
+    g_menu_append(menu, "Restart Kernel and Run Through This Cell…", "win.restart-run-through");
     g_menu_append(menu, "Restart Kernel and Run All…", "win.restart-run-all");
     gtk_menu_button_set_menu_model(self->run_menu, G_MENU_MODEL(menu));
 }
@@ -728,9 +756,7 @@ static GtkWidget *cell_toolbar(IocWindow *self)
 
     self->markdown_slot = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
     gtk_box_append(bar, GTK_WIDGET(self->markdown_slot));
-    self->run_button = gtk_button_new_with_label("Run");
-    gtk_actionable_set_action_name(GTK_ACTIONABLE(self->run_button), "win.run");
-    gtk_widget_set_tooltip_text(self->run_button, "Run Code (Ctrl+Enter)");
+    self->run_button = gtk_button_new();
     gtk_widget_add_css_class(self->run_button, "suggested-action");
     self->run_menu = GTK_MENU_BUTTON(menu_button("Run Options · Run All Code Cells", NULL));
     gtk_menu_button_set_always_show_arrow(self->run_menu, TRUE);
@@ -911,10 +937,14 @@ static void toggle_outputs(GSimpleAction *action, GVariant *parameter, gpointer 
     ioc_editor_toggle_outputs(data);
 }
 
-static void export_html(GSimpleAction *action, GVariant *parameter, gpointer data)
+static void export_report(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
     (void)parameter;
-    ioc_report_export(data, g_str_equal(g_action_get_name(G_ACTION(action)), "export-html"));
+    const char *name = g_action_get_name(G_ACTION(action));
+    if (g_str_equal(name, "export-report"))
+        ioc_report_dialog(data);
+    else
+        ioc_report_export(data, g_str_equal(name, "export-html"));
 }
 
 static void line_numbers(GSimpleAction *action, GVariant *state, gpointer data)
@@ -943,16 +973,13 @@ static void number_changed(GtkEditable *entry, AdwAlertDialog *alert)
     guint64 n;
     gboolean valid = g_ascii_string_to_unsigned(gtk_editable_get_text(entry), 10, 1, count, &n, NULL);
     adw_alert_dialog_set_response_enabled(alert, "go", valid);
-    adw_alert_dialog_set_response_enabled(alert, "add", valid);
+    GtkBitset *members = g_object_get_data(G_OBJECT(alert), "members");
+    gboolean remove = valid && gtk_bitset_contains(members, n - 1);
+    adw_alert_dialog_set_response_label(alert, "add", remove ? "_Remove from Selection" : "_Add to Selection");
+    adw_alert_dialog_set_response_enabled(alert, "add", valid && (!remove || gtk_bitset_get_size(members) > 1));
     g_object_set_data(G_OBJECT(alert), "number", GUINT_TO_POINTER(valid ? (guint)n : 0));
 }
 
-static void add_to_selection(IocWindow *self, guint index)
-{
-    g_autoptr(GtkBitset) members = gtk_bitset_copy(self->selection);
-    gtk_bitset_add(members, index);
-    ioc_editor_select_set(self, members, index, index);
-}
 
 static void go_response(AdwAlertDialog *alert, const char *response, IocWindow *self)
 {
@@ -961,8 +988,10 @@ static void go_response(AdwAlertDialog *alert, const char *response, IocWindow *
         return;
     if (g_str_equal(response, "go"))
         ioc_editor_jump(self, n - 1);
-    else if (g_str_equal(response, "add") && !ioc_editor_defer_jump(self, n - 1, add_to_selection))
-        add_to_selection(self, n - 1);
+    else if (g_str_equal(response, "add") && adw_alert_dialog_get_response_enabled(alert, "add") &&
+             gtk_bitset_equals(self->selection, g_object_get_data(G_OBJECT(alert), "members")) &&
+             !ioc_editor_defer_jump(self, n - 1, ioc_editor_toggle_member))
+        ioc_editor_toggle_member(self, n - 1);
 }
 
 static void go_cell(GSimpleAction *action, GVariant *parameter, gpointer data)
@@ -976,6 +1005,7 @@ static void go_cell(GSimpleAction *action, GVariant *parameter, gpointer data)
     AdwDialog *dialog = adw_alert_dialog_new("Go to Cell", hint);
     AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
     g_object_set_data(G_OBJECT(alert), "count", GUINT_TO_POINTER(count));
+    g_object_set_data_full(G_OBJECT(alert), "members", gtk_bitset_copy(self->selection), (GDestroyNotify)gtk_bitset_unref);
     g_object_set_data(G_OBJECT(alert), "book", self->book);
     adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "add", "_Add to Selection", "go", "_Go", NULL);
     adw_alert_dialog_set_close_response(alert, "cancel");
@@ -1007,8 +1037,9 @@ static void ioc_window_init(IocWindow *self)
         { .name = "go-cell", .activate = go_cell },
         { .name = "go-back", .activate = go_recent }, { .name = "go-edit", .activate = go_recent },
         { .name = "line-numbers", .state = "false", .change_state = line_numbers },
-        { .name = "export-html", .activate = export_html },
-        { .name = "export-html-no-code", .activate = export_html },
+        { .name = "export-report", .activate = export_report },
+        { .name = "export-html", .activate = export_report },
+        { .name = "export-html-no-code", .activate = export_report },
         { .name = "drafts", .state = "false", .change_state = ioc_recovery_toggle },
     };
     self->rows = g_ptr_array_new();
@@ -1025,6 +1056,7 @@ static void ioc_window_init(IocWindow *self)
     adw_toolbar_view_add_top_bar(layout, ioc_find_setup(self));
     adw_toolbar_view_set_content(layout, notebook_area(self));
     ioc_cell_menu_setup(self);
+    ioc_commands_setup(self);
     GtkEventController *key = gtk_event_controller_key_new();
     g_signal_connect(key, "key-pressed", G_CALLBACK(toolbar_key), self);
     gtk_widget_add_controller(GTK_WIDGET(layout), key);

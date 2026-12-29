@@ -1,9 +1,10 @@
 #pragma once
 
 #include <gio/gio.h>
-#include <yyjson.h>
+#include "table.h"
 
 typedef struct IocOutput IocOutput;
+typedef struct IocPayload IocPayload;
 
 IocOutput *ioc_output_new(void);
 void ioc_output_free(IocOutput *out);
@@ -36,7 +37,7 @@ typedef struct {
     gboolean bold;
 } IocSpan;
 
-/* A text run or one MIME bundle with its selected literal fallback. The array
+/* A text run, one error or a MIME bundle with its literal fallback. The array
  * owns the blocks, strings and spans. JSON is borrowed until the next mutation.
  * Nonzero revisions identify unchanged bundles within one live request. */
 typedef struct {
@@ -45,13 +46,27 @@ typedef struct {
     yyjson_val *metadata;
     guint revision;
     GArray *spans;  /* IocSpan, or NULL */
-    guint ordinal;  /* Zero-based nbformat output index when data is present. */
-    gboolean truncated;  /* The preview depends on earlier records' text budget. */
+    guint ordinal;  /* Zero-based nbformat output index, G_MAXUINT for mixed or unknown records. */
+    gboolean truncated;  /* Budget-limited, not just missing an alternative. */
+    yyjson_val *record;  /* Original bundle envelope, borrowed just like data. */
+    IocPayload *payload; /* Borrowed, only for live bundles. */
+    gboolean error;  /* A protocol error, never inferred from stream text. */
+    guint trace_len;  /* Traceback bytes before a supplemental summary, or zero. */
 } IocBlock;
+
+/* Widget views share the live record, not one decoded table per button. */
+IocTableKind ioc_block_table_kind(const IocBlock *block);
+IocPayload *ioc_payload_ref(IocPayload *payload);
+void ioc_payload_unref(IocPayload *payload);
+IocTable *ioc_payload_table(IocPayload *payload); /* New snapshot, independent of the record. */
 
 #define IOC_OUTPUT_PREVIEW_LIMIT (32 * 1024)
 GPtrArray *ioc_output_blocks(IocOutput *out, gboolean complete);
 GPtrArray *ioc_output_saved_blocks(yyjson_val *outputs);
+/* Same ownership and terminal semantics, with independent per-cell publication
+ * limits (including omission notices). A skipped JSON value never falls back. */
+#define IOC_OUTPUT_REPORT_LIMIT (1024u * 1024)
+GPtrArray *ioc_output_report_blocks(yyjson_val *outputs);
 /* Bounded literal preview of one text/plain MIME value, without terminal escapes. */
 char *ioc_output_plain_text(yyjson_val *value);
 /* Exact, bounded text/plain sibling for clipboard use, or NULL. */

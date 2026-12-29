@@ -2,6 +2,7 @@
 
 #include <adwaita.h>
 #include <cyllene/cyllene.h>
+#include <gtksourceview/gtksource.h>
 #include "notebook.h"
 #include "output.h"
 
@@ -23,6 +24,7 @@ typedef enum { IOC_NO_CLOSE, IOC_CLOSE_CLEAN, IOC_CLOSE_DISCARD, IOC_CLOSE_SAVE 
 struct _IocWindow {
     AdwApplicationWindow parent_instance;
     IocNotebook *book;
+    GtkSourceLanguage *code_syntax;  /* Borrowed from the default language manager. */
     AdwWindowTitle *title;
     AdwToastOverlay *overlay;
     GtkSpinner *spinner;
@@ -33,6 +35,7 @@ struct _IocWindow {
     GMenu *edit_actions, *read_actions;
     gboolean reading;
     guint scroll_tick;
+    struct IocScroll *scroll_target;
     GtkBox *markdown_slot;
     GtkWidget *run_button;
     GtkMenuButton *run_menu;
@@ -43,6 +46,7 @@ struct _IocWindow {
     GPtrArray *rows;
     GtkBitset *selection;  /* Exact members; the active cell and anchor may be interior. */
     guint selected, anchor;
+    guint64 structure_epoch;  /* Invalidates pending cell scopes without rejecting source or output edits. */
     GtkWidget *quick_bar, *hover_card;  /* Borrowed; clear hover before removing a card. */
     /* Borrowed cards, invalidated before removal from rows. */
     GtkWidget *visited, *last_edit;
@@ -57,6 +61,7 @@ struct _IocWindow {
     IocClose closing;
     guint64 close_revision;
     gboolean recovered;
+    gboolean backing_conflict; /* The original changed or disappeared, even if edits are undone. */
     IocRecovery *recovery;
     IocExecution *execution;
     IocWidgets *widgets;
@@ -102,7 +107,7 @@ void ioc_editor_advance(IocWindow *self);
 void ioc_editor_preview(IocWindow *self);
 void ioc_editor_reading(IocWindow *self, gboolean reading);
 void ioc_editor_toggle_source(IocWindow *self);
-void ioc_editor_highlight(IocWindow *self);
+void ioc_editor_highlight(IocWindow *self, const CylleneKernelInfo *info);
 void ioc_editor_status(GtkWidget *card, const char *status);
 void ioc_editor_result_source(GtkWidget *card, IocCell *cell, const char *source);
 /* Pass cell for committed results, live for a running or just completed request. */
@@ -120,7 +125,11 @@ void ioc_execution_indicator_reading(GtkWidget *card, gboolean reading);
 CylleneSession *ioc_execution_idle_session(IocWindow *self);
 void ioc_execution_free(IocExecution *exec);
 void ioc_execution_update(IocWindow *self, gboolean ready);
+/* Half-open range of notebook cells, independent of the active selection. */
+guint ioc_execution_runnable_count(IocWindow *self, guint first, guint end);
+void ioc_execution_run_range(IocWindow *self, guint first, guint end);
 gboolean ioc_execution_pending(IocWindow *self, GtkWidget *card);
+gboolean ioc_execution_failed(GtkWidget *card);
 void ioc_execution_forget(IocWindow *self, GtkWidget *card);
 void ioc_execution_stop(IocWindow *self, gboolean restart);
 void ioc_execution_resume(IocWindow *self);

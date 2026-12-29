@@ -85,7 +85,7 @@ def menus(ui):
         ui.press('F10', 'New Notebook', 'menu item')
         ui.expect('Notebook Outline…', 'menu item')
         ui.expect('Navigate', 'menu item')
-        ui.expect('Export HTML Report', 'menu item')
+        ui.expect('Export Report…', 'menu item')
         ui.expect('Find in Notebook…', 'menu item')
         ui.expect('Keyboard Shortcuts', 'menu item')
         ui.shot('main')

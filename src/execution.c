@@ -18,6 +18,7 @@ typedef struct {
     IocWindow *window;
     IocOutput *output;
     GCancellable *interrupt;
+    CylleneInput *prompt;
     char *exit_message;
     gboolean failed;
     gint64 started_us;
@@ -39,8 +40,12 @@ struct IocExecution {
     GQueue after_restart;  /* Confirmed snapshots, not queued on the old session. */
     GQueue queue;
     guint64 batch;
+    guint64 last_selection;
+    guint selection_size;
     Run *active;
     GtkWidget *last_failed;  /* Weak; a restored cell has a new card. */
+    AdwToast *failure_toast;  /* Weak; only the latest notice can jump. */
+    guint failure_index, skipped;
     const char *base_status;  /* Static text, without elapsed time or queue length. */
 };
 
@@ -56,6 +61,7 @@ static void run_free(gpointer data)
     g_clear_handle_id(&run->redraw, g_source_remove);
     g_clear_handle_id(&run->timer, g_source_remove);
     g_clear_object(&run->interrupt);
+    g_clear_pointer(&run->prompt, cyllene_input_unref);
     g_free(run->exit_message);
     ioc_output_free(run->output);
     g_free(run->code);
@@ -66,6 +72,7 @@ static void run_free(gpointer data)
 void ioc_execution_free(IocExecution *exec)
 {
     g_clear_weak_pointer(&exec->last_failed);
+    g_clear_weak_pointer(&exec->failure_toast);
     g_queue_clear_full(&exec->queue, run_free);
     g_queue_clear_full(&exec->after_restart, run_free);
     ioc_displays_free(exec->displays);
@@ -97,6 +104,7 @@ typedef struct {
     GtkWidget *button, *mark;
     Activity activity;
     Activity result;  /* Queuing a retry only masks the last completed state. */
+    guint64 selection;  /* Run Selected membership follows the live card, never its index or saved ID. */
     gboolean reading;
 } Indicator;
 
@@ -174,6 +182,8 @@ static void activity(IocExecution *exec, GtkWidget *card, Activity state)
         gtk_overlay_remove_overlay(indicator->slot, indicator->mark);
         indicator->mark = NULL;
     }
+    if (indicator->activity == CELL_FAILED || state == CELL_FAILED)
+        ioc_outline_failure_changed(IOC_WINDOW(gtk_widget_get_ancestor(card, IOC_TYPE_WINDOW)));
     indicator->activity = state;
     const char *tip = NULL;
     if (state != CELL_IDLE) {
@@ -207,13 +217,28 @@ static void activity(IocExecution *exec, GtkWidget *card, Activity state)
     update_indicator(card, NULL, indicator);
 }
 
+gboolean ioc_execution_failed(GtkWidget *card)
+{
+    Indicator *indicator = g_object_get_data(G_OBJECT(card), "cell-indicator");
+    return indicator && indicator->activity == CELL_FAILED;
+}
+
+static void forget_failure(IocExecution *exec)
+{
+    g_clear_weak_pointer(&exec->last_failed);
+    if (exec->failure_toast) {
+        adw_toast_dismiss(exec->failure_toast);
+        g_clear_weak_pointer(&exec->failure_toast);
+    }
+}
+
 static void forget_progress(IocExecution *exec, GtkWidget *card)
 {
     Indicator *indicator = g_object_get_data(G_OBJECT(card), "cell-indicator");
     if (indicator)
         indicator->result = CELL_IDLE;
     if (exec->last_failed == card)
-        g_clear_weak_pointer(&exec->last_failed);
+        forget_failure(exec);
     GtkWidget *label = g_object_steal_data(G_OBJECT(card), "elapsed");
     if (label)
         gtk_box_remove(GTK_BOX(gtk_widget_get_parent(label)), label);
@@ -223,6 +248,7 @@ void ioc_execution_forget(IocWindow *self, GtkWidget *card)
 {
     if (self->execution) {
         forget_progress(self->execution, card);
+        g_object_set_data(G_OBJECT(card), "run-skipped", NULL);
         activity(self->execution, card, CELL_IDLE);
         ioc_displays_forget(self->execution->displays, G_OBJECT(card));
     }
@@ -242,10 +268,47 @@ static void navigate(GSimpleAction *action, GVariant *parameter, gpointer data)
     if (!exec || self->phase == IOC_STOPPING)
         return;
     const char *name = g_action_get_name(G_ACTION(action));
-    GtkWidget *card = g_str_equal(name, "go-running") ? running_card(exec) : exec->last_failed;
+    gboolean failed = g_str_equal(name, "go-failed");
+    GtkWidget *card = failed ? exec->last_failed : running_card(exec);
     guint index;
-    if (card && g_ptr_array_find(self->rows, card, &index))
+    if (!card || !g_ptr_array_find(self->rows, card, &index) || (failed && !ioc_execution_failed(card)))
+        return;
+    if (failed && g_object_get_data(G_OBJECT(card), "show-outputs"))
+        ioc_editor_show_outputs(self, index);
+    else
         ioc_editor_jump(self, index);
+}
+
+static void jump_to_failure(AdwToast *toast, IocWindow *self)
+{
+    /* A superseded toast can still be animating out. Don't redirect its
+     * click to a newer failure, even on the same card. */
+    if (self->execution && self->execution->failure_toast == toast)
+        g_action_group_activate_action(G_ACTION_GROUP(self), "go-failed", NULL);
+}
+
+static void show_failure(IocWindow *self)
+{
+    IocExecution *exec = self->execution;
+    /* While the notice is visible follow structural edits, not old indices. */
+    if (exec->failure_toast && exec->failure_index < self->rows->len &&
+        g_ptr_array_index(self->rows, exec->failure_index) == exec->last_failed)
+        return;
+    if (!exec->last_failed || !g_ptr_array_find(self->rows, exec->last_failed, &exec->failure_index)) {
+        forget_failure(exec);
+        return;
+    }
+    g_autofree char *title = g_strdup_printf("Failed at %u · %u skipped", exec->failure_index + 1, exec->skipped);
+    if (exec->failure_toast) {
+        adw_toast_set_title(exec->failure_toast, title);
+        return;
+    }
+    AdwToast *toast = adw_toast_new(title);
+    g_set_weak_pointer(&exec->failure_toast, toast);
+    adw_toast_set_priority(toast, ADW_TOAST_PRIORITY_HIGH);
+    adw_toast_set_button_label(toast, "Go to Cell");
+    g_signal_connect_object(toast, "button-clicked", G_CALLBACK(jump_to_failure), self, 0);
+    adw_toast_overlay_add_toast(self->overlay, toast);
 }
 
 static gboolean contains_card(const GQueue *runs, GtkWidget *card)
@@ -295,11 +358,66 @@ static gboolean can_clear_selected(IocWindow *self)
     return code;
 }
 
-static gboolean can_restart_all(IocWindow *self)
+static gboolean can_run(IocWindow *self, const CylleneSpec *spec)
 {
-    return !self->busy && !self->picker && !self->closing && !self->build_source && self->rows->len &&
+    return spec && !self->reading && self->phase != IOC_STOPPING && self->phase != IOC_INTERRUPTING &&
+           !self->execution->after_restart.length;
+}
+
+static gboolean ranges_ready(IocWindow *self)
+{
+    return !self->build_source && self->rows->len && self->rows->len == ioc_notebook_count(self->book);
+}
+
+static gboolean can_restart_run(IocWindow *self)
+{
+    return self->execution && self->execution->session && !self->reading && !self->busy && !self->picker &&
+           !self->closing && ranges_ready(self) &&
            (self->phase == IOC_IDLE || self->phase == IOC_BUSY || self->phase == IOC_SYNC) &&
            lookup(self->execution, ioc_notebook_kernel(self->book));
+}
+
+static IocCell *runnable_cell(IocWindow *self, guint i, gboolean single)
+{
+    IocCell *cell = ioc_notebook_cell(self->book, i);
+    if (!g_str_equal(ioc_cell_kind(cell), "code") || !GTK_IS_TEXT_VIEW(ioc_editor_input(self, i)))
+        return NULL;
+    const GString *source = ioc_cell_source(cell);
+    return single || strspn(source->str, " \t\n\r\f\v") != source->len ? cell : NULL;
+}
+
+guint ioc_execution_runnable_count(IocWindow *self, guint first, guint end)
+{
+    if (first >= end || end > self->rows->len)
+        return 0;
+    guint count = 0;
+    for (guint i = first; i < end; i++)
+        if (runnable_cell(self, i, FALSE))
+            count++;
+    return count;
+}
+
+/* A new document or restored cell has fresh cards. Never retain old editors,
+ * and never shrink a repeat to the surviving or still nonblank members. */
+static gboolean last_selection(IocWindow *self, GtkBitset *members)
+{
+    IocExecution *exec = self->execution;
+    if (!exec->selection_size)
+        return FALSE;
+    guint found = 0;
+    for (guint i = 0; i < self->rows->len; i++) {
+        Indicator *indicator = g_object_get_data(g_ptr_array_index(self->rows, i), "cell-indicator");
+        if (!indicator || indicator->selection != exec->last_selection)
+            continue;
+        if (!runnable_cell(self, i, FALSE))
+            return FALSE;
+        if (members)
+            gtk_bitset_add(members, i);
+        if (++found == exec->selection_size)
+            return TRUE;
+    }
+    exec->selection_size = 0;
+    return FALSE;
 }
 
 static void update_subtitle(IocWindow *self)
@@ -322,7 +440,7 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     gboolean stopping = self->phase == IOC_STOPPING;
     gboolean manage = ready;
     ready = ready && !self->reading;
-    gboolean runnable = ready && spec && !stopping && self->phase != IOC_INTERRUPTING && !exec->after_restart.length;
+    gboolean runnable = manage && can_run(self, spec);
     gboolean selected = ready && self->selected < self->rows->len;
     GtkWidget *card = selected ? g_ptr_array_index(self->rows, self->selected) : NULL;
     IocCell *cell = selected ? ioc_notebook_cell(self->book, self->selected) : NULL;
@@ -332,7 +450,8 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     gboolean run = runnable && code && input;
     gboolean markdown = input && g_str_equal(ioc_cell_kind(cell), "markdown");
     gboolean raw = input && g_str_equal(ioc_cell_kind(cell), "raw");
-    gboolean ranges = runnable && selected && !self->build_source;
+    gboolean ranges = runnable && ranges_ready(self);
+    gboolean restart_run = ready && can_restart_run(self);
     gboolean updating = ioc_widgets_busy(self->widgets);
     if (exec->runnable != runnable) {
         exec->runnable = runnable;
@@ -346,6 +465,8 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     ioc_assist_update(self, run && !g_object_get_data(G_OBJECT(card), "show-source") &&
                       gtk_text_view_get_editable(GTK_TEXT_VIEW(view)) &&
                       ioc_execution_idle_session(self) && !updating);
+    if (exec->failure_toast)
+        show_failure(self);
     ioc_window_enable(self, "go-running", manage && !stopping && running_card(exec));
     ioc_window_enable(self, "go-failed", manage && !stopping && exec->last_failed &&
                       !ioc_execution_pending(self, exec->last_failed));
@@ -358,12 +479,14 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     ioc_window_enable(self, "run-next", run || (selected && !code));
     ioc_window_enable(self, "run-insert", (run || markdown || raw) &&
                       g_action_group_get_action_enabled(G_ACTION_GROUP(self), "insert"));
-    ioc_window_enable(self, "run-selected", ranges && !gtk_bitset_is_empty(self->selection));
-    ioc_window_enable(self, "run-above", ranges && self->selected > 0);
-    ioc_window_enable(self, "run-below", ranges);
-    ioc_window_enable(self, "run-section", ranges && ioc_outline_section(self, self->selected, NULL, NULL));
-    ioc_window_enable(self, "run-all", runnable && self->rows->len && !self->build_source);
-    ioc_window_enable(self, "restart-run-all", ready && can_restart_all(self));
+    ioc_window_enable(self, "repeat-selected", ranges && last_selection(self, NULL));
+    ioc_window_enable(self, "run-all", ranges);
+    ioc_window_enable(self, "restart-run-all", restart_run);
+    ioc_window_enable(self, "restart-run-through", restart_run && selected);
+    ioc_window_enable(self, "run-selected", ranges && selected && !gtk_bitset_is_empty(self->selection));
+    ioc_window_enable(self, "run-above", ranges && selected && self->selected > 0);
+    ioc_window_enable(self, "run-below", ranges && selected);
+    ioc_window_enable(self, "run-section", ranges && selected && ioc_outline_section(self, self->selected, NULL, NULL));
     gboolean can_interrupt = manage || (self->busy && !self->closing);
     ioc_window_enable(self, "interrupt", can_interrupt && (self->phase == IOC_BUSY || self->phase == IOC_STARTING ||
                       self->phase == IOC_SYNC || exec->after_restart.length || updating));
@@ -473,7 +596,7 @@ static void select_kernel(GSimpleAction *action, GVariant *parameter, gpointer d
         ioc_window_error(self, "Could Not Select Kernel", error->message);
         return;
     }
-    ioc_editor_highlight(self);
+    ioc_editor_highlight(self, NULL);
     ioc_window_update(self);
     ioc_editor_refocus(self);
 }
@@ -494,15 +617,33 @@ static void queue_status(IocExecution *exec, Run *run, gboolean queued)
 
 /* Batches are contiguous. An ordinary cell error skips only its own tail;
  * interrupt, shutdown and transport failure discard all outstanding work. */
-static void discard_queued(IocExecution *exec, GQueue *queue, guint64 batch)
+static guint discard_queued(IocExecution *exec, GQueue *queue, guint64 batch)
 {
+    guint before = queue->length;
     Run *run;
     while ((run = g_queue_peek_head(queue)) && (!batch || run->batch == batch)) {
+        if (batch)
+            g_object_set_data(G_OBJECT(run->card), "run-skipped", GINT_TO_POINTER(TRUE));
         queue_status(exec, run, FALSE);
         run_free(g_queue_pop_head(queue));
     }
     for (GList *p = queue->head; p; p = p->next)
         queue_status(exec, p->data, TRUE);
+    return before - queue->length;
+}
+
+void ioc_execution_interrupt(IocWindow *self, CylleneInput *prompt)
+{
+    IocExecution *exec = self->execution;
+    if (!exec || self->phase != IOC_BUSY || !exec->active || (prompt && exec->active->prompt != prompt))
+        return;
+    self->phase = IOC_INTERRUPTING;
+    discard_queued(exec, &exec->queue, 0);
+    ioc_editor_status(exec->active->card, "Interrupting…");
+    /* Explicit prompt dismissal already requested the recoverable interrupt. */
+    if (!prompt)
+        g_cancellable_cancel(exec->active->interrupt);
+    ioc_window_update(self);
 }
 
 /* A separate, lazy caption keeps the prompt, its tooltips and the announced
@@ -557,10 +698,12 @@ static void detach(IocWindow *self, gboolean committed)
     exec->active = NULL;
     g_clear_handle_id(&run->redraw, g_source_remove);
     g_clear_handle_id(&run->timer, g_source_remove);
-    if (!committed)
+    if (!committed) {
         forget_progress(exec, run->card);
-    else
+    } else {
+        g_object_set_data(G_OBJECT(run->card), "run-skipped", NULL);
         ioc_editor_result_source(run->card, run->cell, run->code);
+    }
     Indicator *indicator = g_object_get_data(G_OBJECT(run->card), "cell-indicator");
     if (indicator)
         indicator->result = run->failed ? CELL_FAILED : CELL_IDLE;
@@ -573,7 +716,7 @@ static void stopped(IocWindow *self, GError *error)
     IocExecution *exec = self->execution;
     gboolean restart = exec->restart;
     exec->restart = FALSE;
-    g_clear_weak_pointer(&exec->last_failed);
+    forget_failure(exec);
     if (error || self->closing || !restart)
         discard_queued(exec, &exec->after_restart, 0);
     g_clear_pointer(&exec->displays, ioc_displays_free);
@@ -684,6 +827,7 @@ static void started(GObject *source, GAsyncResult *result, gpointer data)
     } else {
         g_signal_connect_object(exec->session, "kernel-exited", G_CALLBACK(kernel_exited), self, 0);
         exec->displays = ioc_displays_new();
+        ioc_editor_highlight(self, cyllene_session_info(exec->session));
         self->widgets = ioc_widgets_new(self, exec->session);
         if (exec->after_restart.length)
             enqueue_batch(exec, &exec->after_restart);
@@ -761,8 +905,10 @@ static void executed(GObject *source, GAsyncResult *result, gpointer data)
             ioc_window_error(self, "Could Not Run Cell", error ? error->message : "Kernel stopped");
         } else {
             if (status == CYLLENE_CELL_ERROR) {
-                discard_queued(exec, &exec->queue, run->batch);
+                exec->skipped = discard_queued(exec, &exec->queue, run->batch);
+                forget_failure(exec);
                 g_set_weak_pointer(&exec->last_failed, run->card);
+                show_failure(self);
             }
             detach(self, TRUE);
             self->phase = IOC_IDLE;
@@ -776,10 +922,15 @@ static void input(CylleneSession *session, CylleneInput *prompt, CylleneInputEve
 {
     Run *run = data;
     IocExecution *exec = run->window->execution;
-    if (exec && exec->active == run && exec->session == session)
+    if (exec && exec->active == run && exec->session == session) {
+        if (event == CYLLENE_INPUT_OPEN && !run->prompt)
+            run->prompt = cyllene_input_ref(prompt);
+        else if (event == CYLLENE_INPUT_CLOSED && run->prompt == prompt)
+            g_clear_pointer(&run->prompt, cyllene_input_unref);
         ioc_interaction_input(run->window, run->card, session, prompt, event);
-    else if (event == CYLLENE_INPUT_OPEN)
+    } else if (event == CYLLENE_INPUT_OPEN) {
         cyllene_session_cancel_input(session, prompt, NULL);
+    }
 }
 
 static void dispatch(IocWindow *self)
@@ -821,25 +972,29 @@ void ioc_execution_resume(IocWindow *self)
     }
 }
 
-typedef enum { SINGLE_CELL, SELECTED_CELLS, CELL_RANGE } Scope;
+typedef enum { SINGLE_CELL, SELECTED_CELLS, REPEAT_SELECTION, CELL_RANGE } Scope;
 
 static gboolean snapshot(IocWindow *self, GQueue *runs, guint first, guint end, Scope scope)
 {
     if (first >= end || end > self->rows->len)
         return FALSE;
+    g_autoptr(GtkBitset) repeat = NULL;
+    if (scope == REPEAT_SELECTION) {
+        repeat = gtk_bitset_new_empty();
+        if (!last_selection(self, repeat))
+            return FALSE;
+    }
+    const GtkBitset *members = scope == SELECTED_CELLS ? self->selection : repeat;
     for (guint i = first; i < end; i++) {
-        if (scope == SELECTED_CELLS && !gtk_bitset_contains(self->selection, i))
+        if (members && !gtk_bitset_contains(members, i))
             continue;
-        IocCell *cell = ioc_notebook_cell(self->book, i);
-        if (!g_str_equal(ioc_cell_kind(cell), "code") || !GTK_IS_TEXT_VIEW(ioc_editor_input(self, i)))
-            continue;
-        const GString *source = ioc_cell_source(cell);
-        if (scope != SINGLE_CELL && strspn(source->str, " \t\n\r\f\v") == source->len)
+        IocCell *cell = runnable_cell(self, i, scope == SINGLE_CELL);
+        if (!cell)
             continue;
         Run *run = g_new0(Run, 1);
         run->cell = cell;
         run->card = g_ptr_array_index(self->rows, i);
-        run->code = g_strdup(source->str);
+        run->code = g_strdup(ioc_cell_source(cell)->str);
         g_queue_push_tail(runs, run);
     }
     if (!runs->length)
@@ -857,6 +1012,37 @@ static void enqueue_batch(IocExecution *exec, GQueue *snapshots)
         g_queue_push_tail_link(&exec->queue, link);
         queue_status(exec, run, TRUE);
     }
+}
+
+static gboolean submit_cells(IocWindow *self, guint first, guint end, Scope scope)
+{
+    GQueue runs = G_QUEUE_INIT;
+    if (!snapshot(self, &runs, first, end, scope))
+        return FALSE;
+    IocExecution *exec = self->execution;
+    if (scope == SELECTED_CELLS) {
+        exec->last_selection++;
+        exec->selection_size = runs.length;
+        for (GList *p = runs.head; p; p = p->next) {
+            Run *run = p->data;
+            Indicator *indicator = g_object_get_data(G_OBJECT(run->card), "cell-indicator");
+            indicator->selection = exec->last_selection;
+        }
+    }
+    enqueue_batch(exec, &runs);
+    dispatch(self);
+    return TRUE;
+}
+
+void ioc_execution_run_range(IocWindow *self, guint first, guint end)
+{
+    /* Outline refresh precedes execution action updates. Check the window and
+     * kernel directly, not the cached sensitivity of a selection action. */
+    if (!self->execution || self->busy || self->picker || self->closing || !ranges_ready(self) ||
+        adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)) ||
+        !can_run(self, lookup(self->execution, ioc_notebook_kernel(self->book))))
+        return;
+    submit_cells(self, first, end, CELL_RANGE);
 }
 
 static void submit(IocWindow *self, const char *name)
@@ -886,11 +1072,8 @@ static void submit(IocWindow *self, const char *name)
     if (single && !g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, first)), "code")) {
         ioc_editor_preview(self);
     } else {
-        GQueue runs = G_QUEUE_INIT;
-        if (!snapshot(self, &runs, first, end, scope))
+        if (!submit_cells(self, first, end, scope))
             return;
-        enqueue_batch(self->execution, &runs);
-        dispatch(self);
         if (single && !advance)
             ioc_editor_focus(self, first);
     }
@@ -902,25 +1085,43 @@ static void submit(IocWindow *self, const char *name)
 
 static void restart_response(AdwAlertDialog *dialog, const char *response, IocWindow *self)
 {
-    if (!g_str_equal(response, "restart") || !can_restart_all(self))
+    if (!g_str_equal(response, "restart") || !can_restart_run(self))
         return;
     IocExecution *exec = self->execution;
     if (exec->session != g_object_get_data(G_OBJECT(dialog), "session"))
         return;
+    guint end = self->rows->len;
+    GtkWidget *target = g_object_get_data(G_OBJECT(dialog), "target");
+    if (target) {
+        end = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(dialog), "end"));
+        if (end > self->rows->len || self->selected != end - 1 || g_ptr_array_index(self->rows, end - 1) != target)
+            return;
+    }
     /* Protect the confirmed sources and card identities across both async
      * operations. Only started() may turn them into an executable batch. */
-    if (snapshot(self, &exec->after_restart, 0, self->rows->len, CELL_RANGE))
+    if (snapshot(self, &exec->after_restart, 0, end, CELL_RANGE))
         begin_stop(self, TRUE);
 }
 
-static void confirm_restart_all(IocWindow *self)
+static void confirm_restart_run(IocWindow *self, gboolean through)
 {
-    AdwDialog *dialog = adw_alert_dialog_new("Restart Kernel and Run All?",
-        "The kernel will lose its variables and any unfinished or queued work. "
-        "All nonblank code cells, including hidden cells, will run in a fresh kernel. "
-        "Only run notebooks you trust.");
+    if (!can_restart_run(self) || (through && self->selected >= self->rows->len))
+        return;
+    g_autofree char *scope = through ? g_strdup_printf("Nonblank code cells from the start through cell %u (inclusive)",
+                                                       self->selected + 1) : NULL;
+    g_autofree char *body = g_strdup_printf("The kernel will lose its variables and any unfinished or queued work. "
+        "%s, including hidden cells, will run in a fresh kernel. Only run notebooks you trust.",
+        through ? scope : "All nonblank code cells");
+    AdwDialog *dialog = adw_alert_dialog_new(through ? "Restart Kernel and Run Through This Cell?" :
+                                                      "Restart Kernel and Run All?", body);
+    if (through) {
+        GtkWidget *card = g_ptr_array_index(self->rows, self->selected);
+        g_object_set_data_full(G_OBJECT(dialog), "target", g_object_ref(card), g_object_unref);
+        g_object_set_data(G_OBJECT(dialog), "end", GUINT_TO_POINTER(self->selected + 1));
+    }
     AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
-    adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "restart", "_Restart and Run All", NULL);
+    adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "restart",
+                                   through ? "_Restart and Run Through" : "_Restart and Run All", NULL);
     adw_alert_dialog_set_close_response(alert, "cancel");
     adw_alert_dialog_set_default_response(alert, "cancel");
     adw_alert_dialog_set_response_appearance(alert, "restart", ADW_RESPONSE_DESTRUCTIVE);
@@ -936,18 +1137,15 @@ static void clear_cell(IocWindow *self, guint index)
     if (!g_str_equal(ioc_cell_kind(cell), "code"))
         return;
     GtkWidget *card = g_ptr_array_index(self->rows, index);
-    if (!ioc_cell_output_count(cell) && !ioc_cell_execution_count(cell, &count)) {
-        /* A completed request need not produce either outputs or a count. */
-        forget_progress(self->execution, card);
-        activity(self->execution, card, CELL_IDLE);
+    gboolean results = ioc_cell_output_count(cell) || ioc_cell_execution_count(cell, &count);
+    if (results && !ioc_cell_set_execution(cell, NULL, "[]", NULL))
         return;
-    }
-    if (ioc_cell_set_execution(cell, NULL, "[]", NULL)) {
-        ioc_execution_forget(self, card);
-        ioc_editor_result_source(card, cell, NULL);
-        ioc_editor_status(card, "");
+    /* Even a cell without records or a count can have local run status. */
+    ioc_execution_forget(self, card);
+    ioc_editor_result_source(card, cell, NULL);
+    ioc_editor_status(card, "");
+    if (results)
         ioc_results_show(card, cell, NULL);
-    }
 }
 
 static void clear_response(AdwAlertDialog *dialog, const char *response, IocWindow *self)
@@ -995,11 +1193,7 @@ static void command(GSimpleAction *action, GVariant *parameter, gpointer data)
         ioc_widgets_interrupt(self->widgets);
         ioc_window_update(self);
     } else if (g_str_equal(name, "interrupt") && exec->active) {
-        self->phase = IOC_INTERRUPTING;
-        discard_queued(exec, &exec->queue, 0);
-        ioc_editor_status(exec->active->card, "Interrupting…");
-        g_cancellable_cancel(exec->active->interrupt);
-        ioc_window_update(self);
+        ioc_execution_interrupt(self, NULL);
     } else if (g_str_equal(name, "clear")) {
         clear_cell(self, self->selected);
         ioc_window_update(self);
@@ -1015,11 +1209,18 @@ static void command(GSimpleAction *action, GVariant *parameter, gpointer data)
     } else if (g_str_equal(name, "clear-all")) {
         confirm_clear_all(self);
     } else if (g_str_equal(name, "restart-run-all")) {
-        confirm_restart_all(self);
+        confirm_restart_run(self, FALSE);
+    } else if (g_str_equal(name, "restart-run-through")) {
+        confirm_restart_run(self, TRUE);
+    } else if (g_str_equal(name, "repeat-selected")) {
+        submit_cells(self, 0, self->rows->len, REPEAT_SELECTION);
     } else if (g_str_has_prefix(name, "run")) {
         submit(self, name);
-    } else if (!g_str_equal(name, "interrupt") || self->phase == IOC_STARTING || exec->after_restart.length) {
-        ioc_execution_stop(self, g_str_equal(name, "restart"));
+    } else if (g_str_equal(name, "restart")) {
+        ioc_execution_stop(self, TRUE);
+    } else if (g_str_equal(name, "shutdown") ||
+               (g_str_equal(name, "interrupt") && (self->phase == IOC_STARTING || exec->after_restart.length))) {
+        ioc_execution_stop(self, FALSE);
     }
 }
 
@@ -1034,7 +1235,8 @@ GtkWidget *ioc_execution_setup(IocWindow *self)
         { .name = "run-insert", .activate = command }, { .name = "run-selected", .activate = command },
         { .name = "run-above", .activate = command }, { .name = "run-below", .activate = command },
         { .name = "run-section", .activate = command }, { .name = "run-all", .activate = command },
-        { .name = "restart-run-all", .activate = command },
+        { .name = "repeat-selected", .activate = command },
+        { .name = "restart-run-all", .activate = command }, { .name = "restart-run-through", .activate = command },
         { .name = "go-running", .activate = navigate }, { .name = "go-failed", .activate = navigate },
         { .name = "clear", .activate = command }, { .name = "clear-selected", .activate = command },
         { .name = "clear-all", .activate = command },

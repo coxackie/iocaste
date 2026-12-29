@@ -1,10 +1,13 @@
 #include "find.h"
 #include "navigation.h"
+#include "presentation.h"
 
 #include <string.h>
 
 #define MATCH_LIMIT 100000u
 #define INSERT_LIMIT (8 * 1024 * 1024)
+
+enum { ALL_SOURCES, CODE_ONLY, MARKDOWN_ONLY, OUTPUTS_ONLY };
 
 typedef struct {
     gsize byte, character;
@@ -13,6 +16,7 @@ typedef struct {
 typedef struct {
     IocCell *cell;  /* Compared, never dereferenced across revisions. */
     guint index, block;  /* Zero for source; otherwise one-based preview block. */
+    guint ordinal;  /* Zero-based original output, or G_MAXUINT if not unique. */
     Position start, end;
 } Match;
 
@@ -22,15 +26,16 @@ typedef struct {
 } Step;
 
 struct IocFind {
-    GtkWidget *bar, *replace_row, *one, *all;
+    GtkWidget *bar, *replace_row, *one, *all, *reader;
     GtkEntry *query, *replacement;
+    GtkDropDown *kind;
     GtkToggleButton *match_case, *word, *outputs, *selection;
     GtkBitset *scope;
     GtkBitsetIter cursor;
     IocCell **cells;  /* Identities in scope order, never dereferenced. */
     GtkLabel *count, *context;
     GtkEventController *keys;
-    gboolean ready, reading, writing, limited;
+    gboolean ready, reading, writing, limited, truncated;
     guint writable, tick, frames;
     guint64 revision;
     GArray *matches;
@@ -50,6 +55,7 @@ struct IocFind {
 static void restart(IocWindow *self);
 static void navigate(IocWindow *self, int direction);
 static void show_match(IocWindow *self, guint index);
+static gboolean valid(IocWindow *self, const Match *m);
 static void describe(GtkWidget *widget, const char *label);
 
 static const char *text(GtkEntry *entry)
@@ -70,6 +76,27 @@ static gboolean editable(IocWindow *self, const Match *m)
     return !input || (GTK_IS_TEXT_VIEW(input) && gtk_text_view_get_editable(GTK_TEXT_VIEW(input)));
 }
 
+static const Match *reader_match(IocWindow *self)
+{
+    IocFind *f = self->find;
+    if (f->current < 0 || f->work || !gtk_widget_get_visible(f->bar))
+        return NULL;
+    const Match *m = match_at(f, f->current);
+    if (!m->block || m->ordinal == G_MAXUINT || !valid(self, m) || m->index != self->selected ||
+        m->index >= self->rows->len || gtk_bitset_get_size(self->selection) != 1 ||
+        m->ordinal >= ioc_cell_output_count(m->cell) ||
+        ioc_execution_pending(self, g_ptr_array_index(self->rows, m->index)))
+        return NULL;
+    return m;
+}
+
+static void open_reader(IocWindow *self)
+{
+    const Match *m = reader_match(self);
+    if (m)
+        ioc_presentation_search(self, m->ordinal, text(self->find->query));
+}
+
 static void status(IocWindow *self)
 {
     IocFind *f = self->find;
@@ -77,13 +104,19 @@ static void status(IocWindow *self)
     gboolean open = gtk_widget_get_visible(f->bar);
     gboolean active = open && f->ready && !f->batch;
     gboolean found = active && !f->work && n && f->requested < 0;
+    const Match *current = found && f->current >= 0 ? match_at(f, f->current) : NULL;
     ioc_window_enable(self, "find", f->ready);
     ioc_window_enable(self, "replace", f->ready && !self->reading);
     ioc_window_enable(self, "find-next", active && (n || f->work));
     ioc_window_enable(self, "find-previous", active && (n || f->work));
     gtk_widget_set_sensitive(f->bar, f->ready);
-    gtk_widget_set_sensitive(f->one, found && f->current >= 0 && editable(self, match_at(f, f->current)));
+    gtk_widget_set_sensitive(f->one, current && editable(self, current));
     gtk_widget_set_sensitive(f->all, found && f->writable && !f->limited);
+    gtk_widget_set_visible(f->reader, current && current->block);
+    gtk_widget_set_sensitive(f->reader, reader_match(self) != NULL);
+    if (current && current->block)
+        gtk_widget_set_tooltip_text(f->reader, current->ordinal == G_MAXUINT ?
+            "This preview has no single original output" : "Find this text in the original output");
     const char *more = f->limited ? "+" : "";
     g_autofree char *label = NULL;
     if (gtk_toggle_button_get_active(f->selection) && !f->scope)
@@ -103,8 +136,15 @@ static void status(IocWindow *self)
     gtk_label_set_text(f->count, label ? label : "");
     gtk_widget_set_tooltip_text(GTK_WIDGET(f->count), f->limited ?
         "Match limit reached. Narrow the search to use Replace All." : label);
-    if (f->current < 0)
-        gtk_widget_set_visible(GTK_WIDGET(f->context), FALSE);
+    if (f->current < 0) {
+        gboolean partial = f->truncated && !f->work;
+        if (partial) {
+            gtk_label_set_attributes(f->context, NULL);
+            gtk_label_set_text(f->context, "Some output previews are truncated. Search a result in Output Options.");
+            gtk_widget_set_tooltip_text(GTK_WIDGET(f->context), NULL);
+        }
+        gtk_widget_set_visible(GTK_WIDGET(f->context), partial);
+    }
 }
 
 static void stop_reveal(IocFind *f)
@@ -141,7 +181,7 @@ static void cancel(IocFind *f)
     f->resume_cell = f->resume_byte = 0;
     f->next = 0;
     f->pos = (Position){0};
-    f->limited = FALSE;
+    f->limited = f->truncated = FALSE;
     f->writable = 0;
 }
 
@@ -153,7 +193,7 @@ static gboolean word_char(gunichar c)
 /* Streaming literal KMP. The ring maps folded bytes back to BOTH source bytes
  * and GtkTextIter offsets. Never match half a case expansion (e.g. ß → ss).
  * No regex, per-cell text copy or rescanning a long common prefix. */
-static void scan_text(IocFind *f, IocCell *cell, guint block, const char *s, gsize limit)
+static void scan_text(IocFind *f, IocCell *cell, guint block, guint ordinal, const char *s, gsize limit)
 {
     gboolean fold = !gtk_toggle_button_get_active(f->match_case);
     gboolean word = gtk_toggle_button_get_active(f->word);
@@ -195,7 +235,7 @@ static void scan_text(IocFind *f, IocCell *cell, guint block, const char *s, gsi
                 f->limited = TRUE;
                 return;
             }
-            Match m = {cell, f->next, block, start, end};
+            Match m = {cell, f->next, block, ordinal, start, end};
             g_array_append_val(f->matches, m);
             f->matched = 0;  /* Replacements are non-overlapping. */
         }
@@ -218,16 +258,20 @@ static gboolean scan(gpointer data)
         restart(self);
         return G_SOURCE_REMOVE;
     }
+    guint kind = gtk_drop_down_get_selected(f->kind);
+    gboolean outputs = kind == OUTPUTS_ONLY || (kind == ALL_SOURCES && gtk_toggle_button_get_active(f->outputs));
     gint64 until = g_get_monotonic_time() + 3000;
     guint n = ioc_notebook_count(self->book);
     while (!f->limited && f->next < n) {
         if (g_get_monotonic_time() >= until)
             return G_SOURCE_CONTINUE;
         IocCell *cell = ioc_notebook_cell(self->book, f->next);
-        const GString *source = ioc_cell_source(cell);
+        gboolean included = kind == ALL_SOURCES || (kind == CODE_ONLY && g_str_equal(ioc_cell_kind(cell), "code")) ||
+                            (kind == MARKDOWN_ONLY && g_str_equal(ioc_cell_kind(cell), "markdown"));
+        const GString *source = included ? ioc_cell_source(cell) : NULL;
         if (source) {
             guint before = f->matches->len;
-            scan_text(f, cell, 0, source->str, MIN(source->len, f->pos.byte + 8192));
+            scan_text(f, cell, 0, G_MAXUINT, source->str, MIN(source->len, f->pos.byte + 8192));
             if (before != f->matches->len && editable(self, match_at(f, before)))
                 f->writable += f->matches->len - before;
             if (f->pos.byte < source->len)
@@ -235,12 +279,13 @@ static gboolean scan(gpointer data)
         }
         /* The preview decoder already bounds work and text per cell. Neither
          * its borrowed JSON nor a source string survives this iteration. */
-        if (gtk_toggle_button_get_active(f->outputs) && ioc_cell_output_count(cell)) {
+        if (outputs && ioc_cell_output_count(cell)) {
             g_autoptr(GPtrArray) blocks = ioc_output_saved_blocks(ioc_cell_outputs(cell));
             for (guint i = 0; !f->limited && i < blocks->len; i++) {
                 IocBlock *block = g_ptr_array_index(blocks, i);
+                f->truncated |= block->truncated;
                 f->pos = (Position){0};
-                scan_text(f, cell, i + 1, block->text, strlen(block->text));
+                scan_text(f, cell, i + 1, block->ordinal, block->text, strlen(block->text));
             }
         }
         f->pos = (Position){0};
@@ -348,6 +393,9 @@ void ioc_find_update(IocWindow *self, gboolean ready)
     } else if (f->current >= 0 && match_at(f, f->current)->index != self->selected) {
         f->current = -1;
         status(self);
+    } else if (f->current >= 0 && match_at(f, f->current)->block) {
+        /* A run or a wider live selection need not change the revision. */
+        gtk_widget_set_sensitive(f->reader, reader_match(self) != NULL);
     }
 }
 
@@ -360,7 +408,7 @@ static gboolean valid(IocWindow *self, const Match *m)
            ioc_notebook_cell(self->book, m->index) == m->cell;
 }
 
-static void context(IocFind *f, const Match *m, const char *s, gsize len)
+static void context(IocFind *f, const Match *m, const char *s, gsize len, gboolean truncated)
 {
     const char *start = s + m->start.byte;
     const char *p = start;
@@ -368,8 +416,14 @@ static void context(IocFind *f, const Match *m, const char *s, gsize len)
         p = g_utf8_prev_char(p);
     g_autoptr(GString) label = g_string_new(NULL);
     g_string_append_printf(label, "Cell %u · ", m->index + 1);
-    if (m->block)
-        g_string_append_printf(label, "Output block %u · ", m->block);
+    if (m->block) {
+        g_string_append_printf(label, "Output block %u", m->block);
+        if (m->ordinal == G_MAXUINT)
+            g_string_append(label, " (combined)");
+        else if (m->ordinal + 1 != m->block)
+            g_string_append_printf(label, " (output %u)", m->ordinal + 1);
+        g_string_append(label, truncated ? " · Truncated preview · " : " · Committed preview · ");
+    }
     g_string_append_printf(label, "Character %zu (read-only) — %s", m->start.character + 1, p > s ? "…" : "");
     g_autoptr(PangoAttrList) attrs = pango_attr_list_new();
     PangoAttribute *bold = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
@@ -390,6 +444,22 @@ static void context(IocFind *f, const Match *m, const char *s, gsize len)
     gtk_widget_set_visible(GTK_WIDGET(f->context), TRUE);
 }
 
+/* One child per decoded preview block, not per original output. A live
+ * request may already be showing something other than the committed text. */
+static GtkWidget *preview_target(IocWindow *self, const Match *m)
+{
+    GtkWidget *card = g_ptr_array_index(self->rows, m->index);
+    GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
+    if (!output || !gtk_widget_is_visible(output))
+        return NULL;
+    if (ioc_execution_pending(self, card))
+        return output;
+    GtkWidget *block = gtk_widget_get_first_child(output);
+    for (guint i = 1; block && i < m->block; i++)
+        block = gtk_widget_get_next_sibling(block);
+    return block && gtk_widget_is_visible(block) ? block : output;
+}
+
 /* Text views grow with their contents. Scrolling just the text view (or
  * focusing a card taller than the viewport) doesn't reveal a distant line.
  * Newly built text views need allocation and then height-for-width. */
@@ -408,20 +478,11 @@ static gboolean reveal(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
     GtkWidget *target = ioc_editor_input(self, m->index);
     GdkRectangle r = {0, 0, 0, 24};
     if (m->block) {
-        GtkWidget *card = g_ptr_array_index(self->rows, m->index);
-        GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
-        if (output && gtk_widget_is_visible(output)) {
-            target = output;
-            /* Saved previews have one child per decoded block. A live run
-             * can be showing a different result; keep its context separate. */
-            if (!ioc_execution_pending(self, card)) {
-                GtkWidget *block = gtk_widget_get_first_child(output);
-                for (guint i = 1; block && i < m->block; i++)
-                    block = gtk_widget_get_next_sibling(block);
-                if (block && gtk_widget_is_visible(block))
-                    target = block;
-            }
-        }
+        GtkWidget *block = preview_target(self, m);
+        if (block)
+            target = block;
+        if (GTK_IS_SCROLLED_WINDOW(block))
+            r.height = gtk_widget_get_height(block);
     } else if (GTK_IS_TEXT_VIEW(target)) {
         GtkTextView *view = GTK_TEXT_VIEW(target);
         GtkTextIter iter;
@@ -477,6 +538,16 @@ static void navigate(IocWindow *self, int direction)
         show_match(self, m.index);
 }
 
+static void select_match(GtkTextView *view, const Match *m)
+{
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
+    GtkTextIter a, b;
+    gtk_text_buffer_get_iter_at_offset(buffer, &a, m->start.character);
+    gtk_text_buffer_get_iter_at_offset(buffer, &b, m->end.character);
+    gtk_text_buffer_select_range(buffer, &b, &a);
+    gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), m->block ? 0.1 : 0, FALSE, 0, 0);
+}
+
 static void show_match(IocWindow *self, guint index)
 {
     IocFind *f = self->find;
@@ -494,24 +565,24 @@ static void show_match(IocWindow *self, guint index)
         return;
     f->current = i;
     gtk_widget_set_visible(GTK_WIDGET(f->context), FALSE);
-    GtkWidget *input = ioc_editor_input(self, m.index);
     if (m.block) {
         g_autoptr(GPtrArray) blocks = ioc_output_saved_blocks(ioc_cell_outputs(m.cell));
         IocBlock *block = g_ptr_array_index(blocks, m.block - 1);
-        context(f, &m, block->text, strlen(block->text));
-    } else {
-        if (GTK_IS_TEXT_VIEW(input)) {
-            GtkTextView *view = GTK_TEXT_VIEW(input);
-            GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
-            GtkTextIter a, b;
-            gtk_text_buffer_get_iter_at_offset(buffer, &a, m.start.character);
-            gtk_text_buffer_get_iter_at_offset(buffer, &b, m.end.character);
-            gtk_text_buffer_select_range(buffer, &b, &a);
-            gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), 0, FALSE, 0, 0);
+        context(f, &m, block->text, strlen(block->text), block->truncated);
+        GtkWidget *slot = preview_target(self, &m);
+        if (GTK_IS_SCROLLED_WINDOW(slot)) {
+            GtkWidget *log = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(slot));
+            /* A different inline representation need not share these offsets. */
+            if (GTK_IS_TEXT_VIEW(log) && !g_strcmp0(g_object_get_data(G_OBJECT(log), "log-text"), block->text))
+                select_match(GTK_TEXT_VIEW(log), &m);
         }
+    } else {
+        GtkWidget *input = ioc_editor_input(self, m.index);
+        if (GTK_IS_TEXT_VIEW(input))
+            select_match(GTK_TEXT_VIEW(input), &m);
         if (!editable(self, &m)) {
             const GString *source = ioc_cell_source(m.cell);
-            context(f, &m, source->str, source->len);
+            context(f, &m, source->str, source->len, FALSE);
         }
     }
     f->frames = 0;
@@ -669,7 +740,8 @@ static void action(GSimpleAction *action, GVariant *parameter, gpointer data)
     gtk_widget_set_visible(f->bar, TRUE);
     if (!open)
         restart(self);
-    GtkEntry *entry = replacing && open && *text(f->query) ? f->replacement : f->query;
+    GtkEntry *entry = replacing && open && *text(f->query) && gtk_widget_is_sensitive(f->replace_row) ?
+                      f->replacement : f->query;
     gtk_widget_grab_focus(GTK_WIDGET(entry));
     gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
 }
@@ -724,6 +796,16 @@ static void query_changed(IocWindow *self)
 {
     ioc_editor_cancel_jump(self);
     restart(self);
+}
+
+static void kind_changed(GtkDropDown *drop, GParamSpec *pspec, IocWindow *self)
+{
+    (void)pspec;
+    IocFind *f = self->find;
+    guint kind = gtk_drop_down_get_selected(drop);
+    gtk_widget_set_visible(GTK_WIDGET(f->outputs), kind == ALL_SOURCES);
+    gtk_widget_set_sensitive(f->replace_row, kind != OUTPUTS_ONLY);
+    query_changed(self);
 }
 
 static void option_changed(GtkToggleButton *button, IocWindow *self)
@@ -795,12 +877,10 @@ GtkWidget *ioc_find_setup(IocWindow *self)
     f->count = GTK_LABEL(gtk_label_new(NULL));
     gtk_label_set_ellipsize(f->count, PANGO_ELLIPSIZE_END);
     gtk_box_append(row, GTK_WIDGET(f->count));
+    f->reader = button(row, NULL, "Open in Reader", NULL);
+    g_signal_connect_object(f->reader, "clicked", G_CALLBACK(open_reader), self, G_CONNECT_SWAPPED);
     button(row, "go-up-symbolic", "Previous match (Shift+Enter)", "win.find-previous");
     button(row, "go-down-symbolic", "Next match (Enter)", "win.find-next");
-    f->match_case = option(self, row, "Aa", "Match case");
-    f->word = option(self, row, "Word", "Whole words only");
-    f->outputs = option(self, row, "Outputs", "Include committed output previews (read-only)");
-    f->selection = option(self, row, "Selection", "Search only the selected cells");
     GtkWidget *close = button(row, "window-close-symbolic", "Close search (Escape)", NULL);
     gtk_widget_add_css_class(close, "flat");
     g_signal_connect_object(close, "clicked", G_CALLBACK(close_bar), self, G_CONNECT_SWAPPED);
@@ -815,6 +895,17 @@ GtkWidget *ioc_find_setup(IocWindow *self)
     describe(f->all, "Replace all editable source matches; undo separately in each cell");
     g_signal_connect_object(f->one, "clicked", G_CALLBACK(replace), self, 0);
     g_signal_connect_object(f->all, "clicked", G_CALLBACK(replace), self, 0);
+    row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4));
+    gtk_box_append(GTK_BOX(f->bar), GTK_WIDGET(row));
+    const char *kinds[] = {"All sources", "Code only", "Markdown only", "Outputs only", NULL};
+    f->kind = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(kinds));
+    describe(GTK_WIDGET(f->kind), "Search scope (outputs are read-only committed previews)");
+    gtk_box_append(row, GTK_WIDGET(f->kind));
+    g_signal_connect_object(f->kind, "notify::selected", G_CALLBACK(kind_changed), self, 0);
+    f->outputs = option(self, row, "Outputs", "Include committed output previews (read-only)");
+    f->selection = option(self, row, "Selection", "Search only the selected cells");
+    f->match_case = option(self, row, "Aa", "Match case");
+    f->word = option(self, row, "Word", "Whole words only");
     f->context = GTK_LABEL(gtk_label_new(NULL));
     gtk_label_set_xalign(f->context, 0);
     gtk_label_set_ellipsize(f->context, PANGO_ELLIPSIZE_END);

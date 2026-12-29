@@ -9,8 +9,13 @@ typedef struct {
     float start[3], end[3], rgb[3], width;  /* Width in logical pixels. */
 } IocSegment;
 
+typedef struct {
+    float center[3], rgb[3], diameter, edge_rgb[3], edge_width; /* Logical pixels. */
+} IocMarker;
+
 #define IOC_MAX_TICKS 64
 #define IOC_LABEL_BYTES 128
+#define IOC_MAX_STOPS 256
 
 typedef struct {
     float fraction; /* Position between the low and high ends of this axis. */
@@ -36,12 +41,21 @@ typedef struct {
 } IocScene;
 
 typedef struct {
+    guint n_indices, n_stops;
+    float (*stops)[4];  /* RGB and position, or NULL for vertex RGB. */
+} IocDraw;
+
+typedef struct {
     IocScene scene;
-    float (*vertices)[9];  /* Centered XYZ, RGB in [0, 1], optional smooth normal. */
+    float (*vertices)[9];  /* Centered XYZ, RGB or (fraction, 0, 0), optional smooth normal. */
     guint32 *indices;
     guint n_vertices, n_indices;
+    IocDraw *draws;  /* Contiguous index runs in trace order, omitted for all-RGB scenes. */
+    guint n_draws;
     IocSegment *segments;
     guint n_segments;
+    IocMarker *markers;
+    guint n_markers;
 } IocMesh;
 
 /* Cheap trace-count/type filter before snapshotting for the worker. */

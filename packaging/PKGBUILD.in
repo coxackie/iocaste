@@ -8,7 +8,7 @@ url='@REPO@'
 license=('GPL-3.0-only' 'LicenseRef-BaKoMa')
 depends=(
     'bubblewrap' 'cairo' 'cyllene>=0.1.0' 'cyllene-public-api=0.1' 'fontconfig' 'glib2>=2.80' 'glibc>=2.36'
-    'glycin>=2.0.1' 'glycin-gtk4>=2' 'graphene' 'gtk4>=1:4.16' 'gtksourceview5'
+    'glycin>=2.0.1' 'glycin-gtk4>=2' 'graphene' 'gtk4>=1:4.16' 'gtksourceview5' 'gumbo-parser>=0.14.1'
     'hicolor-icon-theme' 'lasem>=0.6' 'libadwaita>=1:1.8' 'libepoxy' 'libgcc'
     'md4c' 'pango' 'yyjson>=0.13.0'
 )

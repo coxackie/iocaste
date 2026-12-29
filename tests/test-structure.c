@@ -284,6 +284,57 @@ static void navigation(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void early_select_all(void)
+{
+    IocWindow *w = open_book(sample);
+    const guint n = 48;
+    g_autoptr(GtkBitset) old = gtk_bitset_new_range(0, 2);
+    g_autoptr(GtkBitset) all = gtk_bitset_new_range(0, n);
+    for (guint i = 0; i < 3; i++) {
+        IocNotebook *book = ioc_notebook_new();
+        for (guint j = 1; j < n; j++)
+            g_assert_nonnull(ioc_notebook_insert(book, j, "raw"));
+        ioc_editor_reset(w, book);
+        ioc_editor_select_range(w, 1, 0);
+        action(w, "select-cells");
+        g_assert_cmpuint(w->rows->len, ==, 2);
+        assert_set(w, old, 1, 0);
+        WAIT_UNTIL(w->rows->len > 2);
+        g_assert_cmpuint(w->rows->len, <, n);
+        assert_set(w, old, 1, 0);
+        if (i == 1)
+            ioc_editor_focus(w, 2);
+        if (i == 2)
+            g_assert_true(ioc_cell_set_source(cell(w, n - 1), "changed", -1, NULL));
+        WAIT_UNTIL(!w->build_source);
+        g_assert_cmpuint(w->rows->len, ==, n);
+        if (!i)
+            assert_set(w, all, 0, n - 1);
+        else if (i == 1)
+            selection(w, 2, 3);
+        else
+            assert_set(w, old, 1, 0);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void markdown_redo(void)
+{
+    IocWindow *w = open_book(sample);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.insert", "s", "markdown"));
+    IocCell *inserted = cell(w, 1);
+    action(w, "undo-cells");
+    action(w, "redo-cells");
+    g_assert_true(cell(w, 1) == inserted);
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
+    g_assert_true(focus == ioc_editor_input(w, 1));
+    g_assert_true(gtk_widget_is_visible(focus));
+    g_assert_true(gtk_text_view_get_editable(GTK_TEXT_VIEW(focus)));
+    g_signal_emit_by_name(focus, "insert-at-cursor", "x");
+    content(w, 1, "markdown", "x");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void click_timeout(void *data)
 {
     (void)data;
@@ -777,7 +828,8 @@ static void stale_result(IocWindow *w, guint i)
 static void mixed_code_conversion(void)
 {
     IocWindow *w = open_book(sample);
-    gtk_text_buffer_set_text(buffer(w, 2), "edited", -1);
+    Row kept = row(w, 2);
+    gtk_text_buffer_set_text(kept.buffer, "edited", -1);
     stale_result(w, 2);
     g_autoptr(GtkBitset) set = gtk_bitset_new_range(1, 4);
     ioc_editor_select_set(w, set, 4, 2);
@@ -803,13 +855,85 @@ static void mixed_code_conversion(void)
     g_assert_cmpstr(gtk_label_get_text(status), ==, "");
 
     action(w, "undo-cells");
-    respond(w, "undo");
+    g_assert_null(dialog(w));
     assert_set(w, set, 4, 2);
-    stale_result(w, 2);
+    same_row(w, 2, kept);
+    saved_result(w, 2);
     action(w, "redo-cells");
     assert_set(w, set, 1, 4);
+    same_row(w, 2, kept);
     saved_result(w, 2);
+
+    /* Edits on the converted member still require confirmation. */
+    gtk_text_buffer_insert_at_cursor(buffer(w, 4), "X", -1);
+    action(w, "undo-cells");
+    respond(w, "cancel");
+    content(w, 4, "code", "Xend");
+    action(w, "undo-cells");
+    respond(w, "undo");
+    content(w, 4, "raw", "end");
+    action(w, "redo-cells");
+    content(w, 4, "code", "Xend");
+    same_row(w, 2, kept);
     gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void mixed_history(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-structure-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *path = g_build_filename(dir, "mixed.ipynb", NULL);
+    IocWindow *w = open_book(sample);
+    Row first = row(w, 1), last = row(w, 3);
+    GtkWidget *result = g_ptr_array_index(w->rows, 2);
+    gtk_text_buffer_insert_at_cursor(first.buffer, "Z", -1);
+    gtk_text_buffer_undo(first.buffer);
+    gtk_text_buffer_insert_at_cursor(last.buffer, "X", -1);
+    ioc_editor_select_range(w, 4, 0);
+    guint64 revision = ioc_notebook_revision(w->book);
+    convert(w, "code"); /* Only the first and last cells change. */
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision + 1);
+    same_row(w, 3, last);
+    gtk_text_buffer_insert_at_cursor(last.buffer, "Y", -1);
+    for (guint i = 0; i < 6; i++) {
+        if (i == 2) {
+            ioc_window_save(w, path);
+            WAIT_UNTIL(!w->busy);
+            g_assert_cmpstr(ioc_notebook_path(w->book), ==, path);
+        }
+        gboolean redo = i % 2;
+        action(w, redo ? "redo-cells" : "undo-cells");
+        order(w, "abcde");
+        selection(w, 0, 5);
+        content(w, 0, redo ? "code" : "markdown", "# Notes");
+        content(w, 4, redo ? "code" : "raw", "end");
+        same_row(w, 1, first);
+        same_row(w, 3, last);
+        g_assert_true(g_ptr_array_index(w->rows, 2) == result);
+        saved_result(w, 2);
+        content(w, 3, "code", "XYlast()");
+        GtkTextIter cursor;
+        gtk_text_buffer_get_iter_at_mark(last.buffer, &cursor, gtk_text_buffer_get_insert(last.buffer));
+        g_assert_cmpint(gtk_text_iter_get_offset(&cursor), ==, 2);
+        g_assert_true(gtk_text_buffer_get_can_undo(last.buffer));
+        g_assert_true(gtk_text_buffer_get_can_redo(first.buffer));
+        if (i >= 2)
+            g_assert_cmpint(ioc_notebook_is_dirty(w->book), ==, !redo);
+    }
+    gtk_text_buffer_redo(first.buffer);
+    action(w, "undo-cells");
+    same_row(w, 1, first);
+    content(w, 1, "code", "Zfirst()");
+    gtk_text_buffer_undo(last.buffer);
+    if (gtk_text_buffer_get_can_undo(last.buffer))
+        gtk_text_buffer_undo(last.buffer);
+    action(w, "redo-cells");
+    same_row(w, 3, last);
+    content(w, 3, "code", "last()");
+    content(w, 1, "code", "Zfirst()");
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
 static void edited_inverse(void)
@@ -842,14 +966,18 @@ static void edited_inverse(void)
 static void stale_transform(void)
 {
     IocWindow *w = open_book(sample);
-    ioc_editor_focus(w, 2);
+    ioc_editor_select_range(w, 0, 4);
+    Row kept = row(w, 4);
     convert(w, "raw");
     gtk_text_buffer_set_text(buffer(w, 2), "late edit", -1);
     respond(w, "transform");
     order(w, "abcde");
+    content(w, 0, "markdown", "# Notes");
     content(w, 2, "code", "late edit");
+    same_row(w, 4, kept);
     g_assert_cmpuint(ioc_cell_output_count(cell(w, 2)), ==, 1);
     g_assert_false(enabled(w, "undo-cells"));
+    ioc_editor_focus(w, 2);
     action(w, "delete");
     respond(w, "delete");
     action(w, "undo-cells");
@@ -924,6 +1052,7 @@ static void permissions(void)
     g_assert_false(enabled(w, "convert"));
     g_assert_cmpint(enabled(w, "run"), ==, runnable);
     ioc_editor_select_range(w, 2, 0);
+    g_assert_false(enabled(w, "convert"));
     g_assert_false(enabled(w, "delete"));
     g_assert_false(enabled(w, "cut-cells"));
     action(w, "copy-cells");
@@ -960,6 +1089,8 @@ int main(int argc, char **argv)
         g_test_add_func("/structure/pointer", pointer_selection);
     g_test_add_func("/structure/menus", menus);
     g_test_add_func("/structure/navigation", navigation);
+    g_test_add_func("/structure/early-select-all", early_select_all);
+    g_test_add_func("/structure/markdown-redo", markdown_redo);
     g_test_add_func("/structure/moves", moves);
     g_test_add_func("/structure/delete-edit", delete_edit);
     g_test_add_func("/structure/delete-save-as", delete_save_as);
@@ -973,6 +1104,7 @@ int main(int argc, char **argv)
     g_test_add_func("/structure/merge", merge);
     g_test_add_func("/structure/conversion", conversion);
     g_test_add_func("/structure/mixed-code-conversion", mixed_code_conversion);
+    g_test_add_func("/structure/mixed-history", mixed_history);
     g_test_add_func("/structure/permissions", permissions);
     g_test_add_func("/structure/edited-inverse", edited_inverse);
     g_test_add_func("/structure/stale-transform", stale_transform);

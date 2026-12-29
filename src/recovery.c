@@ -11,10 +11,12 @@
 struct IocRecovery {
     IocDraftStore *store;
     IocDraft *lease;
+    AdwBanner *warning; /* Owned by the toolbar view. */
     char *origin, *digest; /* A recovered copy has no destination of its own. */
     guint timer;
     gint64 deadline, retry;
     guint64 observed, covered;
+    guint64 recorded; /* Reopening a draft starts a new local revision counter. */
     gboolean enabled, active, draining, published;
 };
 
@@ -85,6 +87,24 @@ static void checkpoint_worker(GTask *task, gpointer source, gpointer data, GCanc
         g_task_return_error(task, error);
 }
 
+static void checkpoint_failed(IocWindow *self, const char *reason)
+{
+    IocRecovery *r = self->recovery;
+    r->retry = g_get_monotonic_time() + RETRY_MS * 1000;
+    g_autofree char *message = r->published ?
+        g_strdup_printf("%s Last confirmed draft is stale (revision %" G_GUINT64_FORMAT "). Save manually.",
+                        reason, r->recorded) :
+        g_strdup_printf("%s No confirmed recovery draft. Save manually.", reason);
+    if (!r->warning) {
+        GtkWidget *layout = adw_application_window_get_content(ADW_APPLICATION_WINDOW(self));
+        r->warning = ADW_BANNER(adw_banner_new(message));
+        adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(layout), GTK_WIDGET(r->warning));
+    } else {
+        adw_banner_set_title(r->warning, message);
+    }
+    adw_banner_set_revealed(r->warning, TRUE);
+}
+
 static void checkpoint_done(GObject *source, GAsyncResult *result, gpointer data)
 {
     (void)data;
@@ -100,10 +120,15 @@ static void checkpoint_done(GObject *source, GAsyncResult *result, gpointer data
         r->lease = g_steal_pointer(&job->lease);
         if (ok) {
             r->published = TRUE;
-            r->covered = ioc_notebook_revision(job->snapshot);
+            r->recorded = r->covered = ioc_notebook_revision(job->snapshot);
+            if (r->warning)
+                adw_banner_set_revealed(r->warning, FALSE);
+        } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_MESSAGE_TOO_LARGE)) {
+            checkpoint_failed(self, "The serialized draft exceeds the 32 MiB record limit.");
+        } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE)) {
+            checkpoint_failed(self, "Recovery storage or quota is full.");
         } else {
-            r->retry = g_get_monotonic_time() + RETRY_MS * 1000;
-            notify(self, "Recovery draft not updated. Save your work manually.");
+            checkpoint_failed(self, "Could not write a recovery draft.");
         }
     } else {
         r->published = FALSE;
@@ -162,8 +187,7 @@ static gboolean checkpoint(gpointer data)
         return G_SOURCE_REMOVE; /* File/close completion rechecks the latest state. */
     r->deadline = r->retry = 0;
     if (!ioc_notebook_snapshot_fits(self->book, IOC_DRAFT_MAX_JSON)) {
-        notify(self, "Notebook too large for a recovery draft. Save manually.");
-        r->retry = g_get_monotonic_time() + RETRY_MS * 1000;
+        checkpoint_failed(self, "The conservative size estimate exceeds the 32 MiB draft limit.");
         ioc_recovery_update(self, TRUE);
     } else {
         start_job(self, ioc_notebook_snapshot(self->book));
@@ -189,6 +213,8 @@ void ioc_recovery_update(IocWindow *self, gboolean dirty)
         g_clear_pointer(&r->digest, g_free);
     }
     if (!dirty || !r->enabled) {
+        if (r->warning)
+            adw_banner_set_revealed(r->warning, FALSE);
         g_clear_handle_id(&r->timer, g_source_remove);
         r->deadline = r->retry = 0;
         if (r->lease)
@@ -198,6 +224,11 @@ void ioc_recovery_update(IocWindow *self, gboolean dirty)
     guint64 revision = ioc_notebook_revision(self->book);
     if ((r->published && r->covered == revision) || (r->timer && r->observed == revision))
         return;
+    /* Back off retries of the same snapshot, not a new, possibly smaller one. */
+    if (r->retry && r->observed != revision) {
+        g_clear_handle_id(&r->timer, g_source_remove);
+        r->deadline = r->retry = 0;
+    }
     r->observed = revision;
     gint64 now = g_get_monotonic_time();
     if (!r->deadline)
@@ -240,7 +271,7 @@ void ioc_recovery_attach(IocWindow *self)
 typedef struct {
     IocDraftStore *store;
     GPtrArray *leases;
-    guint skipped;
+    IocDraftScan summary;
 } Scan;
 
 static void scan_free(gpointer data)
@@ -260,7 +291,7 @@ static void scan_worker(GTask *task, gpointer source, gpointer data, GCancellabl
     if (!scan->store)
         scan->store = ioc_draft_store_open(&error);
     if (scan->store)
-        scan->leases = ioc_draft_scan(scan->store, &scan->skipped, &error);
+        scan->leases = ioc_draft_scan_startup(scan->store, &scan->summary, &error);
     if (!scan->leases)
         g_task_return_error(task, error);
     else
@@ -272,6 +303,7 @@ typedef struct {
     IocDraft *lease;
     IocNotebook *book;
     char *description, *origin, *digest;
+    guint64 revision;
     gboolean discard;
 } Offer;
 
@@ -308,12 +340,14 @@ static void offer_worker(GTask *task, gpointer source, gpointer data, GCancellab
     if (offer->book) {
         g_autoptr(GDateTime) time = g_date_time_new_from_unix_local(record->timestamp_us / G_USEC_PER_SEC);
         g_autofree char *date = time ? g_date_time_format(time, "%x %H:%M") : g_strdup("Unknown time");
+        offer->revision = record->revision;
         offer->origin = g_steal_pointer(&record->origin);
         offer->digest = g_steal_pointer(&record->baseline_sha256);
         g_autofree char *label = g_strdup(offer->origin ? offer->origin : "Untitled Notebook");
         g_strdelimit(label, "\n\r\t", ' ');
-        offer->description = g_strdup_printf("%s · %s\n\nOpen an unsaved copy without starting a kernel. "
-            "Your original file will not be changed. Later keeps the draft until your next launch this login.",
+        offer->description = g_strdup_printf("%s · %s\n\nThis draft may be older than the original file. "
+            "Recover Copy opens an unsaved copy without starting a kernel. Save As requires a new filename. "
+            "Later keeps the draft until your next launch this login.",
             label, date);
     }
     g_task_return_boolean(task, offer->book != NULL);
@@ -343,6 +377,7 @@ static void offer_response(AdwAlertDialog *dialog, const char *response, GtkAppl
         copy->recovery->origin = g_steal_pointer(&offer->origin);
         copy->recovery->digest = g_steal_pointer(&offer->digest);
         copy->recovery->published = TRUE;
+        copy->recovery->recorded = offer->revision;
         copy->recovery->covered = ioc_notebook_revision(copy->book);
         ioc_window_update(copy);
     }
@@ -406,8 +441,16 @@ static void scan_done(GObject *source, GAsyncResult *result, gpointer data)
     for (GList *p = gtk_application_get_windows(app); p; p = p->next)
         if (IOC_IS_WINDOW(p->data))
             ioc_recovery_attach(p->data);
-    if (scan->skipped && IOC_IS_WINDOW(parent))
-        notify(IOC_WINDOW(parent), "Some recovery drafts could not be checked");
+    if (IOC_IS_WINDOW(parent)) {
+        if (scan->summary.retained || scan->summary.reclaimed) {
+            g_autofree char *message = g_strdup_printf("Unfinished draft files: %u removed, %u kept.%s",
+                scan->summary.reclaimed, scan->summary.retained,
+                scan->summary.retained ? " Kept files may count toward the recovery quota." : "");
+            notify(IOC_WINDOW(parent), message);
+        }
+        if (scan->summary.skipped)
+            notify(IOC_WINDOW(parent), "Some recovery drafts could not be checked");
+    }
     next_offer(app, scan->leases);
 }
 

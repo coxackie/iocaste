@@ -1,5 +1,6 @@
 #include "outline.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 static GtkApplication *app;
@@ -144,6 +145,14 @@ static void sections(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+static void promote(GtkTextBuffer *text)
+{
+    GtkTextIter start, end;
+    gtk_text_buffer_get_start_iter(text, &start);
+    gtk_text_buffer_get_iter_at_offset(text, &end, 1);
+    gtk_text_buffer_delete(text, &start, &end);
+}
+
 static void sparse_folds(void)
 {
     IocWindow *w = open_book(nested());
@@ -163,6 +172,69 @@ static void sparse_folds(void)
     g_assert_true(gtk_bitset_equals(w->selection, set));
     focused(w, 9);
     visibility(w, "1111111011");
+
+    /* North grows over selected South. Keep Summary in the gap folded,
+     * and keep South's own body folded even though its heading is selected. */
+    ioc_editor_focus(w, 4);
+    action(w, "win.fold-section");
+    ioc_editor_focus(w, 2);
+    action(w, "win.fold-section");
+    gtk_bitset_remove(set, 3);
+    gtk_bitset_add(set, 2);
+    gtk_bitset_add(set, 6);
+    ioc_editor_select_set(w, set, 2, 2);
+    visibility(w, "1110001011");
+    promote(buffer(w, 2));
+    section(w, 2, 2, 8);
+    visibility(w, "1111101011");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void fold_first(IocWindow *w, GtkBitset *set)
+{
+    action(w, "win.fold-section");
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 1);
+    ioc_editor_select_set(w, set, 0, 0);
+    visibility(w, "1011");
+}
+
+static void heading_selection(void)
+{
+    IocNotebook *book = empty_book();
+    add(book, "markdown", "## A");
+    add(book, "raw", "one");
+    add(book, "markdown", "## B");
+    add(book, "raw", "two");
+    IocWindow *w = open_book(book);
+    WAIT_UNTIL(!w->build_source);
+    g_signal_emit_by_name(g_object_get_data(G_OBJECT(card(w, 0)), "markdown-toggle"), "clicked");
+    GtkTextBuffer *text = buffer(w, 0);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 3);
+    fold_first(w, set);
+    promote(text);
+    section(w, 0, 0, 4);
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    focused(w, 0);
+    visibility(w, "1111");
+
+    gtk_text_buffer_undo(text);
+    fold_first(w, set);
+    gtk_text_buffer_redo(text);
+    visibility(w, "1111");
+    GtkTextIter start;
+    gtk_text_buffer_get_start_iter(text, &start);
+    gtk_text_buffer_insert(text, &start, "#", 1);
+    fold_first(w, set);
+    gtk_text_buffer_undo(text);
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    focused(w, 0);
+    visibility(w, "1111");
+    action(w, "win.cut-cells");
+    action(w, "win.undo-cells");
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    visibility(w, "1111");
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -282,7 +354,7 @@ static void navigator(void)
     g_assert_nonnull(search);
     GtkListView *list = list_in(popover);
     GListModel *items = G_LIST_MODEL(gtk_list_view_get_model(list));
-    g_assert_true(gtk_list_view_get_single_click_activate(list));
+    g_assert_false(gtk_list_view_get_single_click_activate(list));
     g_assert_cmpuint(g_list_model_get_n_items(items), ==, 5);
     gtk_editable_set_text(GTK_EDITABLE(search), "false");
     g_assert_cmpuint(g_list_model_get_n_items(items), ==, 0);
@@ -335,16 +407,252 @@ static void revisions(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
-static GtkWidget *find_response(GtkWidget *parent, const char *label)
+static GtkWidget *find_text(GtkWidget *parent, const char *label)
 {
-    if (GTK_IS_BUTTON(parent) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(parent)), label))
+    if ((GTK_IS_BUTTON(parent) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(parent)), label)) ||
+        (GTK_IS_LABEL(parent) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(parent)), label)))
         return parent;
     for (GtkWidget *w = gtk_widget_get_first_child(parent); w; w = gtk_widget_get_next_sibling(w)) {
-        GtkWidget *found = find_response(w, label);
+        GtkWidget *found = find_text(w, label);
         if (found)
             return found;
     }
     return NULL;
+}
+
+static GtkWidget *control(GtkWidget *popover, const char *label, gboolean sensitive)
+{
+    GtkWidget *button = find_text(popover, label);
+    g_assert_true(GTK_IS_BUTTON(button));
+    g_assert_cmpint(gtk_widget_is_sensitive(button), ==, sensitive);
+    return button;
+}
+
+static void named_fold(void)
+{
+    IocWindow *w = open_book(nested());
+    WAIT_UNTIL(!w->build_source);
+    ioc_editor_focus(w, 9);
+    GtkWidget *popover = popup(w);
+    GtkEditable *search = GTK_EDITABLE(find_widget(popover, GTK_TYPE_SEARCH_ENTRY, NULL));
+    gtk_editable_set_text(search, "missing");
+    control(popover, "Go To", FALSE);
+    control(popover, "Fold Section", FALSE);
+    control(popover, "Run Section", FALSE);
+    gtk_editable_set_text(search, "south");
+    g_assert_nonnull(find_text(popover, "0 code cells"));
+    control(popover, "Run Section", FALSE);
+    gtk_editable_set_text(search, "north");
+    g_assert_nonnull(find_text(popover, "Cell 3 · North"));
+    g_assert_nonnull(find_text(popover, "2 code cells"));
+    g_assert_cmpuint(w->selected, ==, 9);
+    g_signal_emit_by_name(control(popover, "Fold Section", TRUE), "clicked");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    focused(w, 2);
+    visibility(w, "1110001111");
+    ioc_editor_focus(w, 9);
+    popup(w);
+    gtk_editable_set_text(search, "north");
+    g_signal_emit_by_name(control(popover, "Unfold Section", TRUE), "clicked");
+    visibility(w, "1111111111");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static IocWindow *queue_only(IocNotebook *book)
+{
+    g_assert_true(ioc_notebook_set_kernel(book, "ioc-outline", "Outline", "test", NULL));
+    IocWindow *w = open_book(book);
+    WAIT_UNTIL(enabled(w, "run-all"));
+    /* Accept real batches but never start a kernel or dispatch the queue. */
+    w->phase = IOC_STARTING;
+    ioc_window_update(w);
+    return w;
+}
+
+static void shortcut(GtkWidget *widget, guint key)
+{
+    g_autoptr(GtkShortcutTrigger) trigger = gtk_keyval_trigger_new(key, 0);
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(widget);
+    for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+        g_autoptr(GtkEventController) c = g_list_model_get_item(controllers, i);
+        if (!GTK_IS_SHORTCUT_CONTROLLER(c))
+            continue;
+        for (guint j = 0; j < g_list_model_get_n_items(G_LIST_MODEL(c)); j++) {
+            g_autoptr(GtkShortcut) binding = g_list_model_get_item(G_LIST_MODEL(c), j);
+            if (gtk_shortcut_trigger_equal(trigger, gtk_shortcut_get_trigger(binding))) {
+                g_assert_true(gtk_shortcut_action_activate(gtk_shortcut_get_action(binding),
+                    GTK_SHORTCUT_ACTION_EXCLUSIVE, widget, gtk_shortcut_get_arguments(binding)));
+                return;
+            }
+        }
+    }
+    g_error("No %s binding on %s", gdk_keyval_name(key), G_OBJECT_TYPE_NAME(widget));
+}
+
+
+static void keyboard(void)
+{
+    IocWindow *w = queue_only(nested());
+    ioc_editor_focus(w, 5);
+    GtkWidget *popover = popup(w);
+    GtkListView *list = list_in(popover);
+    GtkSingleSelection *model = GTK_SINGLE_SELECTION(gtk_list_view_get_model(list));
+    WAIT_UNTIL(gtk_widget_get_height(GTK_WIDGET(list)) > 0);
+    g_assert_cmpuint(gtk_single_selection_get_selected(model), ==, 2);
+
+    g_assert_nonnull(gtk_widget_get_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), GTK_TYPE_SEARCH_ENTRY));
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_FORWARD));
+    g_assert_true(gtk_widget_is_focus(control(popover, "Go To", TRUE)));
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_FORWARD));
+    g_assert_true(gtk_widget_is_ancestor(find_text(GTK_WIDGET(list), "Summary"), gtk_window_get_focus(GTK_WINDOW(w))));
+    shortcut(GTK_WIDGET(list), GDK_KEY_Up);
+    g_assert_cmpuint(gtk_single_selection_get_selected(model), ==, 1);
+    GtkWidget *row = gtk_window_get_focus(GTK_WINDOW(w));
+    g_assert_true(gtk_widget_is_ancestor(find_text(GTK_WIDGET(list), "North"), row));
+    shortcut(row, GDK_KEY_space);
+    g_assert_true(gtk_widget_get_mapped(popover));
+    g_assert_nonnull(find_text(popover, "Cell 3 · North"));
+    g_assert_cmpuint(w->selected, ==, 5);
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_FORWARD));
+    g_assert_true(gtk_widget_is_focus(control(popover, "Fold Section", TRUE)));
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_FORWARD));
+    g_assert_true(gtk_widget_is_focus(control(popover, "Run Section", TRUE)));
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_BACKWARD));
+    g_assert_true(gtk_widget_child_focus(popover, GTK_DIR_TAB_BACKWARD));
+    g_assert_true(gtk_widget_is_focus(row));
+    shortcut(row, GDK_KEY_Return);
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    /* A double-click also tries to focus the row after emitting activate. */
+    g_assert_false(gtk_widget_grab_focus(row));
+    focused(w, 2);
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_false(ioc_execution_pending(w, card(w, i)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void named_run(void)
+{
+    IocNotebook *book = empty_book();
+    add(book, "code", "outside");
+    add(book, "markdown", "# Water levels\n\n## Station 08");
+    add(book, "code", "setup");
+    add(book, "markdown", "### Summary");
+    add(book, "code", "mean");
+    add(book, "code", "peak");
+    add(book, "markdown", "### Profile");
+    for (guint i = 0; i < 4; i++)
+        add(book, "code", "plot");
+    add(book, "code", " \t\n");
+    add(book, "markdown", "## Station 09");
+    add(book, "code", "outside");
+    IocWindow *w = queue_only(book);
+    g_assert_false(enabled(w, "run-section"));
+    GtkWidget *popover = popup(w);
+    GtkEditable *search = GTK_EDITABLE(find_widget(popover, GTK_TYPE_SEARCH_ENTRY, NULL));
+    gtk_editable_set_text(search, "water");
+    control(popover, "Fold Section", FALSE);
+    control(popover, "Run Section", FALSE);
+    control(popover, "Go To", TRUE);
+    gtk_editable_set_text(search, "station 08");
+    control(popover, "Run Section", TRUE);
+    g_signal_emit_by_name(control(popover, "Go To", TRUE), "clicked");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    focused(w, 1);
+    popup(w);
+    gtk_editable_set_text(search, "summary");
+    control(popover, "Run Section", TRUE);
+    g_signal_emit_by_name(search, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    focused(w, 3);
+    action(w, "win.fold-section");
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 8);
+    gtk_bitset_add(set, 13);
+    ioc_editor_select_set(w, set, 13, 8);
+    WAIT_UNTIL(!w->scroll_tick);
+    GtkAdjustment *scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    double top = gtk_adjustment_get_value(scroll);
+    popup(w);
+    g_assert_nonnull(find_text(popover, "Cell 7 · Profile"));
+    g_assert_nonnull(find_text(popover, "4 code cells"));
+    GtkListView *list = list_in(popover);
+    g_assert_false(gtk_list_view_get_single_click_activate(list));
+    GtkWidget *parent = find_text(GTK_WIDGET(list), "Station 08");
+    g_assert_nonnull(parent);
+    g_assert_true(gtk_widget_activate_action(parent, "listitem.select", "(bb)", FALSE, FALSE));
+    g_assert_true(gtk_widget_get_mapped(popover));
+    g_assert_true(gtk_selection_model_is_selected(gtk_list_view_get_model(list), 1));
+    g_assert_nonnull(find_text(popover, "Cell 2 · Station 08"));
+    g_assert_nonnull(find_text(popover, "7 code cells"));
+    g_assert_cmpuint(w->selected, ==, 8);
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_false(ioc_execution_pending(w, card(w, i)));
+    w->phase = IOC_INTERRUPTING;
+    ioc_window_update(w);
+    g_signal_emit_by_name(control(popover, "Run Section", FALSE), "clicked");
+    g_assert_true(gtk_widget_get_mapped(popover));
+    w->phase = IOC_STARTING;
+    ioc_window_update(w);
+    g_signal_emit_by_name(control(popover, "Run Section", TRUE), "clicked");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(w->anchor, ==, 13);
+    g_assert_cmpuint(w->selected, ==, 8);
+    g_assert_cmpfloat(gtk_adjustment_get_value(scroll), ==, top);
+    visibility(w, "11110011111111");
+    for (guint i = 0; i < w->rows->len; i++) {
+        gboolean expected = i == 2 || i == 4 || i == 5 || (i >= 7 && i <= 10);
+        g_assert_cmpint(ioc_execution_pending(w, card(w, i)), ==, expected);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void stale_target(void)
+{
+    IocWindow *w = queue_only(nested());
+    ioc_editor_focus(w, 9);
+    GtkWidget *popover = popup(w);
+    GtkEditable *search = GTK_EDITABLE(find_widget(popover, GTK_TYPE_SEARCH_ENTRY, NULL));
+    gtk_editable_set_text(search, "north");
+    g_autoptr(GtkWidget) run = g_object_ref(control(popover, "Run Section", TRUE));
+    g_autoptr(GtkWidget) fold = g_object_ref(control(popover, "Fold Section", TRUE));
+    gtk_text_buffer_set_text(buffer(w, 3), "  ", -1);
+    g_assert_nonnull(find_text(popover, "1 code cell"));
+    g_signal_emit_by_name(run, "clicked");
+    g_signal_emit_by_name(fold, "clicked");
+    g_assert_true(gtk_widget_get_mapped(popover));
+    g_autoptr(GtkWidget) next = g_object_ref(control(popover, "Run Section", TRUE));
+    g_autoptr(GtkWidget) toggle = g_object_ref(control(popover, "Fold Section", TRUE));
+    /* The index can observe a new revision before the window refreshes. */
+    guint64 number = 1;
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(w->book, 5), &number, "[]", NULL));
+    section(w, 3, 2, 6);
+    g_signal_emit_by_name(next, "clicked");
+    g_signal_emit_by_name(toggle, "clicked");
+    g_assert_true(gtk_widget_get_mapped(popover));
+    ioc_window_update(w);
+    g_autoptr(GtkWidget) refreshed = g_object_ref(control(popover, "Run Section", TRUE));
+    g_assert_true(next != refreshed);
+    g_assert_cmpuint(w->selected, ==, 9);
+    visibility(w, "1111111111");
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_false(ioc_execution_pending(w, card(w, i)));
+
+    w->phase = IOC_OFF;
+    IocNotebook *replacement = nested();
+    g_assert_true(ioc_notebook_set_kernel(replacement, "ioc-outline", "Outline", "test", NULL));
+    ioc_editor_reset(w, replacement);
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover) && enabled(w, "run-all"));
+    w->phase = IOC_STARTING;
+    ioc_window_update(w);
+    popup(w);
+    control(popover, "Run Section", TRUE);
+    g_signal_emit_by_name(refreshed, "clicked");
+    g_assert_true(gtk_widget_get_mapped(popover));
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_false(ioc_execution_pending(w, card(w, i)));
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void removal(void)
@@ -362,7 +670,7 @@ static void removal(void)
     if (dialog) {
         const char *label = adw_alert_dialog_get_response_label(ADW_ALERT_DIALOG(dialog), "delete");
         g_assert_nonnull(label);
-        GtkWidget *button = find_response(GTK_WIDGET(dialog), label);
+        GtkWidget *button = find_text(GTK_WIDGET(dialog), label);
         g_assert_nonnull(button);
         g_signal_emit_by_name(button, "clicked");
     }
@@ -382,18 +690,24 @@ static void stale(void)
     WAIT_UNTIL(!window->build_source);
     GtkWidget *popover = popup(window);
     g_autoptr(GtkListView) old = g_object_ref(list_in(popover));
+    g_autoptr(GtkWidget) before = g_object_ref(control(popover, "Fold Section", TRUE));
     gtk_text_buffer_set_text(buffer(window, 2), "No heading", -1);
     section(window, 3, 0, 8);
     g_assert_true(old != list_in(popover));
     g_signal_emit_by_name(old, "activate", 1u);
+    g_signal_emit_by_name(before, "clicked");
+    g_assert_false(enabled(window, "unfold-all"));
     g_assert_cmpuint(window->selected, ==, 0);
     g_autoptr(GtkListView) edited = g_object_ref(list_in(popover));
+    g_autoptr(GtkWidget) detached = g_object_ref(control(popover, "Fold Section", TRUE));
     ioc_editor_reset(window, nested());
     WAIT_UNTIL(!gtk_widget_get_mapped(popover));
     section(window, 3, 2, 6);
     action(window, "win.fold-section");
     popup(window);
     g_signal_emit_by_name(edited, "activate", 1u);
+    g_signal_emit_by_name(detached, "clicked");
+    g_assert_true(enabled(window, "unfold-all"));
     g_assert_cmpuint(window->selected, ==, 0);
     ioc_outline_update(window, FALSE);
     g_assert_false(enabled(window, "outline"));
@@ -410,9 +724,42 @@ static void stale(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+/* Viewerless Broadway can submit the same frame for the popover and its
+ * parent. Keep the diagnostic visible and all other g_test failures fatal. */
+static GLogWriterOutput broadway_log(GLogLevelFlags level, const GLogField *fields, gsize n, gpointer data)
+{
+    if (level == G_LOG_LEVEL_WARNING) {
+        gboolean gdk = FALSE, duplicate = FALSE;
+        for (gsize i = 0; i < n; i++) {
+            if (fields[i].length >= 0)
+                continue;
+            if (g_str_equal(fields[i].key, "GLIB_DOMAIN"))
+                gdk = !g_strcmp0(fields[i].value, "Gdk");
+            if (g_str_equal(fields[i].key, "MESSAGE"))
+                duplicate = !g_strcmp0(fields[i].value,
+                    "Duplicate call to gdk_frame_timings_submitted() with different values.") ||
+                    !g_strcmp0(fields[i].value, "gdk_frame_timings_submitted() called on submitted frame.");
+        }
+        if (gdk && duplicate)
+            return g_log_writer_standard_streams(level, fields, n, data);
+    }
+    return g_log_writer_default(level, fields, n, data);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        g_log_set_writer_func(broadway_log, NULL, NULL);
+    g_autofree char *dir = g_dir_make_tmp("iocaste-outline-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *kernels = g_build_filename(dir, "kernels", NULL);
+    g_autofree char *folder = g_build_filename(kernels, "ioc-outline", NULL);
+    g_autofree char *spec = g_build_filename(folder, "kernel.json", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(folder, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(spec, "{\"argv\":[\"not-started\"],\"language\":\"test\","
+                                          "\"display_name\":\"Outline\"}", -1, NULL));
+    g_setenv("JUPYTER_PATH", dir, TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
@@ -421,9 +768,19 @@ int main(int argc, char **argv)
     g_test_add_func("/outline/sections", sections);
     g_test_add_func("/outline/folds", folds);
     g_test_add_func("/outline/sparse-folds", sparse_folds);
+    g_test_add_func("/outline/heading-selection", heading_selection);
     g_test_add_func("/outline/navigator", navigator);
+    g_test_add_func("/outline/named-fold", named_fold);
+    g_test_add_func("/outline/named-run", named_run);
+    g_test_add_func("/outline/keyboard", keyboard);
+    g_test_add_func("/outline/stale-target", stale_target);
     g_test_add_func("/outline/revisions", revisions);
     g_test_add_func("/outline/removal", removal);
     g_test_add_func("/outline/stale", stale);
-    return g_test_run();
+    int result = g_test_run();
+    g_remove(spec);
+    g_rmdir(folder);
+    g_rmdir(kernels);
+    g_rmdir(dir);
+    return result;
 }

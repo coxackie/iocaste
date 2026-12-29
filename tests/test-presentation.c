@@ -42,7 +42,11 @@ static AdwDialog *dialog(IocWindow *w)
 
 static GtkWidget *find(GtkWidget *widget, GType type, const char *label)
 {
-    if (G_TYPE_CHECK_INSTANCE_TYPE(widget, type) && (!label || !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label)))
+    if (G_TYPE_CHECK_INSTANCE_TYPE(widget, type) && (!label ||
+        (GTK_IS_LABEL(widget) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(widget)), label)) ||
+        (ADW_IS_PREFERENCES_ROW(widget) && !g_strcmp0(adw_preferences_row_get_title(ADW_PREFERENCES_ROW(widget)), label)) ||
+        (GTK_IS_MENU_BUTTON(widget) && !g_strcmp0(gtk_widget_get_tooltip_text(widget), label)) ||
+        (GTK_IS_BUTTON(widget) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(widget)), label))))
         return widget;
     for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
         GtkWidget *match = find(child, type, label);
@@ -123,6 +127,131 @@ static void check_text(IocWindow *w, const char *expected)
     g_assert_cmpstr(actual, ==, expected);
 }
 
+static void check_clipboard(IocWindow *w, const char *expected)
+{
+    GdkClipboard *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(w));
+    g_auto(GValue) copy = G_VALUE_INIT;
+    g_value_init(&copy, G_TYPE_STRING);
+    g_assert_true(gdk_content_provider_get_value(gdk_clipboard_get_content(clipboard), &copy, NULL));
+    g_assert_cmpstr(g_value_get_string(&copy), ==, expected);
+}
+
+static void find_error(IocWindow *w, const char *summary)
+{
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.find", NULL));
+    GtkWidget *outputs = find(GTK_WIDGET(w), GTK_TYPE_TOGGLE_BUTTON, "Outputs");
+    g_assert_nonnull(outputs);
+    GtkWidget *bar = gtk_widget_get_parent(gtk_widget_get_parent(outputs));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(outputs), TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(find(bar, GTK_TYPE_ENTRY, NULL)), summary);
+    WAIT(find(bar, GTK_TYPE_LABEL, "1 match"));
+}
+
+static void saved_error(void)
+{
+    IocNotebook *book = ioc_notebook_open("tests/fixtures/mixed.ipynb", NULL);
+    g_assert_nonnull(book);
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(!w->build_source && gtk_widget_get_mapped(GTK_WIDGET(w)));
+    GtkWidget *card = g_ptr_array_index(w->rows, 1);
+    IocCell *cell = ioc_notebook_cell(book, 1);
+    g_autofree char *before = ioc_cell_outputs_json(cell);
+    GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
+    g_assert_nonnull(find(output, GTK_TYPE_LABEL, "line 1\nline 2"));
+    g_assert_nonnull(find(output, GTK_TYPE_LABEL, "ValueError: invalid"));
+    GtkWidget *link = find(output, GTK_TYPE_BUTTON, "View Error");
+    g_assert_nonnull(link);
+    g_assert_true(gtk_widget_is_visible(link));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "go-failed"));
+    ioc_editor_focus(w, 3);
+    g_signal_emit_by_name(link, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpstr(adw_dialog_get_title(dialog(w)), ==, "Output Options");
+    g_assert_cmpuint(w->selected, ==, 1);
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(control(w, GTK_TYPE_SPIN_BUTTON, NULL))), ==, 5);
+    check_text(w, "line 1\nline 2\nValueError: invalid");
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.go-back", NULL));
+    WAIT(w->selected == 3);
+    find_error(w, "ValueError: invalid");
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.find-next", NULL));
+    WAIT(w->selected == 1);
+    g_autofree char *after = ioc_cell_outputs_json(cell);
+    g_assert_cmpstr(after, ==, before);
+    g_assert_cmpstr(gtk_label_get_text(g_object_get_data(G_OBJECT(card), "input-rail")), ==, "[27]");
+    g_assert_cmpstr(gtk_widget_get_tooltip_text(g_object_get_data(G_OBJECT(card), "output-rail")), ==, "5 outputs");
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void committed_error(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":\"Error: ordinary text\"}]");
+    GtkWidget *card = g_ptr_array_index(w->rows, 0);
+    IocCell *cell = ioc_notebook_cell(w->book, 0);
+    g_assert_null(find(box(w), GTK_TYPE_BUTTON, "View Error"));
+    g_autoptr(IocOutput) out = ioc_output_new();
+    g_autofree char *line = g_strnfill(40000, 'a');
+    g_autofree char *stream = g_strdup_printf("{\"text\":\"%s\"}", line);
+    g_assert_true(ioc_output_push(out, "stream", stream, NULL));
+    ioc_results_show(card, NULL, out);
+    GtkWidget *log = gtk_widget_get_first_child(box(w));
+    g_assert_true(ioc_output_push(out, "error", "{\"ename\":\"FitFailed\",\"evalue\":\"bad\",\"traceback\":[\"at fit\"]}", NULL));
+    ioc_results_show(card, NULL, out);
+    g_assert_null(find(box(w), GTK_TYPE_BUTTON, "View Error"));
+    g_assert_nonnull(find(box(w), GTK_TYPE_LABEL, "FitFailed: bad"));
+    g_assert_true(log == gtk_widget_get_first_child(box(w)));
+    g_autofree char *json = ioc_output_json(out);
+    guint64 count = 4;
+    g_assert_true(ioc_cell_set_execution(cell, &count, json, NULL));
+    ioc_results_show(card, cell, out);
+    g_clear_pointer(&out, ioc_output_free);
+    g_assert_nonnull(find(box(w), GTK_TYPE_LABEL, "FitFailed: bad"));
+    GtkWidget *button = find(box(w), GTK_TYPE_BUTTON, "View Error");
+    g_assert_nonnull(button);
+    g_autoptr(GtkWidget) link = g_object_ref(button);
+    g_signal_emit_by_name(link, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(control(w, GTK_TYPE_SPIN_BUTTON, NULL))), ==, 2);
+    check_text(w, "at fit\nFitFailed: bad");
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    find_error(w, "FitFailed: bad");
+    g_assert_true(ioc_cell_set_execution(cell, NULL, "[]", NULL));
+    ioc_results_show(card, cell, NULL);
+    g_signal_emit_by_name(link, "clicked");
+    g_assert_null(dialog(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void error_targets(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"error\",\"ename\":\"First\",\"evalue\":\"one\"},"
+        "{\"output_type\":\"stream\",\"text\":\"progress\"},{\"output_type\":\"stream\",\"text\":\"done\"},"
+        "{\"output_type\":\"error\",\"ename\":\"Second\",\"evalue\":\"two\",\"traceback\":[\"Second: two\"]}]");
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
+    GtkWidget *first = find(box(w), GTK_TYPE_BUTTON, "View Error");
+    g_assert_nonnull(first);
+    GtkWidget *second = gtk_widget_get_next_sibling(first);
+    g_assert_true(GTK_IS_BUTTON(second));
+    g_signal_emit_by_name(second, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(control(w, GTK_TYPE_SPIN_BUTTON, NULL))), ==, 4);
+    check_text(w, "Second: two");
+    g_signal_emit_by_name(first, "clicked");
+    check_text(w, "Second: two");
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    g_signal_emit_by_name(first, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    check_text(w, "First: one");
+    g_assert_true(w->reading);
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void reader(void)
 {
     g_autofree char *large = g_strnfill(70000, 'a');
@@ -144,11 +273,7 @@ static void reader(void)
     g_autofree char *expected = g_strconcat(large, "λ end", NULL);
     check_text(w, expected);
     click(w, "Copy Text");
-    GdkClipboard *clipboard = gtk_widget_get_clipboard(GTK_WIDGET(w));
-    g_auto(GValue) copy = G_VALUE_INIT;
-    g_value_init(&copy, G_TYPE_STRING);
-    g_assert_true(gdk_content_provider_get_value(gdk_clipboard_get_content(clipboard), &copy, NULL));
-    g_assert_cmpstr(g_value_get_string(&copy), ==, expected);
+    check_clipboard(w, expected);
     choose_output(w, 2);
     check_text(w, "new!");
     choose_output(w, 3);
@@ -159,8 +284,171 @@ static void reader(void)
     click(w, "Show Inline");
     WAIT(!dialog(w));
     g_assert_true(log == gtk_widget_get_first_child(box(w)));
-    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(gtk_widget_get_next_sibling(log))), ==, "after preview limit");
+    GtkWidget *error = gtk_widget_get_next_sibling(log);
+    g_assert_true(GTK_IS_LABEL(error));
+    g_assert_nonnull(find(box(w), GTK_TYPE_BUTTON, "View Error"));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(gtk_widget_get_next_sibling(error))), ==, "after preview limit");
     g_assert_true(w->reading);
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static GtkEditable *reader_query(IocWindow *w)
+{
+    GtkWidget *entry = control(w, GTK_TYPE_ENTRY, NULL);
+    gtk_test_accessible_assert_property(entry, GTK_ACCESSIBLE_PROPERTY_LABEL, "Find in output");
+    return GTK_EDITABLE(entry);
+}
+
+static GtkTextView *check_match(IocWindow *w, const char *status, const char *expected)
+{
+    GtkTextView *view = GTK_TEXT_VIEW(control(w, GTK_TYPE_TEXT_VIEW, NULL));
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
+    g_assert_false(gtk_text_view_get_editable(view));
+    g_assert_true(gtk_widget_is_visible(control(w, GTK_TYPE_LABEL, status)));
+    GtkTextIter a, b;
+    g_assert_true(gtk_text_buffer_get_selection_bounds(buffer, &a, &b));
+    g_autofree char *selected = gtk_text_buffer_get_text(buffer, &a, &b, FALSE);
+    g_assert_cmpstr(selected, ==, expected);
+    return view;
+}
+
+static void reader_find(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"stream\",\"text\":\"earlier\"},"
+        "{\"output_type\":\"stream\",\"text\":\"λ 😀 Straße.*[x] / STRASSE.*[x]\"}]");
+    IocCell *cell = ioc_notebook_cell(w->book, 0);
+    g_autofree char *before = ioc_cell_outputs_json(cell);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
+    ioc_editor_select_range(w, 1, 0);
+    ioc_presentation_search(w, 1, "earlier");
+    g_assert_null(dialog(w));
+    ioc_editor_focus(w, 0);
+    ioc_presentation_search(w, 2, "earlier");
+    g_assert_null(dialog(w));
+    /* Adjacent streams can share one preview. The reader takes the saved ordinal. */
+    ioc_presentation_search(w, 1, "strasse.*[x]");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(control(w, GTK_TYPE_SPIN_BUTTON, NULL))), ==, 2);
+    GtkEditable *entry = reader_query(w);
+    g_assert_cmpstr(gtk_editable_get_text(entry), ==, "strasse.*[x]");
+    gtk_test_accessible_assert_property(button(w, "Previous"), GTK_ACCESSIBLE_PROPERTY_LABEL, "Previous match");
+    gtk_test_accessible_assert_property(button(w, "Next"), GTK_ACCESSIBLE_PROPERTY_LABEL, "Next match");
+    GtkTextView *view = check_match(w, "1 of 2", "Straße.*[x]");
+    ioc_presentation_search(w, 0, "earlier");
+    click(w, "Previous");
+    check_match(w, "2 of 2", "STRASSE.*[x]");
+    click(w, "Next");
+    check_match(w, "1 of 2", "Straße.*[x]");
+    g_signal_emit_by_name(entry, "activate");
+    check_match(w, "2 of 2", "STRASSE.*[x]");
+    click(w, "Copy Text");
+    check_clipboard(w, "λ 😀 Straße.*[x] / STRASSE.*[x]");
+    gtk_editable_set_text(entry, "s");
+    check_match(w, "1 of 4", "S");  /* Do not select half of ß. */
+    gtk_editable_set_text(entry, ".*x");
+    g_assert_true(gtk_widget_is_visible(control(w, GTK_TYPE_LABEL, "No matches")));
+    g_assert_false(gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view)));
+    g_assert_false(gtk_widget_is_sensitive(button(w, "Next")));
+    g_assert_false(gtk_widget_is_sensitive(button(w, "Previous")));
+    gtk_editable_set_text(entry, "");
+    g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_LABEL, "No matches"));
+    gtk_editable_set_text(entry, "λ");
+    check_match(w, "1 of 1", "λ");
+    choose_output(w, 1);
+    check_text(w, "earlier");
+    g_assert_cmpstr(gtk_editable_get_text(entry), ==, "");
+    g_assert_false(gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view)));
+    g_assert_false(gtk_widget_is_sensitive(button(w, "Next")));
+    g_autofree char *after = ioc_cell_outputs_json(cell);
+    g_assert_cmpstr(after, ==, before);
+    g_assert_true(w->reading);
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void reader_formats(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"display_data\",\"data\":{\"text/markdown\":\"**target**\","
+        "\"application/json\":[\"Target\",\"TARGET\"],\"text/plain\":\"other\"}}]");
+    select_format(options(w, 1), "Markdown Source");
+    click(w, "Show Inline");
+    WAIT(!dialog(w));
+    /* Neither inline choice nor object member order overrides reader order. */
+    ioc_presentation_search(w, 0, "target");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    check_text(w, "[\n  \"Target\",\n  \"TARGET\"\n]");
+    GtkTextView *view = check_match(w, "1 of 2", "Target");
+    GtkDropDown *drop = GTK_DROP_DOWN(control(w, GTK_TYPE_DROP_DOWN, NULL));
+    select_format(drop, "Markdown Source");
+    g_assert_cmpstr(gtk_editable_get_text(reader_query(w)), ==, "");
+    g_assert_false(gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view)));
+    g_assert_false(gtk_widget_is_sensitive(button(w, "Previous")));
+    const char *choice;
+    g_assert_true(ioc_results_choice(g_ptr_array_index(w->rows, 0), 0, &choice));
+    g_assert_cmpstr(choice, ==, "text/markdown");
+    select_format(drop, "JSON");
+    gtk_editable_set_text(reader_query(w), "target");
+    g_autoptr(GtkWidget) next = g_object_ref(button(w, "Next"));
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(w->book, 0), NULL,
+        "[{\"output_type\":\"stream\",\"text\":\"replacement\"}]", NULL));
+    g_signal_emit_by_name(next, "clicked");
+    check_match(w, "1 of 2", "Target");
+    ioc_presentation_update(w, FALSE);
+    WAIT(!dialog(w));
+    g_signal_emit_by_name(next, "clicked");
+    g_assert_null(dialog(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static gboolean match_visible(GtkTextView *view)
+{
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
+    GtkTextIter a, b;
+    if (!gtk_text_buffer_get_selection_bounds(buffer, &a, &b))
+        return FALSE;
+    GdkRectangle visible, hit;
+    gtk_text_view_get_visible_rect(view, &visible);
+    gtk_text_view_get_iter_location(view, &a, &hit);
+    return visible.y > 0 && hit.y >= visible.y && hit.y + hit.height <= visible.y + visible.height;
+}
+
+static void reader_wave(void)
+{
+    IocNotebook *book = ioc_notebook_open("tests/fixtures/wave-6.ipynb", NULL);
+    g_assert_nonnull(book);
+    IocCell *cell = ioc_notebook_cell(book, 4);
+    g_autoptr(GPtrArray) blocks = ioc_output_saved_blocks(ioc_cell_outputs(cell));
+    g_assert_cmpuint(blocks->len, ==, 1);
+    IocBlock *preview = g_ptr_array_index(blocks, 0);
+    g_assert_nonnull(strstr(preview->text, "Sun 03:45"));
+    g_assert_null(strstr(preview->text, "Sun 23:45"));
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(!w->build_source && gtk_widget_get_mapped(GTK_WIDGET(w)));
+    ioc_editor_focus(w, 4);
+    ioc_presentation_search(w, 0, "Sun 23:45");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    GtkTextView *view = check_match(w, "1 of 1", "Sun 23:45");
+    /* Viewerless Broadway can leave the mapped dialog at zero size until
+     * another frame is acknowledged. Flush layout, not the scroll position. */
+    GtkWidget *window = GTK_WIDGET(w);
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        WAIT(gtk_widget_get_width(window) > 0 && gtk_widget_get_height(window) > 0);
+        gtk_widget_allocate(window, gtk_widget_get_width(window), gtk_widget_get_height(window), -1, NULL);
+    }
+    WAIT(match_visible(view));
+    gtk_editable_set_text(reader_query(w), "23:45");
+    check_match(w, "1 of 7", "23:45");
+    WAIT(match_visible(view));
+    click(w, "Previous");
+    check_match(w, "7 of 7", "23:45");
+    WAIT(match_visible(view));
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    g_assert_cmpuint(w->selected, ==, 4);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.go-back", NULL));
+    WAIT(w->selected == 0);
     g_assert_false(ioc_window_needs_save(w));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     gtk_window_destroy(GTK_WINDOW(w));
@@ -215,6 +503,371 @@ static void switching(void)
     gtk_window_destroy(GTK_WINDOW(w));
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static GtkColumnView *table_grid(IocWindow *w)
+{
+    GtkWidget *grid = control(w, GTK_TYPE_COLUMN_VIEW, NULL);
+    WAIT(gtk_widget_get_mapped(grid) && gtk_widget_get_width(grid) > 0);
+    g_assert_false(gtk_widget_is_visible(button(w, "Show Inline")));
+    g_assert_false(gtk_widget_is_visible(button(w, "Save As…")));
+    return GTK_COLUMN_VIEW(grid);
+}
+
+static void tables(void)
+{
+    const char outputs[] = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"before\"},"
+        "{\"output_type\":\"execute_result\",\"execution_count\":3,\"metadata\":{\"keep\":2},\"data\":{"
+        "\"text/plain\":\"1.25e-12\",\"text/csv\":\"x\\n1.25e-12\\n\",\"application/x-extra\":42,"
+        "\"" IOC_TABLE_MIME "\":{\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"number\",\"unit\":\"µs\"}],\"revision\":3},"
+        "\"data\":[{\"x\":9007199254740993},{\"x\":0.0},{\"x\":1e-400}]}}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"after\",\"" IOC_TABLE_MIME "\":{},"
+        "\"text/html\":\"<table><script>bad</script></table>\",\"text/csv\":\"a,b\\nc\"}}]";
+    IocWindow *w = open_book(outputs);
+    GtkWidget *card = g_ptr_array_index(w->rows, 0);
+    GtkWidget *last = gtk_widget_get_last_child(box(w));
+    g_assert_null(find(last, GTK_TYPE_BUTTON, "View Table"));
+    g_assert_null(find(box(w), GTK_TYPE_COLUMN_VIEW, NULL));
+    GtkWidget *link = find(box(w), GTK_TYPE_BUTTON, "View Table");
+    g_assert_nonnull(link);
+    g_autoptr(GtkWidget) retained = g_object_ref(link);
+    ioc_editor_focus(w, 1);
+    g_signal_emit_by_name(link, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpuint(w->selected, ==, 0);
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(control(w, GTK_TYPE_SPIN_BUTTON, NULL))), ==, 2);
+    GtkDropDown *drop = GTK_DROP_DOWN(control(w, GTK_TYPE_DROP_DOWN, NULL));
+    GtkColumnView *grid = table_grid(w);
+    g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_column_view_get_model(grid))), ==, 3);
+    g_autofree char *dir = g_dir_make_tmp("iocaste-table-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "saved.ipynb", NULL);
+    g_assert_true(ioc_notebook_save_as(w->book, path, NULL));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(grid), "table.sort", "i", 1));
+    g_object_add_weak_pointer(G_OBJECT(grid), (gpointer *)&grid);
+    select_format(drop, "Data Resource JSON");
+    WAIT(!grid);
+    check_text(w, "{\n  \"schema\": {\n    \"fields\": [\n      {\n        \"name\": \"x\",\n        \"type\": \"number\","
+        "\n        \"unit\": \"µs\"\n      }\n    ],\n    \"revision\": 3\n  },"
+        "\n  \"data\": [\n    {\n      \"x\": 9007199254740993\n    },\n    {\n      \"x\": 0.0\n    },\n    {\n      \"x\": 1e-400\n    }\n  ]\n}");
+    select_format(drop, "CSV Table");
+    g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_column_view_get_model(table_grid(w)))), ==, 2);
+    choose_output(w, 3);
+    g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_COLUMN_VIEW, NULL));
+    g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(drop)), ==, 3);
+    check_text(w, "after");
+    choose_output(w, 2);
+    select_format(drop, "Plain Text");
+    check_text(w, "1.25e-12");
+    click(w, "Show Inline");
+    WAIT(!dialog(w));
+    g_assert_null(find(box(w), GTK_TYPE_BUTTON, "View Table"));
+    g_signal_emit_by_name(retained, "clicked");
+    g_assert_null(dialog(w));
+    options(w, 2);
+    click(w, "Automatic");
+    WAIT(!dialog(w));
+    g_assert_true(last == gtk_widget_get_last_child(box(w)));
+    g_assert_nonnull(find(box(w), GTK_TYPE_BUTTON, "View Table"));
+    g_assert_false(ioc_window_needs_save(w));
+    IocCell *cell = ioc_notebook_cell(w->book, 0);
+    g_autofree char *same = ioc_cell_outputs_json(cell);
+    g_assert_cmpstr(same, ==, outputs);
+    guint64 count;
+    g_assert_true(ioc_cell_execution_count(cell, &count));
+    g_assert_cmpuint(count, ==, 3);
+    select_format(options(w, 2), "Table");
+    table_grid(w);
+    g_assert_true(ioc_cell_set_execution(cell, NULL, "[]", NULL));
+    ioc_results_show(card, cell, NULL);
+    ioc_presentation_update(w, FALSE);
+    WAIT(!dialog(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void table_size(void)
+{
+    g_autoptr(GString) outputs = g_string_new("[{\"output_type\":\"display_data\",\"data\":{\"text/csv\":\"1,2\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/csv\":\"");
+    for (guint i = 0; i < 60; i++)
+        g_string_append(outputs, "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\\n");
+    g_string_append(outputs, "\"}}]");
+    IocWindow *w = open_book(outputs->str);
+    GtkDropDown *drop = options(w, 1);
+    GtkWidget *content = adw_dialog_get_child(dialog(w));
+    WAIT(gtk_widget_get_width(content) > 0);
+    int reader_width = gtk_widget_get_width(content), reader_height = gtk_widget_get_height(content);
+    select_format(drop, "CSV Table");
+    GtkWidget *small = GTK_WIDGET(table_grid(w));
+    int width = gtk_widget_get_width(content), height = gtk_widget_get_height(content);
+    g_assert_cmpint(width, <, reader_width);
+    g_assert_cmpint(height, <, reader_height);
+    g_assert_cmpint(gtk_widget_get_width(small), <, width - 40);
+    choose_output(w, 2);
+    select_format(drop, "CSV Table");
+    GtkWidget *large = GTK_WIDGET(table_grid(w));
+    g_assert_cmpint(gtk_widget_get_width(content), >, width);
+    g_assert_cmpint(gtk_widget_get_height(content), >, height);
+    g_assert_cmpint(gtk_widget_get_width(content), <=, gtk_widget_get_width(GTK_WIDGET(w)));
+    g_assert_cmpint(gtk_widget_get_height(content), <=, gtk_widget_get_height(GTK_WIDGET(w)));
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(gtk_widget_get_parent(large));
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(scroll), *v = gtk_scrolled_window_get_vadjustment(scroll);
+    g_assert_cmpfloat(gtk_adjustment_get_upper(h), >, gtk_adjustment_get_page_size(h));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(v), >, gtk_adjustment_get_page_size(v));
+    select_format(drop, "CSV Source");
+    WAIT(gtk_widget_get_width(content) == reader_width && gtk_widget_get_height(content) == reader_height);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void snapshot(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"saved\"}]");
+    g_autoptr(IocOutput) out = ioc_output_new();
+    g_assert_true(ioc_output_push(out, "display_data", "{\"data\":{\"text/csv\":\"one\\ntwo\\nthree\\nfour\\nfive\"}}", NULL));
+    g_autoptr(GPtrArray) blocks = ioc_output_blocks(out, TRUE);
+    GtkWidget *slot = ioc_result_render(blocks->pdata[0], NULL);
+    gtk_box_append(GTK_BOX(box(w)), slot);
+    g_signal_emit_by_name(find(slot, GTK_TYPE_BUTTON, "View Table"), "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpstr(adw_dialog_get_title(dialog(w)), ==, "Table Snapshot");
+    GtkColumnView *grid = GTK_COLUMN_VIEW(control(w, GTK_TYPE_COLUMN_VIEW, NULL));
+    g_assert_true(ioc_output_push(out, "clear_output", "{}", NULL));
+    gtk_box_remove(GTK_BOX(box(w)), slot);
+    WAIT(gtk_widget_get_width(GTK_WIDGET(grid)) > 0);
+    GtkWidget *content = adw_dialog_get_child(dialog(w));
+    g_assert_cmpint(gtk_widget_get_width(content), <, 720);
+    g_assert_cmpint(gtk_widget_get_height(content), <, 520);
+    g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_column_view_get_model(grid))), ==, 5);
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(gtk_widget_get_parent(GTK_WIDGET(grid)));
+    GtkAdjustment *v = gtk_scrolled_window_get_vadjustment(scroll);
+    g_assert_cmpfloat(gtk_adjustment_get_upper(v), ==, gtk_adjustment_get_page_size(v));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(grid), "table.sort", "i", -1));
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static GtkLabel *preview_label(IocWindow *w, const char *text)
+{
+    GtkLabel *label = GTK_LABEL(control(w, GTK_TYPE_LABEL, text));
+    g_assert_true(gtk_widget_is_visible(GTK_WIDGET(label)));
+    g_assert_true(gtk_label_get_selectable(label));
+    g_assert_false(gtk_label_get_use_markup(label));
+    return label;
+}
+
+static void check_span(IocWindow *w, const char *text, int column, int width, int height)
+{
+    GtkWidget *cell = GTK_WIDGET(preview_label(w, text));
+    while (cell && !GTK_IS_GRID(gtk_widget_get_parent(cell)))
+        cell = gtk_widget_get_parent(cell);
+    g_assert_nonnull(cell);
+    int x, y, cols, rows;
+    gtk_grid_query_child(GTK_GRID(gtk_widget_get_parent(cell)), cell, &x, &y, &cols, &rows);
+    g_assert_cmpint(x, ==, column);
+    g_assert_cmpint(y, ==, 0);
+    g_assert_cmpint(cols, ==, width);
+    g_assert_cmpint(rows, ==, height);
+}
+
+static int span_value(GtkLabel *label, const char *word, PangoAttrType type)
+{
+    const char *text = gtk_label_get_text(label);
+    const char *start = strstr(text, word);
+    g_assert_nonnull(start);
+    PangoAttrList *attrs = gtk_label_get_attributes(label);
+    g_assert_nonnull(attrs);
+    PangoAttrIterator *iter = pango_attr_list_get_iterator(attrs);
+    int value = 0;
+    do {
+        PangoAttribute *a = pango_attr_iterator_get(iter, type);
+        if (a && a->start_index == start - text && a->end_index == a->start_index + strlen(word))
+            value = ((PangoAttrInt *)a)->value;
+    } while (pango_attr_iterator_next(iter));
+    pango_attr_iterator_destroy(iter);
+    return value;
+}
+
+static void check_rich(IocWindow *w, const char *id)
+{
+    g_assert_false(gtk_widget_is_visible(control(w, GTK_TYPE_TEXT_VIEW, NULL)));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_COLUMN_VIEW, NULL));
+    if (g_str_equal(id, "formatted-note")) {
+        const char *text = "The lavender patch covers 6 m2.";
+        GtkLabel *note = preview_label(w, text);
+        g_assert_cmpint(span_value(note, "lavender", PANGO_ATTR_STYLE), ==, PANGO_STYLE_ITALIC);
+        g_assert_true(span_value(note, "2", PANGO_ATTR_BASELINE_SHIFT) == PANGO_BASELINE_SHIFT_SUPERSCRIPT ||
+                      span_value(note, "2", PANGO_ATTR_RISE) > 0);
+        gtk_label_select_region(note, 0, -1);
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(note), "clipboard.copy", NULL));
+        check_clipboard(w, text);
+    } else if (g_str_equal(id, "mixed-report")) {
+        preview_label(w, "Morning report");
+        preview_label(w, "09:00   4 + 6 = 10\n10:00   7 + 9 = 16");
+        check_span(w, "Bee visits", 0, 2, 1);
+        WAIT(find(GTK_WIDGET(dialog(w)), GTK_TYPE_PICTURE, NULL));
+    } else {
+        g_assert_cmpstr(id, ==, "py-multi");
+        check_span(w, "width", 1, 2, 1);
+    }
+}
+
+/* Each code cell has one saved output. R is a rich preview, not a table action. */
+static void check_fixture(const char *path, const char *const *expected, guint count)
+{
+    IocNotebook *book = ioc_notebook_open(path, NULL);
+    g_assert_nonnull(book);
+    g_autofree char *before = ioc_notebook_serialize(book, NULL);
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(!w->build_source && gtk_widget_get_mapped(GTK_WIDGET(w)));
+    guint sample = 0;
+    for (guint i = 0; i < ioc_notebook_count(book); i++) {
+        IocCell *cell = ioc_notebook_cell(book, i);
+        if (!ioc_cell_output_count(cell))
+            continue;
+        g_assert_cmpuint(sample, <, count);
+        g_test_message("Checking %s", ioc_cell_id(cell));
+        const char *views = expected[sample++];
+        GtkWidget *output = g_object_get_data(g_ptr_array_index(w->rows, i), "output");
+        WAIT(!ioc_result_pending(gtk_widget_get_first_child(output)));
+        GtkWidget *link = find(output, GTK_TYPE_BUTTON, "View Table");
+        g_assert_cmpint(link != NULL, ==, *views && *views != 'R');
+        GtkDropDown *drop;
+        if (link) {
+            g_signal_emit_by_name(link, "clicked");
+            WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+            g_assert_cmpuint(w->selected, ==, i);
+            control(w, GTK_TYPE_COLUMN_VIEW, NULL);
+            drop = GTK_DROP_DOWN(control(w, GTK_TYPE_DROP_DOWN, NULL));
+        } else {
+            ioc_editor_focus(w, i);
+            drop = options(w, 1);
+        }
+        GtkStringList *names = GTK_STRING_LIST(gtk_drop_down_get_model(drop));
+        for (guint j = 0; j < g_list_model_get_n_items(G_LIST_MODEL(names)); j++) {
+            const char *name = gtk_string_list_get_string(names, j);
+            if (g_str_equal(name, "Plain Text") || g_str_equal(name, "Data Resource JSON") ||
+                g_str_equal(name, "CSV Source") || g_str_equal(name, "Markdown Source") || g_str_equal(name, "LaTeX Source"))
+                continue;
+            char code = g_str_equal(name, "Table") ? 'T' : g_str_equal(name, "Table Preview (HTML)") ? 'H' :
+                        g_str_equal(name, "CSV Table") ? 'C' : g_str_equal(name, "HTML Preview") ? 'R' : '?';
+            g_assert_cmpint(*views, ==, code);
+            views++;
+            gtk_drop_down_set_selected(drop, j);
+            if (code == 'R') {
+                check_rich(w, ioc_cell_id(cell));
+                select_format(drop, "Plain Text");
+                continue;
+            }
+            GtkColumnView *grid = GTK_COLUMN_VIEW(control(w, GTK_TYPE_COLUMN_VIEW, NULL));
+            g_assert_cmpuint(g_list_model_get_n_items(gtk_column_view_get_columns(grid)), >, 0);
+            g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(gtk_column_view_get_model(grid))), >, 0);
+        }
+        g_assert_cmpstr(views, ==, "");
+        if (!link) {
+            yyjson_val *data = yyjson_obj_get(yyjson_arr_get_first(ioc_cell_outputs(cell)), "data");
+            check_text(w, yyjson_get_str(yyjson_obj_get(data, "text/plain")));
+        }
+        adw_dialog_close(dialog(w));
+        WAIT(!dialog(w));
+    }
+    g_assert_cmpuint(sample, ==, count);
+    g_autofree char *after = ioc_notebook_serialize(book, NULL);
+    g_assert_true(g_str_equal(before, after));
+    g_assert_false(ioc_notebook_is_dirty(book));
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void producers(void)
+{
+    static const char *const expected[] = {
+        "H", "TH", "T", "TH", "TH", "H", "R", "H", "H", "H", "", "C", "C", "TH", "C"
+    };
+    check_fixture("tests/fixtures/tables.ipynb", expected, G_N_ELEMENTS(expected));
+}
+
+static void html(void)
+{
+    static const char *const expected[] = { "H", "H", "R", "R", "TH", "" };
+    check_fixture("tests/fixtures/html.ipynb", expected, G_N_ELEMENTS(expected));
+}
+
+static void html_styles(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"original\","
+        "\"text/html\":\"<table><tr><td>missing</td><td style='font-style:italic'>missing</td></tr></table>\"}}]");
+    GtkDropDown *drop = options(w, 1);
+    select_format(drop, "Table Preview (HTML)");
+    GtkWidget *view = GTK_WIDGET(table_grid(w));
+    WAIT(find(view, GTK_TYPE_LABEL, "missing"));
+    GtkWidget *first = find(view, GTK_TYPE_LABEL, "missing");
+    g_assert_null(gtk_label_get_attributes(GTK_LABEL(first)));
+    GtkWidget *next = gtk_widget_get_next_sibling(gtk_widget_get_parent(first));
+    GtkLabel *second = GTK_LABEL(find(next, GTK_TYPE_LABEL, "missing"));
+    g_assert_nonnull(second);
+    g_assert_cmpint(span_value(second, "missing", PANGO_ATTR_STYLE), ==, PANGO_STYLE_ITALIC);
+    select_format(drop, "Plain Text");
+    check_text(w, "original");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void html_replacement(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"old\","
+        "\"image/png\":\"invalid\",\"text/html\":\"<table><tr><td>old</td></tr></table>\"}}]");
+    GtkWidget *card = g_ptr_array_index(w->rows, 0);
+    GtkWidget *old = gtk_widget_get_first_child(box(w));
+    WAIT(!ioc_result_pending(old));
+    GtkWidget *link = find(old, GTK_TYPE_BUTTON, "View Table");
+    g_assert_nonnull(link);
+    IocCell *cell = ioc_notebook_cell(w->book, 0);
+    g_assert_true(ioc_cell_set_execution(cell, NULL, "[{\"output_type\":\"display_data\",\"data\":{"
+        "\"text/plain\":\"new\",\"image/png\":\"invalid\",\"text/html\":\"<table><tr><td>new</td></tr></table>\"}}]", NULL));
+    g_autoptr(GArray) changes = g_array_new(FALSE, FALSE, sizeof(guint));
+    guint index = 0;
+    g_array_append_val(changes, index);
+    ioc_results_patch(G_OBJECT(card), cell, changes);
+    g_assert_true(old == gtk_widget_get_first_child(box(w)));
+    g_assert_true(ioc_result_pending(old));
+    g_signal_emit_by_name(link, "clicked");
+    g_assert_null(dialog(w));
+    WAIT(!ioc_result_pending(gtk_widget_get_first_child(box(w))));
+    link = find(box(w), GTK_TYPE_BUTTON, "View Table");
+    g_assert_nonnull(link);
+    g_signal_emit_by_name(link, "clicked");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    GtkWidget *grid = GTK_WIDGET(table_grid(w));
+    WAIT(find(grid, GTK_TYPE_LABEL, "new"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void html_fallback(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"<p>Prefix</p><table><tbody>"
+        "<tr><td rowspan='2'>A &amp; B</td><td>1</td></tr><tr><td>2</td></tr></tbody></table>\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"safe\",\"text/html\":\"<p>Prefix</p><script>bad</script>\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"safe\",\"text/html\":\"<p>Prefix</p><p hidden>secret</p>\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"safe\",\"text/html\":\"<p>Prefix</p><table>"
+        "<tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>\"}}]");
+    GtkDropDown *drop = options(w, 1);
+    for (guint i = 1; i <= 4; i++) {
+        choose_output(w, i);
+        GtkStringList *names = GTK_STRING_LIST(gtk_drop_down_get_model(drop));
+        g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(names)), ==, 1);
+        g_assert_cmpstr(gtk_string_list_get_string(names, 0), ==, i == 1 ? "HTML Preview" : "Plain Text");
+        if (i == 1) {
+            preview_label(w, "Prefix");
+            check_span(w, "A & B", 0, 1, 2);
+        } else {
+            check_text(w, "safe");
+            g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_LABEL, "Prefix"));
+        }
+    }
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void large_bundle(void)
@@ -307,6 +960,34 @@ static void replacements(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void reader_limits(void)
+{
+    g_autofree char *line = g_strnfill(127, 'a');
+    g_autoptr(GString) prefix = g_string_new(NULL);
+    for (guint i = 1; i < IOC_OUTPUT_READER_LIMIT / 128; i++)
+        g_string_append_printf(prefix, "%s\\n", line);
+    g_autofree char *outputs = g_strdup_printf("[{\"output_type\":\"stream\",\"text\":\"%s%s!\"},"
+        "{\"output_type\":\"stream\",\"text\":\"%s%s!!\"}]", prefix->str, line, prefix->str, line);
+    IocWindow *w = open_book(outputs);
+    ioc_presentation_search(w, 1, "!");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_false(gtk_widget_is_sensitive(GTK_WIDGET(reader_query(w))));
+    g_assert_true(gtk_widget_is_visible(control(w, GTK_TYPE_LABEL, "Find unavailable")));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_LABEL, "No matches"));
+    AdwStatusPage *notice = ADW_STATUS_PAGE(control(w, ADW_TYPE_STATUS_PAGE, NULL));
+    g_assert_nonnull(strstr(adw_status_page_get_description(notice), "1 MiB"));
+    choose_output(w, 1);
+    gtk_editable_set_text(reader_query(w), "!");
+    GtkTextView *view = check_match(w, "1 of 1", "!");
+    GtkTextIter a, b;
+    g_assert_true(gtk_text_buffer_get_selection_bounds(gtk_text_view_get_buffer(view), &a, &b));
+    g_assert_cmpint(gtk_text_iter_get_offset(&b), ==, IOC_OUTPUT_READER_LIMIT);
+    choose_output(w, 2);
+    g_assert_false(gtk_widget_is_sensitive(button(w, "Next")));
+    g_assert_false(gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void limits(void)
 {
     g_autofree char *large = g_strnfill(IOC_OUTPUT_READER_LIMIT + 1, 'a');
@@ -318,6 +999,8 @@ static void limits(void)
     GtkDropDown *drop = options(w, 1);
     for (guint i = 1; i <= 4; i++) {
         choose_output(w, i);
+        if (i == 2)
+            g_assert_cmpuint(g_list_model_get_n_items(gtk_drop_down_get_model(drop)), ==, 0);
         if (i == 3)
             select_format(drop, "PNG");
         if (i == 4)
@@ -365,7 +1048,7 @@ static gboolean has_breadcrumb(GtkWidget *widget, const char *name)
     return FALSE;
 }
 
-static void choose_destination(IocWindow *w, GFile *file)
+static GtkWindow *submit_destination(IocWindow *w, GFile *file)
 {
     g_autoptr(GtkWindow) p = NULL;
     WAIT((p = picker(w)));
@@ -382,17 +1065,26 @@ static void choose_destination(IocWindow *w, GFile *file)
     GtkWidget *save = gtk_window_get_default_widget(p);
     WAIT(gtk_widget_is_sensitive(save));
     g_signal_emit_by_name(save, "clicked");
-    WAIT(!gtk_widget_get_mapped(GTK_WIDGET(p)));
+    return g_steal_pointer(&p);
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
+
+static void choose_destination(IocWindow *w, GFile *file)
+{
+    g_autoptr(GtkWindow) p = submit_destination(w, file);
+    WAIT(!gtk_widget_get_mapped(GTK_WIDGET(p)));
+}
 
 static void save_as(IocWindow *w, const char *path, const void *data, gsize len)
 {
     click(w, "Save As…");
     g_autoptr(GFile) file = g_file_new_for_path(path);
     choose_destination(w, file);
-    WAIT(g_file_query_exists(file, NULL) || ADW_IS_ALERT_DIALOG(dialog(w)));
+    /* Existence only proves rename, not the worker's final verification.
+     * Don't remove a published file while that check is still pending. */
+    WAIT(ADW_IS_ALERT_DIALOG(dialog(w)) || find(GTK_WIDGET(dialog(w)), GTK_TYPE_LABEL, "Output saved"));
     g_assert_false(ADW_IS_ALERT_DIALOG(dialog(w)));
+    g_assert_true(g_file_query_exists(file, NULL));
     g_autofree char *saved = NULL;
     gsize size;
     g_assert_true(g_file_get_contents(path, &saved, &size, NULL));
@@ -400,12 +1092,138 @@ static void save_as(IocWindow *w, const char *path, const void *data, gsize len)
     g_assert_cmpint(g_remove(path), ==, 0);
 }
 
+static IocWindow *report_book(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    const char *sources[] = { "outside", "# First section", "left", "gap", "right", "# Next section" };
+    for (guint i = 0; i < G_N_ELEMENTS(sources); i++) {
+        gboolean heading = sources[i][0] == '#';
+        IocCell *cell = i ? ioc_notebook_insert(book, i, heading ? "markdown" : "code") : ioc_notebook_cell(book, 0);
+        g_assert_true(ioc_cell_set_source(cell, sources[i], -1, NULL));
+        if (!heading) {
+            g_autofree char *output = g_strdup_printf("[{\"output_type\":\"stream\",\"name\":\"stdout\","
+                                                     "\"text\":\"%s-result\"}]", sources[i]);
+            g_assert_true(ioc_cell_set_execution(cell, NULL, output, NULL));
+        }
+    }
+    IocWindow *w = ioc_window_new_for_book(app, book);
+    WAIT(!w->build_source && gtk_widget_get_mapped(GTK_WIDGET(w)));
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 2);
+    gtk_bitset_add(set, 4);
+    ioc_editor_select_set(w, set, 0, 4);
+    return w;
+}
+
+static AdwComboRow *report_combo(IocWindow *w, const char *title)
+{
+    return ADW_COMBO_ROW(control(w, ADW_TYPE_COMBO_ROW, title));
+}
+
+static AdwComboRow *open_report(IocWindow *w)
+{
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.export-report", NULL));
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpstr(adw_dialog_get_title(dialog(w)), ==, "Export Report");
+    return report_combo(w, "Scope");
+}
+
+static void report_dialog(void)
+{
+    IocWindow *w = report_book();
+    GtkWidget *menu = find(GTK_WIDGET(w), GTK_TYPE_MENU_BUTTON, "Main Menu (F10)");
+    g_assert_nonnull(menu);
+    g_assert_true(gtk_menu_button_get_primary(GTK_MENU_BUTTON(menu)));
+    GMenuModel *model = gtk_menu_button_get_menu_model(GTK_MENU_BUTTON(menu));
+    guint exports = 0;
+    for (int i = 0; i < g_menu_model_get_n_items(model); i++) {
+        g_autofree char *label = NULL, *action = NULL;
+        if (g_menu_model_get_item_attribute(model, i, G_MENU_ATTRIBUTE_LABEL, "s", &label) && strstr(label, "Export")) {
+            g_assert_cmpstr(label, ==, "_Export Report…");
+            g_assert_true(g_menu_model_get_item_attribute(model, i, G_MENU_ATTRIBUTE_ACTION, "s", &action));
+            g_assert_cmpstr(action, ==, "win.export-report");
+            exports++;
+        }
+    }
+    g_assert_cmpuint(exports, ==, 1);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.commands", NULL));
+    GtkWidget *palette = g_object_get_data(G_OBJECT(w), "command-palette");
+    GtkWidget *search = find(palette, GTK_TYPE_SEARCH_ENTRY, NULL);
+    gtk_editable_set_text(GTK_EDITABLE(search), "export");
+    g_assert_nonnull(find(palette, GTK_TYPE_LABEL, "Export HTML Report With Code…"));
+    g_assert_nonnull(find(palette, GTK_TYPE_LABEL, "Export HTML Report Without Code…"));
+    g_assert_nonnull(find(palette, GTK_TYPE_LABEL, "Export Report…"));
+    g_signal_emit_by_name(search, "activate");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-html"));
+    AdwComboRow *format = report_combo(w, "Format"), *content = report_combo(w, "Content");
+    AdwComboRow *scope = report_combo(w, "Scope"), *paper = report_combo(w, "Paper size");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(format)), ==, "PDF");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(content)), ==, "With code");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(paper)), ==, "A4");
+    g_assert_cmpuint(adw_combo_row_get_selected(scope), ==, 0);
+    adw_combo_row_set_selected(content, 1);
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(content)), ==, "Without code");
+    adw_combo_row_set_selected(content, 2);
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(content)), ==, "Results only");
+    GtkStringList *scopes = GTK_STRING_LIST(adw_combo_row_get_model(scope));
+    g_assert_cmpstr(gtk_string_list_get_string(scopes, 0), ==, "Whole notebook · 6 cells");
+    g_assert_cmpstr(gtk_string_list_get_string(scopes, 1), ==, "Selected cells · 3 of 6");
+    g_assert_cmpstr(gtk_string_list_get_string(scopes, 2), ==, "Current section · Cells 2–5");
+    AdwSpinRow *margin = ADW_SPIN_ROW(control(w, ADW_TYPE_SPIN_ROW, "Margins (mm)"));
+    g_assert_cmpfloat(adw_spin_row_get_value(margin), ==, 20);
+    g_assert_cmpfloat(gtk_adjustment_get_lower(adw_spin_row_get_adjustment(margin)), ==, 10);
+    g_assert_cmpfloat(gtk_adjustment_get_upper(adw_spin_row_get_adjustment(margin)), ==, 35);
+    GtkWidget *landscape = control(w, ADW_TYPE_SWITCH_ROW, "Landscape");
+    g_assert_false(adw_switch_row_get_active(ADW_SWITCH_ROW(landscape)));
+    adw_combo_row_set_selected(format, 1);
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(format)), ==, "HTML");
+    g_assert_false(gtk_widget_is_visible(GTK_WIDGET(paper)));
+    g_assert_false(gtk_widget_is_visible(landscape));
+    g_assert_false(gtk_widget_is_visible(GTK_WIDGET(margin)));
+    const char *fields[] = { "Title", "Author" };
+    for (guint i = 0; i < G_N_ELEMENTS(fields); i++) {
+        GtkWidget *entry = control(w, ADW_TYPE_ENTRY_ROW, fields[i]);
+        g_assert_true(gtk_widget_is_visible(entry));
+        g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "");
+        g_assert_cmpint(adw_entry_row_get_max_length(ADW_ENTRY_ROW(entry)), ==, 128);
+    }
+    adw_combo_row_set_selected(format, 0);
+    g_assert_true(gtk_widget_is_visible(GTK_WIDGET(margin)));
+    click(w, "_Cancel");
+    WAIT(!dialog(w));
+    g_assert_false(w->picker);
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 3);
+    ioc_editor_focus(w, 0);
+    scope = open_report(w);
+    g_assert_cmpuint(g_list_model_get_n_items(adw_combo_row_get_model(scope)), ==, 2);
+    adw_combo_row_set_selected(scope, 1);
+    ioc_editor_focus(w, 2);
+    click(w, "_Export…");
+    WAIT(!dialog(w));
+    g_assert_false(w->picker);
+    IocNotebook *empty = ioc_notebook_new();
+    g_assert_true(ioc_notebook_remove(empty, 0));
+    ioc_editor_reset(w, empty);
+    scope = open_report(w);
+    g_assert_cmpuint(g_list_model_get_n_items(adw_combo_row_get_model(scope)), ==, 1);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static gboolean report_chooser_available(void)
+{
+    if (g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        return TRUE;
+    g_test_skip("Confirming a chooser needs compositor frame timing on GTK 4.24");
+    return FALSE;
+}
+
 static void report_picker(void)
 {
-    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
-        g_test_skip("Confirming a chooser needs compositor frame timing on GTK 4.24");
+    if (!report_chooser_available())
         return;
-    }
     IocNotebook *book = ioc_notebook_open("tests/fixtures/wave-6.ipynb", NULL);
     g_assert_nonnull(book);
     IocWindow *w = ioc_window_new_for_book(app, book);
@@ -428,21 +1246,264 @@ static void report_picker(void)
         WAIT(!w->picker);
         g_assert_false(ioc_window_needs_save(w));
         g_assert_cmpint(w->phase, ==, IOC_OFF);
-        if (show) {
+        /* Keep the object alive after closing so we can wait for completion,
+         * not just rename, before removing the file under verification. */
+        g_autoptr(IocWindow) held = g_object_ref(w);
+        if (show)
             gtk_window_destroy(GTK_WINDOW(w));
-        } else {
-            WAIT(!g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        WAIT(!g_object_get_data(G_OBJECT(held), "ioc-report-export"));
+        if (!show)
             g_assert_null(dialog(w));
-        }
-        WAIT(g_file_query_exists(file, NULL));
+        g_assert_true(g_file_query_exists(file, NULL));
         g_autofree char *html = NULL;
         g_assert_true(g_file_get_contents(path, &html, NULL, NULL));
         g_assert_cmpint(strstr(html, "from IPython.display import display") != NULL, ==, show);
         g_assert_nonnull(strstr(html, "data:image/png;base64,"));
         g_assert_nonnull(strstr(html, "Weekly total: 21 mm"));
+        g_assert_nonnull(strstr(html, "Sun 23:45"));
         g_assert_nonnull(strstr(html, "script-src 'none'"));
         g_assert_cmpint(g_remove(path), ==, 0);
     }
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static char *finish_report(IocWindow *w, const char *dir, const char *name, gsize *length)
+{
+    g_autofree char *path = g_build_filename(dir, name, NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_assert_true(w->picker);
+    choose_destination(w, file);
+    WAIT(!w->picker && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+    g_assert_null(dialog(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    char *contents = NULL;
+    g_assert_true(g_file_get_contents(path, &contents, length, NULL));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    return contents;
+}
+
+/* PDF 1.7 can compress the page dictionary. Observe the actual surface
+ * dimensions instead of searching for a textual MediaBox in binary data. */
+static gint letter_landscape;
+static char *change_during_pdf;
+extern cairo_surface_t *__real_cairo_pdf_surface_create_for_stream(cairo_write_func_t, void *, double, double);
+
+cairo_surface_t *__wrap_cairo_pdf_surface_create_for_stream(cairo_write_func_t write, void *data, double w, double h)
+{
+    g_atomic_int_set(&letter_landscape, w == 792 && h == 612);
+    /* Simulate another writer after destination inspection but before publication. */
+    char *path = g_atomic_pointer_exchange(&change_during_pdf, NULL);
+    if (path)
+        g_assert_true(g_file_set_contents(path, "External edit", -1, NULL));
+    return __real_cairo_pdf_surface_create_for_stream(write, data, w, h);
+}
+
+static void report_scopes(void)
+{
+    if (!report_chooser_available())
+        return;
+    IocWindow *w = report_book();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-scopes-XXXXXX", NULL);
+    adw_combo_row_set_selected(open_report(w), 1);
+    adw_combo_row_set_selected(report_combo(w, "Format"), 1);
+    gtk_editable_set_text(GTK_EDITABLE(control(w, ADW_TYPE_ENTRY_ROW, "Title")), "\u2003Étude\u2028β  ");
+    gtk_editable_set_text(GTK_EDITABLE(control(w, ADW_TYPE_ENTRY_ROW, "Author")), "  Zoë\u00a0");
+    click(w, "_Export…");
+    /* A pending buffer edit must be flushed at confirmation, not at dialog creation. */
+    w->busy = TRUE;
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ioc_editor_input(w, 2)));
+    gtk_text_buffer_set_text(buffer, "latestSource", -1);
+    w->busy = FALSE;
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 2))->str, ==, "left");
+    g_autofree char *html = finish_report(w, dir, "selected.html", NULL);
+    g_assert_nonnull(strstr(html, "Étude β"));
+    g_assert_nonnull(strstr(html, "Zoë"));
+    g_assert_null(strstr(html, "\u2003Étude"));
+    g_assert_null(strstr(html, "Zoë\u00a0"));
+    g_assert_nonnull(strstr(html, "latestSource"));
+    g_assert_nonnull(strstr(html, "outside-result"));
+    g_assert_nonnull(strstr(html, "left-result"));
+    g_assert_nonnull(strstr(html, "right-result"));
+    g_assert_null(strstr(html, "gap-result"));
+    g_assert_null(strstr(html, "First section"));
+
+    adw_combo_row_set_selected(open_report(w), 2);
+    adw_combo_row_set_selected(report_combo(w, "Format"), 1);
+    adw_combo_row_set_selected(report_combo(w, "Content"), 2);
+    click(w, "_Export…");
+    g_autofree char *section = finish_report(w, dir, "section.html", NULL);
+    g_assert_nonnull(strstr(section, "left-result"));
+    g_assert_nonnull(strstr(section, "gap-result"));
+    g_assert_nonnull(strstr(section, "right-result"));
+    g_assert_null(strstr(section, "outside-result"));
+    g_assert_null(strstr(section, "latestSource"));
+    g_assert_null(strstr(section, "First section"));
+    g_assert_null(strstr(section, "Zoë"));
+
+    g_atomic_int_set(&letter_landscape, FALSE);
+    open_report(w);
+    adw_combo_row_set_selected(report_combo(w, "Paper size"), 1);
+    adw_switch_row_set_active(ADW_SWITCH_ROW(control(w, ADW_TYPE_SWITCH_ROW, "Landscape")), TRUE);
+    adw_spin_row_set_value(ADW_SPIN_ROW(control(w, ADW_TYPE_SPIN_ROW, "Margins (mm)")), 35);
+    click(w, "_Export…");
+    gsize length;
+    g_autofree char *pdf = finish_report(w, dir, "whole.pdf", &length);
+    g_assert_true(g_str_has_prefix(pdf, "%PDF-"));
+    g_assert_cmpuint(length, >, 6);
+    g_assert_cmpmem(pdf + length - 6, 5, "%%EOF", 5);
+    g_assert_true(g_atomic_int_get(&letter_landscape));
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static GtkWidget *replace_button(GtkWindow *picker_window, const char *label)
+{
+    GListModel *windows = gtk_window_get_toplevels();
+    for (guint i = 0; i < g_list_model_get_n_items(windows); i++) {
+        g_autoptr(GtkWindow) prompt = g_list_model_get_item(windows, i);
+        if (gtk_window_get_transient_for(prompt) == picker_window && gtk_widget_get_mapped(GTK_WIDGET(prompt))) {
+            GtkWidget *text = find(GTK_WIDGET(prompt), GTK_TYPE_LABEL, label);
+            if (text)
+                return gtk_widget_get_ancestor(text, GTK_TYPE_BUTTON);
+        }
+    }
+    return NULL;
+}
+
+static void report_replace_pdf(void)
+{
+    if (!report_chooser_available())
+        return;
+    IocWindow *w = report_book();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-replace-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "report.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    const char old[] = "%PDF-1.7\nold\0report";
+    g_assert_true(g_file_set_contents_full(path, old, sizeof old, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
+    enum { CANCEL, REPLACE, CHANGED, APPEARED };
+    for (int action = CANCEL; action <= APPEARED; action++) {
+        if (action == APPEARED)
+            g_assert_cmpint(g_remove(path), ==, 0);
+        if (action == CHANGED || action == APPEARED)
+            g_atomic_pointer_set(&change_during_pdf, path);
+        open_report(w);
+        click(w, "_Export…");
+        g_autoptr(GtkWindow) p = submit_destination(w, file);
+        if (action != APPEARED) {
+            GtkWidget *response = NULL;
+            WAIT((response = replace_button(p, action == CANCEL ? "Cancel" : "Replace")));
+            g_assert_true(w->picker);
+            g_signal_emit_by_name(response, "clicked");
+            if (action == CANCEL) {
+                WAIT(!replace_button(p, "Cancel"));
+                gtk_window_close(p);
+            }
+        }
+        WAIT(!w->picker && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        g_autofree char *bytes = NULL;
+        gsize size;
+        g_assert_true(g_file_get_contents(path, &bytes, &size, NULL));
+        if (action == CANCEL) {
+            g_assert_cmpmem(bytes, size, old, sizeof old);
+        } else if (action == REPLACE) {
+            g_assert_cmpuint(size, >, sizeof old);
+            g_assert_cmpmem(bytes, 5, "%PDF-", 5);
+            g_assert_cmpmem(bytes + size - 6, 5, "%%EOF", 5);
+        } else {
+            g_assert_null(g_atomic_pointer_get(&change_during_pdf));
+            g_assert_cmpstr(bytes, ==, "External edit");
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void stale_report(void)
+{
+    if (!report_chooser_available())
+        return;
+    IocWindow *w = report_book();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-stale-report-XXXXXX", NULL);
+    g_autoptr(GFile) file = g_file_new_build_filename(dir, "stale.html", NULL);
+    const guint scopes[] = { 1, 2, 1, 0 };
+    for (guint i = 0; i < G_N_ELEMENTS(scopes); i++) {
+        adw_combo_row_set_selected(open_report(w), scopes[i]);
+        adw_combo_row_set_selected(report_combo(w, "Format"), 1);
+        click(w, "_Export…");
+        if (i == 0) {
+            /* Same count, bounding span, anchor and active cell. */
+            g_autoptr(GtkBitset) changed = gtk_bitset_copy(w->selection);
+            gtk_bitset_remove(changed, 2);
+            gtk_bitset_add(changed, 3);
+            ioc_editor_select_set(w, changed, 0, 4);
+        } else if (i == 1) {
+            g_assert_true(ioc_cell_set_source(ioc_notebook_cell(w->book, 5), "No heading", -1, NULL));
+        } else if (i == 2) {
+            /* Same indices, but a different cell at one of them. */
+            g_autoptr(GtkBitset) same = gtk_bitset_copy(w->selection);
+            g_assert_true(ioc_notebook_move(w->book, 2, 3));
+            ioc_editor_reorder(w, 2, 3);
+            ioc_editor_select_set(w, same, 0, 4);
+        } else {
+            IocNotebook *replacement = ioc_notebook_snapshot(w->book);
+            ioc_editor_reset(w, replacement);
+        }
+        choose_destination(w, file);
+        WAIT(!w->picker);
+        g_assert_null(g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        g_assert_false(g_file_query_exists(file, NULL));
+        g_assert_null(dialog(w));
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void cancel_on_ready(GAction *save, GParamSpec *spec, IocWindow *w)
+{
+    (void)spec;
+    if (!g_action_get_enabled(save))
+        return;
+    AdwToast *progress = g_object_get_data(G_OBJECT(w), "ioc-report-export");
+    g_assert_nonnull(progress);
+    g_assert_cmpstr(adw_toast_get_button_label(progress), ==, "Cancel");
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-html-no-code"));
+    g_signal_emit_by_name(progress, "button-clicked");
+}
+
+static void report_cancel(void)
+{
+    if (!report_chooser_available())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-cancel-report-XXXXXX", NULL);
+    g_autoptr(GFile) file = g_file_new_build_filename(dir, "result.html", NULL);
+    IocWindow *w = report_book();
+    /* Save becomes available again after capture but before worker dispatch. */
+    GAction *save = g_action_map_lookup_action(G_ACTION_MAP(w), "save");
+    gulong handler = g_signal_connect(save, "notify::enabled", G_CALLBACK(cancel_on_ready), w);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.export-html", NULL));
+    choose_destination(w, file);
+    WAIT(!w->picker && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+    g_signal_handler_disconnect(save, handler);
+    g_assert_false(g_file_query_exists(file, NULL));
+    WAIT(find(GTK_WIDGET(w->overlay), GTK_TYPE_LABEL, "Report export cancelled"));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.export-html", NULL));
+    choose_destination(w, file);
+    WAIT(!w->picker);
+    AdwToast *progress = g_object_get_data(G_OBJECT(w), "ioc-report-export");
+    g_assert_nonnull(progress);
+    /* Hold main-context delivery until rename, then cancel before propagation. */
+    gint64 deadline = g_get_monotonic_time() + 8 * G_TIME_SPAN_SECOND;
+    while (!g_file_query_exists(file, NULL) && g_get_monotonic_time() < deadline)
+        g_usleep(500);
+    g_assert_true(g_file_query_exists(file, NULL));
+    g_signal_emit_by_name(progress, "button-clicked");
+    WAIT(find(GTK_WIDGET(w->overlay), GTK_TYPE_LABEL, "HTML report exported"));
+    g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+    g_assert_null(dialog(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_true(g_file_delete(file, NULL, NULL));
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
@@ -569,20 +1630,41 @@ static void stale_picker(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_setenv("GTK_A11Y", "test", TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
     g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/presentation/reader", reader);
+    g_test_add_func("/presentation/reader-find", reader_find);
+    g_test_add_func("/presentation/reader-formats", reader_formats);
+    g_test_add_func("/presentation/reader-wave", reader_wave);
+    g_test_add_func("/presentation/reader-limits", reader_limits);
+    g_test_add_func("/presentation/saved-error", saved_error);
+    g_test_add_func("/presentation/committed-error", committed_error);
+    g_test_add_func("/presentation/error-targets", error_targets);
     g_test_add_func("/presentation/switching", switching);
+    g_test_add_func("/presentation/tables", tables);
+    g_test_add_func("/presentation/producers", producers);
+    g_test_add_func("/presentation/html", html);
+    g_test_add_func("/presentation/html-fallback", html_fallback);
+    g_test_add_func("/presentation/html-styles", html_styles);
+    g_test_add_func("/presentation/html-replacement", html_replacement);
+    g_test_add_func("/presentation/snapshot", snapshot);
+    g_test_add_func("/presentation/table-size", table_size);
     g_test_add_func("/presentation/large-bundle", large_bundle);
     g_test_add_func("/presentation/plot", plot);
     g_test_add_func("/presentation/replacements", replacements);
     g_test_add_func("/presentation/limits", limits);
     g_test_add_func("/presentation/images", images);
     g_test_add_func("/presentation/save-picker", save_picker);
+    g_test_add_func("/presentation/report-dialog", report_dialog);
     g_test_add_func("/presentation/report-picker", report_picker);
+    g_test_add_func("/presentation/report-scopes", report_scopes);
+    g_test_add_func("/presentation/report-replace-pdf", report_replace_pdf);
+    g_test_add_func("/presentation/stale-report", stale_report);
+    g_test_add_func("/presentation/report-cancel", report_cancel);
     g_test_add_func("/presentation/create-only", create_only);
     g_test_add_func("/presentation/stale-picker", stale_picker);
     return g_test_run();

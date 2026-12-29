@@ -1,4 +1,5 @@
 #include "window.h"
+#include "navigation.h"
 #include "outline.h"
 
 #include <string.h>
@@ -18,6 +19,7 @@ typedef struct {
      * any live handles. Otherwise exchange just the affected cells. */
     guint from, to;
     guint first, live;
+    gboolean edit_on_redo;
     const guint *indices; /* Borrows before.indices for Cut/Delete only. */
     IocCells *swap;
     GPtrArray *sources; /* Local result provenance, never serialized. */
@@ -209,13 +211,20 @@ void ioc_structure_update(IocWindow *self, gboolean ready)
     ioc_window_enable(self, "redo-cells", change && can_replay(self, &self->structure->redo));
 }
 
+static void select_all(IocWindow *self, guint last)
+{
+    ioc_editor_select_range(self, 0, last);
+}
+
 static void navigate(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
     (void)parameter;
     IocWindow *self = data;
     const char *name = g_action_get_name(G_ACTION(action));
     if (g_str_equal(name, "select-cells")) {
-        ioc_editor_select_range(self, 0, ioc_notebook_count(self->book) - 1);
+        guint count = ioc_notebook_count(self->book);
+        if (count && !ioc_editor_defer_jump(self, count - 1, select_all))
+            select_all(self, count - 1);
     } else if (g_str_has_prefix(name, "extend-")) {
         guint next = g_str_equal(name, "extend-up") ? self->selected - 1 : self->selected + 1;
         ioc_editor_select_range(self, self->anchor, next);
@@ -270,6 +279,7 @@ static void insert_cell(GSimpleAction *action, GVariant *parameter, gpointer dat
     change->after = range_selection(at, 1);
     change->first = at;
     change->live = 1;
+    change->edit_on_redo = TRUE;
     ioc_editor_splice(self, at, 0, 1, TRUE);
     record(self, change);
 }
@@ -299,11 +309,21 @@ static void spliced(guint first, guint remove, guint insert, gpointer data)
     /* Runs are removed from the right. Keep provenance in document order,
      * without retaining GTK widgets or transient display associations. */
     splice->remaining -= remove;
+    /* Only equal-length conversions can have gaps. Mirror each changed
+     * run without detaching the intervening editors or their live results. */
+    guint start = 0;
     for (guint i = 0; i < remove; i++) {
+        if (ioc_cells_keeps(change->swap, i)) {
+            if (i > start)
+                ioc_editor_splice(splice->self, first + start, i - start, i - start, splice->edit);
+            start = i + 1;
+            continue;
+        }
         GtkWidget *card = g_ptr_array_index(splice->self->rows, first + i);
         keep_source(change, splice->remaining + i, g_object_steal_data(G_OBJECT(card), "output-source"));
     }
-    ioc_editor_splice(splice->self, first, remove, insert, splice->edit);
+    if (start < remove || start < insert)
+        ioc_editor_splice(splice->self, first + start, remove - start, insert - start, splice->edit);
 }
 
 static gboolean exchange(IocWindow *self, Change *change, gboolean edit)
@@ -370,7 +390,7 @@ static void replay(IocWindow *self, gboolean redo)
     if (change->from != change->to) {
         if (!reorder(self, redo ? change->from : change->to, redo ? change->to : change->from))
             return;
-    } else if (!exchange(self, change, FALSE)) {
+    } else if (!exchange(self, change, redo && change->edit_on_redo)) {
         return;
     }
     Selection target = redo ? change->after : change->before;
@@ -458,7 +478,8 @@ static void history(GSimpleAction *action, GVariant *parameter, gpointer data)
         return;
     Change *change = g_queue_peek_head(stack);
     for (guint i = 0; i < change->live; i++) {
-        if (ioc_cell_revision(ioc_notebook_cell(self->book, change_index(change, i))) > change->revision) {
+        if (!ioc_cells_keeps(change->swap, i) &&
+            ioc_cell_revision(ioc_notebook_cell(self->book, change_index(change, i))) > change->revision) {
             ask(self, NULL, redo ? "redo" : "undo",
                 redo ? "Redo Cell Operation?" : "Undo Cell Operation?",
                 "This will remove newer edits or results from the notebook. They will only be kept in cell history.",
@@ -513,16 +534,7 @@ static void transform(GSimpleAction *action, GVariant *parameter, gpointer data)
         return;
     }
     Change *change = change_new(self, first, n, incoming);
-    if (g_str_equal(op, "code")) {
-        /* Conversion rebuilds even existing code cells. Their results survive
-         * on both sides of the exchange, but the JSON carries no provenance. */
-        for (guint i = first; i < end; i++) {
-            if (!ioc_cell_output_count(ioc_notebook_cell(self->book, i)))
-                continue;
-            GtkWidget *card = g_ptr_array_index(self->rows, i);
-            keep_source(change, i - first, g_strdup(g_object_get_data(G_OBJECT(card), "output-source")));
-        }
-    }
+
     if (discard)
         ask(self, change, "transform", "Clear Results and Change Cells?",
             "Outputs and execution counts of the changed code cells will be removed.", "_Clear and Change");

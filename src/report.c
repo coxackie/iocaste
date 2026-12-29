@@ -1,22 +1,19 @@
 #include "report.h"
 #include "output.h"
+#include "pdf.h"
+#include "report-markdown.h"
+#include "report-static.h"
 #include "tex.h"
-
-#include <glycin.h>
-#include <md4c.h>
+#include <errno.h>
 #include <string.h>
 
 #define MAX_HTML (64 * 1024 * 1024)
-#define MAX_MARKDOWN (1024 * 1024)
-#define MAX_ENCODED (16 * 1024 * 1024)
-#define MAX_PIXELS (8 * 1024 * 1024)
-#define MAX_SIDE 8192u
 
 typedef struct {
     GString *html;
-    guint images, formulas;
-    gsize pixels_left, png_left;
-    gint64 deadline;
+    IocPdf *pdf;
+    IocReportMedia media;
+    gsize png_left;
 } Report;
 
 /* Only this stylesheet is authorized by the CSP. No notebook value enters
@@ -28,7 +25,7 @@ static const char style[] =
     "font:1.05rem/1.65 system-ui,sans-serif;overflow-wrap:anywhere}"
     "header,footer,.label,.notice{color:var(--dim);font-size:.86rem}header{border-bottom:1px solid var(--line);padding-bottom:1rem}"
     "header strong{display:block;font-size:1.3rem;color:var(--ink)}footer{border-top:1px solid var(--line);padding-top:1rem}"
-    "section{margin:1.8rem 0}h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.4em 0 .5em;break-after:avoid}"
+    "section{margin:1.8rem 0}section>.notice{display:block}h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.4em 0 .5em;break-after:avoid}"
     "h1{font-size:2rem}h2{font-size:1.55rem}h3{font-size:1.25rem}p{margin:.85em 0}"
     "hr{border:0;border-top:1px solid var(--line)}blockquote{margin:1rem 0;border-left:3px solid var(--accent);padding-left:1rem}"
     "pre,code,samp,.label{font-family:ui-monospace,monospace}code{background:var(--panel);padding:.1em .25em;border-radius:.25em}"
@@ -37,6 +34,7 @@ static const char style[] =
     ".output{border-left:3px solid var(--line);border-radius:0;background:none;padding-block:.35rem}"
     ".table{overflow:auto}table{border-collapse:collapse;font-variant-numeric:tabular-nums;text-align:left}"
     "th,td{border-bottom:1px solid var(--line);padding:.35em .8em}th,tr:nth-child(even){background:var(--panel)}"
+    ".resource caption{text-align:left;caption-side:bottom}.resource th,.resource td{white-space:break-spaces}"
     ".right{text-align:right}.center{text-align:center}img{max-width:100%;height:auto;vertical-align:middle;break-inside:avoid}"
     ".plot{background:white}.display,.plot{display:block;margin:1em auto;text-align:center}.display{white-space:pre-wrap}"
     ".c31{color:var(--red)}.c32{color:var(--green)}.c33{color:var(--gold)}.c34{color:var(--accent)}.c35{color:var(--purple)}.c36{color:var(--teal)}"
@@ -62,7 +60,7 @@ static void escape(GString *html, const char *text, gsize len)
     }
 }
 
-static void begin_report(GString *html, const IocNotebook *book, gboolean include_code)
+static void begin_report(GString *html, const IocReportOptions *options, const char *name, guint count)
 {
     g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
     g_checksum_update(checksum, (const guchar *)style, sizeof style - 1);
@@ -74,34 +72,17 @@ static void begin_report(GString *html, const IocNotebook *book, gboolean includ
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; "
         "form-action 'none'; script-src 'none'; img-src data:; style-src 'sha256-%s'\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>", hash);
-    const char *path = ioc_notebook_path(book);
-    g_autofree char *name = path ? g_filename_display_basename(path) : g_strdup("Untitled Notebook");
     escape(html, name, strlen(name));
     g_string_append_printf(html, " · Iocaste</title><style>%s</style></head>\n<body><header><strong>", style);
     escape(html, name, strlen(name));
-    guint count = ioc_notebook_count(book);
-    g_string_append_printf(html, "</strong>Iocaste · %u %s · Code inputs %s</header>\n<main>\n", count,
-                           count == 1 ? "cell" : "cells", include_code ? "included" : "omitted");
-}
-
-/* Accept nbformat's two multiline spellings, but never a partial value. */
-static GString *payload(yyjson_val *value, gsize limit)
-{
-    if (yyjson_is_str(value)) {
-        gsize len = yyjson_get_len(value);
-        return len && len <= limit ? g_string_new_len(yyjson_get_str(value), len) : NULL;
+    g_string_append(html, "</strong>");
+    if (options->author && *options->author) {
+        escape(html, options->author, strlen(options->author));
+        g_string_append(html, "<br>");
     }
-    if (!yyjson_is_arr(value) || yyjson_arr_size(value) > 65536)
-        return NULL;
-    g_autoptr(GString) text = g_string_new(NULL);
-    size_t i, n;
-    yyjson_val *part;
-    yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit - text->len)
-            return NULL;
-        g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
-    }
-    return text->len ? g_steal_pointer(&text) : NULL;
+    const char *mode = options->content == IOC_REPORT_RESULTS ? "Results only" :
+                       options->content == IOC_REPORT_ALL ? "Code inputs included" : "Code inputs omitted";
+    g_string_append_printf(html, "Iocaste · %u %s · %s</header>\n<main>\n", count, count == 1 ? "cell" : "cells", mode);
 }
 
 static gboolean embed(Report *r, GdkTexture *texture, guint width, const char *classes,
@@ -121,145 +102,60 @@ static gboolean embed(Report *r, GdkTexture *texture, guint width, const char *c
     return TRUE;
 }
 
+static gboolean active(Report *r)
+{
+    return r->pdf ? ioc_pdf_ok(r->pdf) : r->html->len <= MAX_HTML && !g_cancellable_is_cancelled(r->media.cancel);
+}
+
+static void notice(Report *r, const char *text)
+{
+    if (!text)
+        return;
+    if (r->pdf) {
+        ioc_pdf_text(r->pdf, text, IOC_PDF_NOTE, 0, 0, NULL);
+    } else {
+        g_string_append(r->html, "<span class=\"notice\">");
+        escape(r->html, text, strlen(text));
+        g_string_append(r->html, "</span>");
+    }
+}
+
+static gboolean raster(Report *r, yyjson_val *data, const char *alt, const char *label)
+{
+    IocFigure figure;
+    if ((!r->pdf && !r->png_left) || !ioc_report_image(&r->media, data, r->pdf ? r->pdf->width : 0, &figure))
+        return FALSE;
+    g_autoptr(GdkTexture) texture = figure.texture;
+    const char *note = ioc_report_static_note(data, TRUE, figure.animation);
+    if (r->pdf) {
+        ioc_pdf_figure(r->pdf, &figure, label, note);
+        return TRUE;
+    }
+    if (!*alt || strlen(alt) > 4096)
+        alt = "Notebook image";
+    if (!embed(r, texture, figure.width, "plot", alt, strlen(alt)))
+        return FALSE;
+    notice(r, note);
+    return TRUE;
+}
+
 static gboolean formula(Report *r, const GString *tex, gboolean display)
 {
-    if (tex->len > IOC_TEX_LIMIT || !r->png_left || !r->pixels_left || r->formulas >= 128 ||
-        g_get_monotonic_time() >= r->deadline)
+    IocFigure figure;
+    if ((!r->pdf && !r->png_left) || !ioc_report_math(&r->media, tex, display, r->pdf ? r->pdf->width : 0, &figure))
         return FALSE;
-    r->formulas++;
-    IocTexSize size;
-    g_autoptr(GBytes) pixels = ioc_tex_render(tex, display, display ? 20 : 17, &size, NULL);
-    if (!pixels || g_bytes_get_size(pixels) / 4 > r->pixels_left)
-        return FALSE;
-    r->pixels_left -= g_bytes_get_size(pixels) / 4;
-    guint w = size.width * IOC_TEX_SCALE, h = size.height * IOC_TEX_SCALE;
-    g_autoptr(GdkTexture) texture = gdk_memory_texture_new(w, h, GDK_MEMORY_DEFAULT, pixels, w * 4);
-    return embed(r, texture, size.width, display ? "math display" : "math", tex->str, tex->len);
-}
-
-static gboolean timed_out(gpointer data)
-{
-    g_cancellable_cancel(data);
-    return G_SOURCE_REMOVE;
-}
-
-static void ready(GObject *source, GAsyncResult *result, gpointer data)
-{
-    (void)source;
-    GAsyncResult **slot = data;
-    *slot = g_object_ref(result);
-}
-
-/* Glycin's synchronous calls have no cancellable. Drive only this worker's
- * two requests, never the GTK context. A timeout still drains the callback. */
-static GdkTexture *decode(Report *r, GBytes *bytes, const char *mime)
-{
-    g_autoptr(GMainContext) context = g_main_context_new();
-    g_autoptr(GMainContextPusher) push = g_main_context_pusher_new(context);
-    g_autoptr(GCancellable) cancel = g_cancellable_new();
-    g_autoptr(GSource) timeout = g_timeout_source_new(5000);
-    g_source_set_callback(timeout, timed_out, g_object_ref(cancel), g_object_unref);
-    g_source_attach(timeout, context);
-    g_autoptr(GlyLoader) loader = gly_loader_new_for_bytes(bytes);
-    gly_loader_set_sandbox_selector(loader, GLY_SANDBOX_SELECTOR_BWRAP);
-    gly_loader_set_accepted_memory_formats(loader, GLY_MEMORY_SELECTION_R8G8B8A8);
-    g_autoptr(GAsyncResult) loaded = NULL;
-    gly_loader_load_async(loader, cancel, ready, &loaded);
-    while (!loaded)
-        g_main_context_iteration(context, TRUE);
-    g_autoptr(GlyImage) image = gly_loader_load_finish(loader, loaded, NULL);
-    if (!image || g_cancellable_is_cancelled(cancel))
-        return NULL;
-    const char *detected = gly_image_get_mime_type(image);
-    if (g_strcmp0(mime, detected) && !(g_str_equal(mime, "image/png") && !g_strcmp0(detected, "image/apng")))
-        return NULL;
-    guint w = gly_image_get_width(image), h = gly_image_get_height(image);
-    if (!w || !h || w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS || w * h > r->pixels_left)
-        return NULL;
-    r->pixels_left -= w * h;
-    g_autoptr(GAsyncResult) decoded = NULL;
-    gly_image_next_frame_async(image, cancel, ready, &decoded);
-    while (!decoded)
-        g_main_context_iteration(context, TRUE);
-    g_autoptr(GlyFrame) frame = gly_image_next_frame_finish(image, decoded, NULL);
-    if (!frame || g_cancellable_is_cancelled(cancel) || gly_frame_get_width(frame) != w ||
-        gly_frame_get_height(frame) != h || gly_frame_get_memory_format(frame) != GLY_MEMORY_R8G8B8A8)
-        return NULL;
-    guint stride = gly_frame_get_stride(frame);
-    GBytes *pixels = gly_frame_get_buf_bytes(frame);
-    if (!pixels || stride < w * 4 || (guint64)stride * h > MAX_PIXELS * 4 ||
-        g_bytes_get_size(pixels) < (guint64)stride * h)
-        return NULL;
-    /* Drop profiles, ancillary chunks and animation. Only fresh PNGs from
-     * bounded, sandbox-decoded pixels ever reach a browser. */
-    return gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, pixels, stride);
-}
-
-static GBytes *image_bytes(yyjson_val *value, const char *mime)
-{
-    g_autoptr(GString) text = payload(value, MAX_ENCODED);
-    if (!text || memchr(text->str, 0, text->len))
-        return NULL;
-    /* Unlike raster alternatives, nbformat stores SVG as XML text. */
-    if (g_str_equal(mime, "image/svg+xml")) {
-        const char *s = text->str;
-        if (g_str_has_prefix(s, "\xef\xbb\xbf"))
-            s += 3;
-        if (s[strspn(s, " \t\r\n")] != '<')
-            return NULL;
-        return g_string_free_to_bytes(g_steal_pointer(&text));
-    }
-    gsize n = 0;
-    for (gsize j = 0; j < text->len; j++)
-        if (!g_ascii_isspace(text->str[j]))
-            text->str[n++] = text->str[j];
-    if (!n || n % 4)
-        return NULL;
-    text->str[n] = 0;
-    gsize len;
-    g_autofree guchar *raw = g_base64_decode(text->str, &len);
-    if (len < 8)
-        return NULL;
-    /* GLib ignores non-alphabet characters. Require canonical padding
-     * and a matching raster signature before even invoking the loader. */
-    gboolean png = g_str_equal(mime, "image/png") && !memcmp(raw, "\x89PNG\r\n\x1a\n", 8);
-    gboolean gif = g_str_equal(mime, "image/gif") && (!memcmp(raw, "GIF87a", 6) || !memcmp(raw, "GIF89a", 6));
-    gboolean jpeg = g_str_equal(mime, "image/jpeg") && !memcmp(raw, "\xff\xd8\xff", 3);
-    if (!png && !gif && !jpeg)
-        return NULL;
-    g_autofree char *canonical = g_base64_encode(raw, len);
-    if (!g_str_equal(canonical, text->str))
-        return NULL;
-    return g_bytes_new_take(g_steal_pointer(&raw), len);
-}
-
-static gboolean raster(Report *r, yyjson_val *data, const char *alt)
-{
-    static const char *const types[] = { "image/png", "image/apng", "image/gif", "image/jpeg", "image/svg+xml" };
-    for (guint i = 0; i < G_N_ELEMENTS(types); i++) {
-        if (!data || !r->png_left || !r->pixels_left || r->images >= 128 || g_get_monotonic_time() >= r->deadline)
-            return FALSE;
-        yyjson_val *value = yyjson_obj_get(data, types[i]);
-        if (!value)
-            continue;
-        r->images++;
-        const char *mime = g_str_equal(types[i], "image/apng") ? "image/png" : types[i];
-        g_autoptr(GBytes) bytes = image_bytes(value, mime);
-        if (!bytes)
-            continue;
-        g_autoptr(GdkTexture) texture = decode(r, bytes, mime);
-        if (!alt || !*alt || strlen(alt) > 4096)
-            alt = "Notebook image";
-        if (texture && embed(r, texture, gdk_texture_get_width(texture), "plot", alt, strlen(alt)))
-            return TRUE;
-    }
-    return FALSE;
+    g_autoptr(GdkTexture) texture = figure.texture;
+    if (!r->pdf)
+        return embed(r, texture, figure.width, display ? "math display" : "math", tex->str, tex->len);
+    ioc_pdf_figure(r->pdf, &figure, NULL, NULL);
+    return TRUE;
 }
 
 typedef struct {
     Report *report;
     yyjson_val *attachments, *candidate;
     GString *content;
+    IocReportRow row;
     guint depth, capture, events, references;
 } Markdown;
 
@@ -279,8 +175,9 @@ static int enter_block(MD_BLOCKTYPE kind, void *detail, void *data)
 {
     Markdown *md = data;
     GString *html = md->report->html;
-    if (++md->depth > 64 || ++md->events > 65536 || html->len > MAX_HTML)
+    if (++md->depth > MAX_DEPTH || ++md->events > MAX_EVENTS || !active(md->report))
         return 1;
+    ioc_report_row_enter(&md->row, kind);
     if (kind == MD_BLOCK_H) {
         g_string_append_printf(html, "<h%u>", ((MD_BLOCK_H_DETAIL *)detail)->level);
     } else if (kind == MD_BLOCK_OL) {
@@ -304,6 +201,8 @@ static int leave_block(MD_BLOCKTYPE kind, void *detail, void *data)
 {
     Markdown *md = data;
     md->depth--;
+    if (kind == MD_BLOCK_TR && !ioc_report_row_complete(&md->row))
+        return 1;
     if (kind == MD_BLOCK_H)
         g_string_append_printf(md->report->html, "</h%u>", ((MD_BLOCK_H_DETAIL *)detail)->level);
     else
@@ -313,16 +212,7 @@ static int leave_block(MD_BLOCKTYPE kind, void *detail, void *data)
 
 static yyjson_val *attachment(Markdown *md, MD_ATTRIBUTE src)
 {
-    static const char prefix[] = "attachment:";
-    if (!md->attachments || src.size < sizeof prefix || src.size > 4096 ||
-        memcmp(src.text, prefix, sizeof prefix - 1) || memchr(src.text, 0, src.size) || ++md->references > 128)
-        return NULL;
-    g_autofree char *name = g_strndup(src.text + sizeof prefix - 1, src.size - (sizeof prefix - 1));
-    yyjson_val *bundle = yyjson_obj_get(md->attachments, name);
-    if (bundle)
-        return bundle;
-    g_autofree char *decoded = g_uri_unescape_string(name, NULL);
-    return decoded ? yyjson_obj_get(md->attachments, decoded) : NULL;
+    return ++md->references <= 128 ? ioc_report_attachment(md->attachments, src.text, src.size) : NULL;
 }
 
 static const Tag spans[] = {
@@ -334,8 +224,12 @@ static const Tag spans[] = {
 static int enter_span(MD_SPANTYPE kind, void *detail, void *data)
 {
     Markdown *md = data;
-    if (++md->depth > 64 || ++md->events > 65536 || md->report->html->len > MAX_HTML)
+    if (++md->depth > MAX_DEPTH || ++md->events > MAX_EVENTS || !active(md->report))
         return 1;
+    if (kind == MD_SPAN_IMG || kind == MD_SPAN_A) {
+        MD_ATTRIBUTE dest = kind == MD_SPAN_IMG ? ((MD_SPAN_IMG_DETAIL *)detail)->src : ((MD_SPAN_A_DETAIL *)detail)->href;
+        ioc_report_row_mark(&md->row, dest.text, dest.size, TRUE);
+    }
     if (md->capture)
         return 0;
     if (kind == MD_SPAN_IMG || kind == MD_SPAN_LATEXMATH || kind == MD_SPAN_LATEXMATH_DISPLAY) {
@@ -364,7 +258,7 @@ static int leave_span(MD_SPANTYPE kind, void *detail, void *data)
         md->capture = 0;
         GString *text = md->content;
         if (kind == MD_SPAN_IMG) {
-            if (!raster(md->report, md->candidate, text->str)) {
+            if (!raster(md->report, md->candidate, text->str, NULL)) {
                 g_string_append(html, "<span class=\"notice\">[Image omitted");
                 if (text->len) {
                     g_string_append(html, ": ");
@@ -390,8 +284,9 @@ static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *dat
 {
     Markdown *md = data;
     GString *html = md->report->html;
-    if (++md->events > 65536 || html->len > MAX_HTML)
+    if (++md->events > MAX_EVENTS || !active(md->report))
         return 1;
+    ioc_report_row_mark(&md->row, text, len, FALSE);
     if (kind == MD_TEXT_NULLCHAR) {
         text = "␀";
         len = strlen(text);
@@ -413,15 +308,21 @@ static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *dat
 
 static void markdown(Report *r, const GString *source, yyjson_val *attachments)
 {
+    if (r->pdf) {
+        ioc_pdf_markdown(r->pdf, source, attachments);
+        return;
+    }
     static const MD_PARSER parser = {
-        .flags = MD_FLAG_NOHTML | MD_FLAG_TABLES | MD_FLAG_TASKLISTS | MD_FLAG_STRIKETHROUGH | MD_FLAG_LATEXMATHSPANS,
+        .flags = REPORT_MARKDOWN_FLAGS,
         .enter_block = enter_block, .leave_block = leave_block,
         .enter_span = enter_span, .leave_span = leave_span, .text = text_event,
     };
     g_autoptr(GString) content = g_string_new(NULL);
-    Markdown md = { .report = r, .attachments = attachments, .content = content };
+    Markdown md = { .report = r, .attachments = attachments, .content = content, .row.source = source };
     gsize start = r->html->len;
     if (source->len > MAX_MARKDOWN || md_parse(source->str, source->len, &parser, &md)) {
+        if (g_cancellable_is_cancelled(r->media.cancel))
+            return;
         g_string_truncate(r->html, start);
         g_string_append(r->html, "<p class=\"notice\">Markdown shown as text</p><pre><code>");
         escape(r->html, source->str, source->len);
@@ -429,26 +330,108 @@ static void markdown(Report *r, const GString *source, yyjson_val *attachments)
     }
 }
 
-static void literal(GString *html, const IocBlock *block)
+/* HTML normalizes literal CR and CRLF to LF before parsing character references. */
+static void escape_cell(GString *html, const char *text)
+{
+    while (*text && html->len <= MAX_HTML) {
+        gsize len = strcspn(text, "\r");
+        escape(html, text, len);
+        if (!text[len])
+            break;
+        g_string_append(html, "&#13;");
+        text += len + 1;
+    }
+}
+
+static gboolean resource_table(Report *r, const IocBlock *block)
+{
+    yyjson_val *data = ioc_table_data(block->record);
+    /* Never substitute a partial or rounded table for a missing text or JSON value. */
+    if (yyjson_obj_get(data, "application/json") ||
+        (block->truncated && (yyjson_obj_get(data, "text/plain") || yyjson_obj_get(data, "text/csv") ||
+                              yyjson_obj_get(data, "text/markdown") || yyjson_obj_get(data, "text/latex"))))
+        return FALSE;
+    g_autoptr(IocTable) table = ioc_table_parse(data, IOC_TABLE_RESOURCE);
+    if (!table)
+        return FALSE;
+    if (r->pdf) {
+        ioc_pdf_table(r->pdf, table);
+        return TRUE;
+    }
+    GString *html = r->html;
+    g_string_append_printf(html, "<div class=\"table resource\" role=\"region\" aria-label=\"Data Resource\" tabindex=\"0\">"
+        "<table><caption class=\"notice\">%u %s supplied · Data may be partial or rounded</caption><thead><tr>",
+        table->rows, table->rows == 1 ? "row" : "rows");
+    for (guint col = 0; col < table->columns; col++) {
+        g_string_append(html, "<th scope=\"col\">");
+        escape(html, table->titles[col], strlen(table->titles[col]));
+        g_string_append(html, "</th>");
+    }
+    g_string_append(html, "</tr></thead><tbody>");
+    for (guint row = 0; row < table->rows && active(r); row++) {
+        g_string_append(html, "<tr>");
+        for (guint col = 0; col < table->columns; col++) {
+            const IocTableCell *cell = ioc_table_cell(table, row, col);
+            if (cell->type == IOC_TABLE_NULL) {
+                g_string_append(html, "<td aria-label=\"Null value\"><em>Null</em></td>");
+            } else {
+                g_string_append(html, "<td>");
+                escape_cell(html, cell->text);
+                g_string_append(html, "</td>");
+            }
+        }
+        g_string_append(html, "</tr>");
+    }
+    g_string_append(html, "</tbody></table></div>");
+    return TRUE;
+}
+
+static void span_attr(PangoAttrList *attrs, const IocSpan *span, PangoAttribute *attr)
+{
+    attr->start_index = span->start;
+    attr->end_index = span->end;
+    pango_attr_list_insert(attrs, attr);
+}
+
+static void pdf_literal(IocPdf *pdf, const IocBlock *block)
+{
+    static const guint colors[] = { 0xb1252c, 0x167244, 0x905500, 0x175da8, 0x833da1, 0x006970 };
+    g_autoptr(PangoAttrList) attrs = pango_attr_list_new();
+    for (guint i = 0; block->spans && i < block->spans->len; i++) {
+        const IocSpan *span = &g_array_index(block->spans, IocSpan, i);
+        if (span->bold)
+            span_attr(attrs, span, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+        if (span->foreground >= 31 && span->foreground <= 36) {
+            guint rgb = colors[span->foreground - 31];
+            span_attr(attrs, span, pango_attr_foreground_new((rgb >> 16) * 257, (rgb >> 8 & 255) * 257, (rgb & 255) * 257));
+        }
+    }
+    ioc_pdf_text(pdf, block->text, IOC_PDF_OUTPUT, 0, 0, attrs);
+}
+
+static void literal(Report *r, const IocBlock *block)
 {
     if (!*block->text) {
-        g_string_append(html, "<p class=\"notice\">[No static representation");
+        g_autoptr(GString) message = g_string_new("[No static representation");
         size_t i, n;
         yyjson_val *key, *value;
         yyjson_obj_foreach(block->data, i, n, key, value) {
             if (i == 5) {
-                g_string_append(html, ", …");
+                g_string_append(message, ", …");
                 break;
             }
-            g_string_append(html, i ? ", " : ": ");
-            if (yyjson_get_len(key) <= 128)
-                escape(html, yyjson_get_str(key), yyjson_get_len(key));
-            else
-                g_string_append_c(html, '?');
+            g_string_append(message, i ? ", " : ": ");
+            const char *type = yyjson_get_str(key);
+            g_string_append(message, yyjson_get_len(key) <= 128 && !memchr(type, 0, yyjson_get_len(key)) ? type : "?");
         }
-        g_string_append(html, "]</p>");
+        notice(r, g_string_append_c(message, ']')->str);
         return;
     }
+    if (r->pdf) {
+        pdf_literal(r->pdf, block);
+        return;
+    }
+    GString *html = r->html;
     g_string_append(html, "<pre class=\"output\"><samp>");
     guint pos = 0;
     for (guint i = 0; block->spans && i < block->spans->len; i++) {
@@ -467,97 +450,200 @@ static void literal(GString *html, const IocBlock *block)
     g_string_append(html, "</samp></pre>");
 }
 
-static void output(Report *r, const IocBlock *block)
+static void output(Report *r, const IocBlock *block, const char *label)
 {
     yyjson_val *data = block->data;
-    if (raster(r, data, block->text))
+    if (raster(r, data, block->text, label))
         return;
-    g_autoptr(GString) tex = payload(yyjson_obj_get(data, "text/latex"), IOC_TEX_LIMIT);
+    if (label)
+        ioc_pdf_text(r->pdf, label, IOC_PDF_LABEL, 0, 0, NULL);
+    notice(r, ioc_report_static_note(data, FALSE, FALSE));
+    g_autoptr(GString) tex = ioc_report_payload(yyjson_obj_get(data, "text/latex"), IOC_TEX_LIMIT);
     if (tex && formula(r, tex, TRUE))
         return;
-    /* Never interpret a selected plain/JSON fallback or a truncated prefix
-     * as Markdown just because the bundle also advertises Markdown. */
-    if (!tex && !yyjson_obj_get(data, "text/html") && !yyjson_obj_get(data, "application/json")) {
-        g_autoptr(GString) md = payload(yyjson_obj_get(data, "text/markdown"), strlen(block->text));
-        if (md && md->len == strlen(block->text) && !memcmp(md->str, block->text, md->len)) {
+    /* Never reinterpret a selected plain/JSON alternative or a truncated
+     * prefix as Markdown just because the bundle also advertises Markdown. */
+    if (!tex && !block->truncated && !yyjson_obj_get(data, "text/html") && !yyjson_obj_get(data, "application/json")) {
+        gsize len = strlen(block->text);
+        g_autoptr(GString) md = ioc_report_payload(yyjson_obj_get(data, "text/markdown"), len);
+        if (md && md->len == len && !memcmp(md->str, block->text, len)) {
             markdown(r, md, NULL);
             return;
         }
     }
     if (tex && !memchr(tex->str, 0, tex->len) && !g_str_equal(tex->str, block->text)) {
-        g_string_append(r->html, "<code class=\"display\">");
-        escape(r->html, tex->str, tex->len);
-        g_string_append(r->html, "</code>");
+        if (r->pdf) {
+            ioc_pdf_text(r->pdf, tex->str, IOC_PDF_CODE, 0, 0, NULL);
+        } else {
+            g_string_append(r->html, "<code class=\"display\">");
+            escape(r->html, tex->str, tex->len);
+            g_string_append(r->html, "</code>");
+        }
+        if (!*block->text)
+            return;
+    } else if (!*block->text && resource_table(r, block)) {
+        return;
     }
-    literal(r->html, block);
+    literal(r, block);
 }
 
-static void cell_report(Report *r, const IocCell *cell, guint number, gboolean include_code)
+static void code(Report *r, const GString *source)
+{
+    if (r->pdf) {
+        ioc_pdf_source(r->pdf, source);
+    } else {
+        g_string_append(r->html, "<pre><code>");
+        escape(r->html, source->str, source->len);
+        g_string_append(r->html, "</code></pre>");
+    }
+}
+
+static gboolean cell_report(Report *r, const IocCell *cell, guint number, IocReportContent content)
 {
     const char *kind = ioc_cell_kind(cell);
-    gboolean code = g_str_equal(kind, "code");
-    if (code && !include_code && !ioc_cell_output_count(cell))
-        return;
+    gboolean input = g_str_equal(kind, "code");
+    if (input ? content != IOC_REPORT_ALL && !ioc_cell_output_count(cell) : content == IOC_REPORT_RESULTS)
+        return FALSE;
     GString *html = r->html;
     const GString *source = ioc_cell_source(cell);
-    g_string_append(html, "<section>");
-    if (code) {
-        g_string_append_printf(html, "<div class=\"label\">Cell %u", number);
+    if (html)
+        g_string_append(html, "<section>");
+    if (input) {
+        g_autoptr(GString) label = g_string_new(NULL);
+        g_string_printf(label, "Cell %u", number);
         guint64 count;
         if (ioc_cell_execution_count(cell, &count))
-            g_string_append_printf(html, " · Execution %" G_GUINT64_FORMAT, count);
-        g_string_append(html, "</div>");
-        if (include_code) {
-            g_string_append(html, "<pre><code>");
-            escape(html, source->str, source->len);
-            g_string_append(html, "</code></pre>");
-        }
-        g_autoptr(GPtrArray) results = ioc_output_saved_blocks(ioc_cell_outputs(cell));
-        for (guint i = 0; i < results->len && html->len <= MAX_HTML; i++)
-            output(r, g_ptr_array_index(results, i));
+            g_string_append_printf(label, " · Execution %" G_GUINT64_FORMAT, count);
+        g_autoptr(GPtrArray) results = ioc_output_report_blocks(ioc_cell_outputs(cell));
+        gboolean with_source = content == IOC_REPORT_ALL && source->len;
+        const char *pending = NULL;
+        if (html)
+            g_string_append_printf(html, "<div class=\"label\">%s</div>", label->str);
+        else if (with_source || !results->len)
+            ioc_pdf_text(r->pdf, label->str, IOC_PDF_LABEL, 0, 0, NULL);
+        else
+            pending = label->str;
+        if (with_source)
+            code(r, source);
+        for (guint i = 0; i < results->len && active(r); i++)
+            output(r, g_ptr_array_index(results, i), i ? NULL : pending);
     } else if (g_str_equal(kind, "markdown")) {
         markdown(r, source, ioc_cell_attachments(cell));
     } else if (g_str_equal(kind, "raw")) {
-        g_string_append(html, "<pre><code>");
-        escape(html, source->str, source->len);
-        g_string_append(html, "</code></pre>");
+        code(r, source);
     } else {
-        g_string_append_printf(html, "<p class=\"notice\">[Unsupported cell %u]</p>", number);
+        g_autofree char *message = g_strdup_printf("[Unsupported cell %u]", number);
+        notice(r, message);
     }
-    g_string_append(html, "</section>\n");
+    if (html)
+        g_string_append(html, "</section>\n");
+    return TRUE;
 }
 
-char *ioc_report_html(const IocNotebook *snapshot, gboolean include_code, GError **error)
+static gboolean valid_options(const IocReportOptions *o, guint n)
 {
-    g_autoptr(GString) html = g_string_new(NULL);
-    Report r = { .html = html, .pixels_left = 64 * 1024 * 1024, .png_left = 32 * 1024 * 1024,
-                 .deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND };
-    begin_report(html, snapshot, include_code);
-    gsize start = html->len;
-    for (guint i = 0; i < ioc_notebook_count(snapshot) && html->len <= MAX_HTML; i++)
-        cell_report(&r, ioc_notebook_cell(snapshot, i), i + 1, include_code);
-    if (html->len == start)
-        g_string_append(html, "<p class=\"notice\">No visible cells in this report.</p>");
+    if (!o || (guint)o->format > IOC_REPORT_HTML || (guint)o->content > IOC_REPORT_RESULTS ||
+        (guint)o->paper > IOC_PAPER_LETTER || (o->margin_mm && (o->margin_mm < 10 || o->margin_mm > 35)) ||
+        (o->title && !g_utf8_validate(o->title, -1, NULL)) || (o->author && !g_utf8_validate(o->author, -1, NULL)) ||
+        (o->indices != NULL) != (o->count != 0) || o->count > n)
+        return FALSE;
+    for (guint i = 0; i < o->count; i++)
+        if (o->indices[i] >= n || (i && o->indices[i] <= o->indices[i - 1]))
+            return FALSE;
+    return TRUE;
+}
+
+GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *options,
+                          GCancellable *cancel, GError **error)
+{
+    if (g_cancellable_set_error_if_cancelled(cancel, error))
+        return NULL;
+    guint n = ioc_notebook_count(snapshot);
+    if (!valid_options(options, n)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid report options or cell selection.");
+        return NULL;
+    }
+    guint count = options->indices ? options->count : n;
+    const char *path = ioc_notebook_path(snapshot);
+    g_autofree char *base = path ? g_filename_display_basename(path) : NULL;
+    const char *title = options->title && *options->title ? options->title : base ? base : "Untitled Notebook";
+    Report r = { .png_left = 32 * 1024 * 1024 };
+    ioc_report_media_init(&r.media, cancel);
+    g_autoptr(GString) html = NULL;
+    g_autoptr(IocPdf) pdf = NULL;
+    if (options->format == IOC_REPORT_PDF) {
+        r.pdf = pdf = ioc_pdf_new(options, title, &r.media);
+    } else {
+        r.html = html = g_string_new(NULL);
+        begin_report(html, options, title, count);
+    }
+    gboolean visible = FALSE;
+    for (guint i = 0; i < count && active(&r); i++) {
+        guint index = options->indices ? options->indices[i] : i;
+        visible |= cell_report(&r, ioc_notebook_cell(snapshot, index), index + 1, options->content);
+    }
+    if (!visible && active(&r))
+        notice(&r, "No visible cells in this report.");
+    if (pdf)
+        return ioc_pdf_finish(pdf, error);
+    if (g_cancellable_set_error_if_cancelled(cancel, error))
+        return NULL;
     g_string_append(html, "</main>\n<footer>Static report · Committed outputs only. Long outputs may be shortened."
                           "</footer></body></html>\n");
     if (html->len > MAX_HTML) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "The HTML report exceeds the 64 MiB limit.");
         return NULL;
     }
-    return g_string_free(g_steal_pointer(&html), FALSE);
+    return g_string_free_to_bytes(g_steal_pointer(&html));
+}
+
+IocWriteResult ioc_report_publish(const IocNotebook *snapshot, GFile *destination,
+                                  const IocReportOptions *options, GCancellable *cancel, GError **error)
+{
+    g_autofree char *path = g_file_is_native(destination) ? g_file_get_path(destination) : NULL;
+    const char *suffix = path ? strrchr(path, '.') : NULL;
+    const char *ext = options && options->format == IOC_REPORT_PDF ? ".pdf" : ".html";
+    if (!suffix || g_ascii_strcasecmp(suffix, ext)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a local file ending in %s.", ext);
+        return IOC_WRITE_FAILED;
+    }
+    if (g_cancellable_set_error_if_cancelled(cancel, error))
+        return IOC_WRITE_FAILED;
+    /* Rendering can take seconds. Never turn a new file into a replacement
+     * or retry against a different entry that appeared during that time. */
+    struct stat target;
+    const struct stat *selected = NULL;
+    if (options && options->format == IOC_REPORT_PDF && options->replace_pdf) {
+        if (lstat(path, &target) == 0) {
+            const char *source = ioc_notebook_path(snapshot);
+            struct stat book;
+            if (source && stat(source, &book) == 0 && book.st_dev == target.st_dev && book.st_ino == target.st_ino) {
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a file other than the notebook.");
+                return IOC_WRITE_FAILED;
+            }
+            selected = &target;
+        } else if (errno != ENOENT) {
+            int code = errno;
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(code), "Checking %s: %s", path, g_strerror(code));
+            return IOC_WRITE_FAILED;
+        }
+    }
+    g_autoptr(GBytes) bytes = ioc_report_render(snapshot, options, cancel, error);
+    if (!bytes || g_cancellable_set_error_if_cancelled(cancel, error))
+        return IOC_WRITE_FAILED;
+    return ioc_write_bytes(path, bytes, selected, error);
+}
+
+char *ioc_report_html(const IocNotebook *snapshot, gboolean include_code, GError **error)
+{
+    IocReportOptions options = { .format = IOC_REPORT_HTML, .content = include_code ? IOC_REPORT_ALL : IOC_REPORT_NO_CODE };
+    g_autoptr(GBytes) bytes = ioc_report_render(snapshot, &options, NULL, error);
+    return bytes ? g_strndup(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes)) : NULL;
 }
 
 IocWriteResult ioc_report_write(const IocNotebook *snapshot, GFile *destination,
                                 gboolean include_code, GError **error)
 {
-    g_autofree char *path = g_file_is_native(destination) ? g_file_get_path(destination) : NULL;
-    const char *suffix = path ? strrchr(path, '.') : NULL;
-    if (!suffix || g_ascii_strcasecmp(suffix, ".html")) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a new local file ending in .html.");
-        return IOC_WRITE_FAILED;
-    }
-    g_autofree char *html = ioc_report_html(snapshot, include_code, error);
-    if (!html)
-        return IOC_WRITE_FAILED;
-    return ioc_write_atomic(path, html, NULL, error);
+    IocReportOptions options = { .format = IOC_REPORT_HTML, .content = include_code ? IOC_REPORT_ALL : IOC_REPORT_NO_CODE };
+    return ioc_report_publish(snapshot, destination, &options, NULL, error);
 }

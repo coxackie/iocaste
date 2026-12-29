@@ -147,7 +147,9 @@ static void local_insert(void)
     IocWindow *w = open_window();
     g_assert_false(enabled(w, "run-insert"));
     g_assert_false(enabled(w, "run-selected"));
+    g_assert_false(enabled(w, "repeat-selected"));
     g_assert_false(enabled(w, "restart-run-all"));
+    g_assert_false(enabled(w, "restart-run-through"));
     insert(w, "raw", "1 / 0");
     insert(w, "code", "leave me here");
     IocCell *following = cell(w, 2);
@@ -197,7 +199,7 @@ static void sparse_clear(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
-static void ranges(void)
+static IocWindow *range_window(void)
 {
     static const char json[] =
         "{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{},\"cells\":["
@@ -208,7 +210,7 @@ static void ranges(void)
         "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"30\",\"outputs\":[],\"execution_count\":null},"
         "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"1 / 0\"},"
         "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\" \\n\\t\",\"outputs\":[],\"execution_count\":null},"
-        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"40\",\"outputs\":[],\"execution_count\":null},"
+        "{\"cell_type\":\"code\",\"metadata\":{\"jupyter\":{\"source_hidden\":true}},\"source\":\"40\",\"outputs\":[],\"execution_count\":null},"
         "{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"## Sibling\"},"
         "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"50\",\"outputs\":[],\"execution_count\":null},"
         "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"1 / 0\\u0000\",\"outputs\":[],\"execution_count\":null},"
@@ -218,13 +220,46 @@ static void ranges(void)
     IocNotebook *book = ioc_notebook_parse(json, sizeof json - 1, NULL);
     g_assert_nonnull(book);
     ioc_editor_reset(w, book);
+    return w;
+}
+
+static void range_eligibility(void)
+{
+    IocWindow *w = range_window();
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 0, 13), ==, 0);  /* No partial scope while loading. */
+    WAIT(!w->build_source);
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 0, 13), ==, 6);
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 5, 7), ==, 0);  /* Raw and blank. */
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 10, 11), ==, 0);  /* Embedded NUL. */
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 4, 4), ==, 0);
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 5, 4), ==, 0);
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 0, 14), ==, 0);
+    g_assert_false(gtk_widget_is_visible(ioc_editor_input(w, 7)));
+    ioc_editor_focus(w, 1);
+    action(w, "fold-section");
+    ioc_editor_focus(w, 0);
+    g_assert_cmpuint(ioc_execution_runnable_count(w, 1, 11), ==, 4);
+    ioc_execution_run_range(w, 1, 11);  /* Countable even without a kernel. */
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_false(ioc_execution_pending(w, card(w, 2)));
+    g_assert_false(gtk_widget_get_visible(card(w, 4)));
+    g_assert_cmpuint(w->selected, ==, 0);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void ranges(void)
+{
+    IocWindow *w = range_window();
     python(w);
     g_assert_false(enabled(w, "run-below"));
+    ioc_execution_run_range(w, 0, 1);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
     WAIT(!w->build_source);
     g_assert_false(enabled(w, "run-above"));
     g_assert_false(enabled(w, "run-section"));
     ioc_editor_focus(w, 6);
     action(w, "run-selected");
+    g_assert_false(enabled(w, "repeat-selected"));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     ioc_editor_focus(w, 10);
     g_assert_false(enabled(w, "run-insert"));
@@ -273,6 +308,33 @@ static void ranges(void)
     action(w, "clear-selected");
     check_count(w, 9, 0);
     check_count(w, 12, 9);
+
+    ioc_editor_focus(w, 1);
+    action(w, "fold-section");
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 12);
+    ioc_editor_select_set(w, set, 12, 0);
+    g_assert_false(enabled(w, "run-section"));
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
+    GtkWidget *visited = w->visited;
+    ioc_execution_run_range(w, 3, 9);  /* Nested scope hidden by its parent, excluding cell index 9. */
+    g_assert_true(ioc_execution_pending(w, card(w, 4)));
+    g_assert_true(ioc_execution_pending(w, card(w, 7)));
+    g_assert_false(ioc_execution_pending(w, card(w, 9)));
+    idle(w);
+    check_result(w, 4, 11, "30");
+    check_result(w, 7, 12, "40");
+    action(w, "repeat-selected");  /* Still the earlier selection, not the named range. */
+    idle(w);
+    check_result(w, 9, 13, "50");
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(w->anchor, ==, 12);
+    g_assert_cmpuint(w->selected, ==, 0);
+    g_assert_true(w->visited == visited);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(w)) == focus);
+    g_assert_false(gtk_widget_get_visible(card(w, 4)));
+    g_assert_false(gtk_widget_get_visible(card(w, 9)));
     finish(w);
 }
 
@@ -347,7 +409,20 @@ static void selected_range(void)
     action(w, "clear-selected");
     check_count(w, 1, 0);
     check_count(w, 3, 0);
-    finish(w);
+    g_assert_true(enabled(w, "repeat-selected"));
+    action(w, "shutdown");
+    WAIT(w->phase == IOC_OFF);
+    g_assert_true(enabled(w, "repeat-selected"));
+    /* Even identical persisted cell IDs in a replacement document are not handles. */
+    g_autofree char *json = ioc_notebook_serialize(w->book, NULL);
+    g_assert_nonnull(json);
+    IocNotebook *copy = ioc_notebook_parse(json, strlen(json), NULL);
+    g_assert_nonnull(copy);
+    ioc_editor_reset(w, copy);
+    WAIT(!w->build_source);
+    g_assert_true(enabled(w, "run-all"));
+    g_assert_false(enabled(w, "repeat-selected"));
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void sparse_run(void)
@@ -385,6 +460,38 @@ static void sparse_run(void)
     check_result(w, 0, 4, "40");
     check_result(w, 1, 5, "41");
     check_result(w, 2, 6, "42");
+
+    /* Reverse the two members, then leave the gap active. Use current source
+     * at repeat time, not the original source or a later in-flight edit. */
+    ioc_editor_focus(w, 2);
+    action(w, "move-up");
+    action(w, "move-up");
+    ioc_editor_focus(w, 2);
+    edit(w, 0, "420");
+    edit(w, 1, "400");
+    action(w, "repeat-selected");
+    g_assert_true(ioc_execution_pending(w, card(w, 0)));
+    g_assert_true(ioc_execution_pending(w, card(w, 1)));
+    g_assert_false(ioc_execution_pending(w, card(w, 2)));
+    edit(w, 1, "401");
+    idle(w);
+    check_result(w, 0, 7, "420");
+    check_result(w, 1, 8, "400");
+    check_result(w, 2, 5, "41");
+    g_assert_cmpuint(w->selected, ==, 2);
+    edit(w, 1, " \t");
+    g_assert_false(enabled(w, "repeat-selected"));
+    edit(w, 1, "401");
+    g_assert_true(enabled(w, "repeat-selected"));
+    ioc_editor_focus(w, 1);
+    g_autoptr(GtkWidget) removed = g_object_ref(card(w, 1));
+    action(w, "delete");
+    respond(w, "delete");
+    g_assert_false(enabled(w, "repeat-selected"));
+    action(w, "undo-cells");
+    g_assert_true(card(w, 1) != removed);
+    g_assert_false(enabled(w, "repeat-selected"));
+    check_count(w, 0, 7);
     finish(w);
 }
 
@@ -405,6 +512,9 @@ static void reading(void)
     idle(w);
     g_assert_true(w->reading);
     g_assert_false(enabled(w, "run-all"));
+    g_assert_false(enabled(w, "restart-run-through"));
+    ioc_execution_run_range(w, 1, 2);
+    g_assert_false(ioc_execution_pending(w, card(w, 1)));
     check_count(w, 1, 0);
     action(w, "reading");
     ioc_editor_focus(w, 1);
@@ -444,7 +554,41 @@ static void batches(void)
     yyjson_val *error = yyjson_arr_get_first(ioc_cell_outputs(cell(w, 2)));
     g_assert_cmpstr(yyjson_get_str(yyjson_obj_get(error, "ename")), ==, "ZeroDivisionError");
     check_count(w, 3, 0);
+    g_assert_nonnull(g_object_get_data(G_OBJECT(card(w, 3)), "run-skipped"));
     check_result(w, 4, 4, "43");
+    g_assert_null(g_object_get_data(G_OBJECT(card(w, 4)), "run-skipped"));
+    ioc_editor_focus(w, 3);
+    action(w, "clear");
+    g_assert_null(g_object_get_data(G_OBJECT(card(w, 3)), "run-skipped"));
+    finish(w);
+}
+
+static void count_only(void)
+{
+    IocWindow *w = open_window();
+    python(w);
+    edit(w, 0, "x = 2");
+    action(w, "run");
+    edit(w, 0, "x = 3");
+    action(w, "run");
+    edit(w, 0, "x = 4");
+    idle(w);
+    check_count(w, 0, 2);
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, 0)), ==, 0);
+    GtkLabel *status = g_object_get_data(G_OBJECT(card(w, 0)), "status");
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(card(w, 0)), "output-source"), ==, "x = 3");
+    g_assert_nonnull(strstr(gtk_label_get_text(status), "earlier source"));
+    edit(w, 0, "x = 3");
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "");
+    edit(w, 0, "x = 4");
+    g_assert_nonnull(strstr(gtk_label_get_text(status), "earlier source"));
+    action(w, "clear");
+    g_assert_null(g_object_get_data(G_OBJECT(card(w, 0)), "output-source"));
+    g_assert_cmpstr(gtk_label_get_text(status), ==, "");
+    edit(w, 0, "x");
+    action(w, "run");
+    idle(w);
+    check_result(w, 0, 3, "3");
     finish(w);
 }
 
@@ -474,9 +618,9 @@ static void forget_display(void)
     finish(w);
 }
 
-static void restart_all(IocWindow *w, const char *response)
+static void restart_run(IocWindow *w, const char *name, const char *response)
 {
-    action(w, "restart-run-all");
+    action(w, name);
     WAIT(dialog(w));
     AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog(w));
     g_assert_cmpstr(adw_alert_dialog_get_default_response(alert), ==, "cancel");
@@ -494,7 +638,7 @@ static void restart(void)
     g_autoptr(CylleneSession) old = g_object_ref(ioc_execution_idle_session(w));
     edit(w, 0, "runs = globals().get('runs', 0) + 1\n('old' in globals(), runs)");
     insert(w, "code", "runs + 41");
-    restart_all(w, "cancel");
+    restart_run(w, "restart-run-all", "cancel");
     g_assert_true(ioc_execution_idle_session(w) == old);
     check_count(w, 0, 1);
     check_count(w, 1, 0);
@@ -505,7 +649,7 @@ static void restart(void)
     edit(w, 2, "old = True");
     action(w, "run");
     edit(w, 2, "  ");
-    restart_all(w, "restart");
+    restart_run(w, "restart-run-all", "restart");
     WAIT(w->phase == IOC_STARTING);
     g_assert_false(enabled(w, "run-all"));
     g_assert_true(ioc_execution_pending(w, card(w, 1)));
@@ -522,12 +666,70 @@ static void restart(void)
     finish(w);
 }
 
+static void restart_through(void)
+{
+    IocWindow *w = open_window();
+    python(w);
+    edit(w, 0, "x = 40");
+    insert(w, "raw", "1 / 0");
+    insert(w, "code", " \t");
+    insert(w, "code", "x + 1");
+    insert(w, "code", "1 / 0");
+    g_assert_false(enabled(w, "restart-run-through"));
+    action(w, "start");
+    idle(w);
+    g_autoptr(CylleneSession) old = g_object_ref(ioc_execution_idle_session(w));
+    ioc_editor_focus(w, 3);
+    restart_run(w, "restart-run-through", "cancel");
+    g_assert_true(ioc_execution_idle_session(w) == old);
+
+    /* A replacement at the same index must not inherit the confirmation. */
+    action(w, "restart-run-through");
+    WAIT(dialog(w));
+    ioc_execution_run_range(w, 0, 1);
+    g_assert_true(ioc_execution_idle_session(w) == old);
+    g_assert_true(ioc_notebook_remove(w->book, 3));
+    IocCell *replacement = ioc_notebook_insert(w->book, 3, "code");
+    g_assert_nonnull(replacement);
+    g_assert_true(ioc_cell_set_source(replacement, "x + 2", -1, NULL));
+    ioc_editor_splice(w, 3, 1, 1, FALSE);
+    ioc_editor_focus(w, 3);
+    respond(w, "restart");
+    g_assert_true(ioc_execution_idle_session(w) == old);
+    check_count(w, 0, 0);
+
+    /* An otherwise valid target cannot authorize restarting another session. */
+    action(w, "restart-run-through");
+    WAIT(dialog(w));
+    ioc_execution_stop(w, TRUE);
+    WAIT(ioc_execution_idle_session(w) && ioc_execution_idle_session(w) != old);
+    g_autoptr(CylleneSession) current = g_object_ref(ioc_execution_idle_session(w));
+    respond(w, "restart");
+    g_assert_true(ioc_execution_idle_session(w) == current);
+
+    ioc_editor_select_range(w, 4, 3);  /* Active endpoint, not the selection's upper bound. */
+    restart_run(w, "restart-run-through", "restart");
+    WAIT(w->phase == IOC_STARTING);
+    g_assert_false(enabled(w, "restart-run-through"));
+    ioc_execution_run_range(w, 4, 5);
+    for (guint i = 0; i < 5; i++)
+        g_assert_cmpint(ioc_execution_pending(w, card(w, i)), ==, i == 0 || i == 3);
+    edit(w, 3, "x + 99");
+    idle(w);
+    g_assert_true(ioc_execution_idle_session(w) != current);
+    check_count(w, 0, 1);
+    check_count(w, 2, 0);
+    check_result(w, 3, 2, "42");
+    check_count(w, 4, 0);
+    finish(w);
+}
+
 static void cancel_restart(void)
 {
     IocWindow *w = open_window();
     python(w);
     edit(w, 0, "leaked = True");
-    for (guint i = 0; i < 3; i++) {
+    for (guint i = 0; i < 4; i++) {
         action(w, "start");
         idle(w);
         if (!i) {
@@ -535,13 +737,13 @@ static void cancel_restart(void)
             action(w, "run");
             edit(w, 0, "leaked = True");
         }
-        restart_all(w, "restart");
+        restart_run(w, i == 2 ? "restart-run-through" : "restart-run-all", "restart");
         if (i)
             WAIT(w->phase == IOC_STARTING);
         else
             g_assert_cmpint(w->phase, ==, IOC_STOPPING);
-        action(w, i == 2 ? "restart" : "interrupt");
-        if (i != 2)
+        action(w, i == 3 ? "restart" : "interrupt");
+        if (i != 3)
             WAIT(w->phase == IOC_OFF);
         g_assert_false(ioc_execution_pending(w, card(w, 0)));
         GtkLabel *status = g_object_get_data(G_OBJECT(card(w, 0)), "status");
@@ -556,7 +758,7 @@ static void cancel_restart(void)
     finish(w);
 }
 
-static void failed_restart(void)
+static void failed_restart(gconstpointer name)
 {
     IocWindow *w = open_window();
     python(w);
@@ -571,7 +773,7 @@ static void failed_restart(void)
     WAIT(!w->busy);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
-    restart_all(w, "restart");
+    restart_run(w, name, "restart");
     WAIT(w->phase == IOC_OFF && dialog(w));
     g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog(w))), ==, "Could Not Start Kernel");
     respond(w, "close");
@@ -595,17 +797,21 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/run/local-insert", local_insert);
     g_test_add_func("/run/sparse-clear", sparse_clear);
+    g_test_add_func("/run/range-eligibility", range_eligibility);
     if (g_strcmp0(g_getenv("IOC_LIVE_KERNEL"), "python3") == 0) {
         g_test_add_func("/run/python-ranges", ranges);
         g_test_add_func("/run/python-stations", stations);
         g_test_add_func("/run/python-selection", selected_range);
         g_test_add_func("/run/python-sparse", sparse_run);
         g_test_add_func("/run/python-batches", batches);
+        g_test_add_func("/run/python-count-only", count_only);
         g_test_add_func("/run/python-reading", reading);
         g_test_add_func("/run/python-forget", forget_display);
         g_test_add_func("/run/python-restart", restart);
+        g_test_add_func("/run/python-restart-through", restart_through);
         g_test_add_func("/run/python-cancel-restart", cancel_restart);
-        g_test_add_func("/run/python-failed-restart", failed_restart);
+        g_test_add_data_func("/run/python-failed-restart", "restart-run-all", failed_restart);
+        g_test_add_data_func("/run/python-failed-through", "restart-run-through", failed_restart);
     }
     return g_test_run();
 }

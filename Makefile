@@ -11,7 +11,7 @@ APP_ID := io.github.coxackie.Iocaste
 DOCDIR := $(SHARE)/doc/iocaste
 DOCS := README.md CHANGELOG.md CONTRIBUTING.md
 GUIDES := docs/GUIDE.md docs/INSTALL.md docs/OUTPUTS.md docs/DEVELOPMENT.md \
-          docs/oscillations.ipynb docs/oscillations.webp
+          docs/oscillations.ipynb docs/oscillations.webp docs/report.ipynb
 SERVICE := $(SHARE)/dbus-1/services/$(APP_ID).service
 
 PACKAGES := 'gio-2.0 >= 2.76' 'yyjson >= 0.13.0'
@@ -26,15 +26,19 @@ endif
 
 MODEL := $(BUILD)/notebook.o $(BUILD)/storage.o
 CYLLENE := 'cyllene >= 0.1.0'
-GUI_PACKAGES := 'gio-2.0 >= 2.80' 'gtk4 >= 4.16' 'libadwaita-1 >= 1.8' gtksourceview-5 epoxy 'yyjson >= 0.13.0' $(CYLLENE) 'glycin-2 >= 2.0.1' glycin-gtk4-2 md4c
+HTML := 'gumbo >= 0.14.1'
+GUI_PACKAGES := 'gio-2.0 >= 2.80' 'gtk4 >= 4.16' 'libadwaita-1 >= 1.8' gtksourceview-5 epoxy 'yyjson >= 0.13.0' $(CYLLENE) 'glycin-2 >= 2.0.1' glycin-gtk4-2 md4c $(HTML) 'cairo-pdf >= 1.16' pangocairo
 GUI_API := -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_80 -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_80 \
            -DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_4_16 -DGDK_VERSION_MAX_ALLOWED=GDK_VERSION_4_16 \
            -DADW_VERSION_MIN_REQUIRED=ADW_VERSION_1_8 -DADW_VERSION_MAX_ALLOWED=ADW_VERSION_1_8
 GUI_FLAGS = $(GUI_API) $(shell pkg-config --cflags $(GUI_PACKAGES))
 GUI_LIBS = $(shell pkg-config --libs $(GUI_PACKAGES)) -lm
-GUI := $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
-       $(BUILD)/control.o $(BUILD)/range-control.o $(BUILD)/widgets.o \
+TABLE := $(BUILD)/table.o $(BUILD)/table-html.o $(BUILD)/html.o
+TABLE_TESTS := $(BUILD)/test-table $(BUILD)/test-table-html $(BUILD)/test-table-actions
+GUI := $(BUILD)/html-view.o $(BUILD)/table-view.o $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/commands.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
+       $(BUILD)/control.o $(BUILD)/range-control.o $(BUILD)/widgets.o $(BUILD)/table-actions.o \
        $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/report.o $(BUILD)/report-ui.o \
+       $(BUILD)/report-media.o $(BUILD)/report-static.o $(BUILD)/pdf.o $(BUILD)/pdf-markdown.o $(BUILD)/pdf-table.o \
        $(BUILD)/find.o $(BUILD)/outline.o $(BUILD)/structure.o $(BUILD)/recovery.o $(BUILD)/draft.o $(BUILD)/displays.o \
        $(BUILD)/image.o $(BUILD)/animation.o $(BUILD)/viewer.o $(BUILD)/plot-export.o $(BUILD)/guides.o $(BUILD)/results.o $(BUILD)/markdown.o $(BUILD)/tex.o
 MESH := $(BUILD)/mesh.o
@@ -42,7 +46,7 @@ RENDERER := $(BUILD)/iocaste-render/math
 MATH_PACKAGES := lasem-0.6 fontconfig
 FONTS := $(addprefix data/bakoma/,cmr10.ttf cmmi10.ttf cmex10.ttf cmsy10.ttf)
 FONT_LICENSE := data/bakoma/LICENSE_BAKOMA
-OUTPUT := $(BUILD)/output.o
+OUTPUT := $(BUILD)/output.o $(TABLE)
 KERNEL ?= python3
 APP := $(BUILD)/iocaste
 CLI := $(BUILD)/iocaste-cli
@@ -52,13 +56,15 @@ COPY_TEST := $(BUILD)/test-math-copy
 RUN_TEST := $(BUILD)/test-run
 GUI_TESTS := $(COPY_TEST) $(GUI_TEST) $(BUILD)/test-find $(BUILD)/test-outline $(BUILD)/test-structure $(BUILD)/test-cell-menu $(RUN_TEST) \
              $(BUILD)/test-reading $(BUILD)/test-rich-access $(BUILD)/test-residency $(BUILD)/test-workflow \
-             $(BUILD)/test-navigation $(BUILD)/test-progress $(BUILD)/test-interaction $(BUILD)/test-presentation $(BUILD)/test-report $(BUILD)/test-tex
+             $(BUILD)/test-navigation $(BUILD)/test-progress $(BUILD)/test-interaction $(BUILD)/test-presentation $(BUILD)/test-report $(BUILD)/test-tex \
+             $(BUILD)/test-table-view
 LIVE_TESTS := $(GUI_TEST)
 ifeq ($(KERNEL),python3)
 LIVE_TESTS += $(RUN_TEST) $(BUILD)/test-progress $(BUILD)/test-interaction
 endif
 OUTPUT_TEST := $(BUILD)/test-output
 MESH_TEST := $(BUILD)/test-mesh
+STATIC_TEST := $(BUILD)/test-report-static
 DRAFT_TEST := $(BUILD)/test-draft
 DISPLAY_TEST := $(BUILD)/test-displays
 
@@ -90,7 +96,7 @@ $(BUILD)/test-%.o: tests/test-%.c | $(BUILD)
 $(BUILD)/cli.o: src/main.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-DESKTOP_OBJECTS := $(BUILD)/main.o $(filter-out $(BUILD)/draft.o $(BUILD)/displays.o,$(GUI)) \
+DESKTOP_OBJECTS := $(BUILD)/main.o $(filter-out $(BUILD)/table-actions.o $(BUILD)/draft.o $(BUILD)/displays.o $(BUILD)/report-static.o,$(GUI)) $(BUILD)/test-table-live.o \
                    $(addsuffix .o,$(GUI_TESTS)) $(BUILD)/test-control.o $(BUILD)/test-range-control.o $(BUILD)/m10-lifetime.o
 $(DESKTOP_OBJECTS): | check-cyllene
 $(DESKTOP_OBJECTS): CPPFLAGS += -DIOC_DESKTOP $(GUI_FLAGS)
@@ -125,7 +131,8 @@ $(APP): $(BUILD)/main.o $(GUI) $(MODEL) $(OUTPUT) $(MESH) | $(RENDERER)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(GUI_LIBS)
 
 $(BUILD)/test-tex: private LDFLAGS += -Wl,--wrap=g_subprocess_launcher_spawn
-$(GUI_TESTS): $(BUILD)/%: $(BUILD)/%.o $(GUI) $(MODEL) $(OUTPUT) $(MESH) | $(RENDERER)
+$(BUILD)/test-presentation: private LDFLAGS += -Wl,--wrap=cairo_pdf_surface_create_for_stream
+$(GUI_TESTS) $(BUILD)/test-table-live: $(BUILD)/%: $(BUILD)/%.o $(GUI) $(MODEL) $(OUTPUT) $(MESH) | $(RENDERER)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(GUI_LIBS)
 
 $(BUILD)/test-control $(BUILD)/test-range-control: $(BUILD)/%: $(BUILD)/%.o $(BUILD)/control.o $(BUILD)/range-control.o
@@ -157,7 +164,13 @@ $(CLI): $(BUILD)/cli.o $(MODEL)
 $(TEST): $(BUILD)/test-notebook.o $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/html.o: private CPPFLAGS += $(shell pkg-config --cflags $(HTML))
+$(OUTPUT_TEST) $(DISPLAY_TEST) $(TABLE_TESTS): private LDLIBS += $(shell pkg-config --libs $(HTML))
+
 $(OUTPUT_TEST): $(BUILD)/test-output.o $(OUTPUT)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+$(STATIC_TEST): $(BUILD)/test-report-static.o $(BUILD)/report-static.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(MESH_TEST): $(BUILD)/test-mesh.o $(MESH)
@@ -169,7 +182,12 @@ $(DRAFT_TEST): $(BUILD)/test-draft.o $(BUILD)/draft.o
 $(DISPLAY_TEST): $(BUILD)/test-displays.o $(BUILD)/displays.o $(OUTPUT) $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check: $(TEST) $(OUTPUT_TEST) $(MESH_TEST) $(DRAFT_TEST) $(DISPLAY_TEST) check-cli-version
+$(TABLE_TESTS): $(BUILD)/%: $(BUILD)/%.o $(TABLE) $(BUILD)/table-actions.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+check: $(TEST) $(OUTPUT_TEST) $(MESH_TEST) $(DRAFT_TEST) $(DISPLAY_TEST) $(TABLE_TESTS) $(STATIC_TEST) check-cli-version
+	$(STATIC_TEST)
+	set -e; for test in $(TABLE_TESTS); do "$$test"; done
 	$(TEST)
 	$(DRAFT_TEST)
 	$(DISPLAY_TEST)
@@ -222,6 +240,7 @@ uninstall:
 clean:
 	rm -rf build compile_flags.txt
 
+-include $(addsuffix .d,$(TABLE_TESTS)) $(BUILD)/test-table-live.d $(STATIC_TEST).d
 -include $(BUILD)/m10-lifetime.d $(DRAFT_TEST).d $(DISPLAY_TEST).d $(MODEL:.o=.d) $(GUI:.o=.d) $(OUTPUT:.o=.d) $(BUILD)/main.d $(BUILD)/cli.d \
          $(BUILD)/test-notebook.d $(addsuffix .d,$(GUI_TESTS)) $(BUILD)/test-control.d $(BUILD)/test-range-control.d $(BUILD)/test-output.d $(BUILD)/mesh.d $(BUILD)/test-mesh.d
 

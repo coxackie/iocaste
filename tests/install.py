@@ -35,7 +35,8 @@ with TemporaryDirectory(prefix='iocaste-install-') as tmp:
         assert (prefix / 'share' / directory / Path(source).name).read_bytes() == Path(source).read_bytes()
 
     share = prefix / 'share'
-    for guide in ('INSTALL.md', 'GUIDE.md', 'OUTPUTS.md', 'DEVELOPMENT.md', 'oscillations.ipynb', 'oscillations.webp'):
+    for guide in ('INSTALL.md', 'GUIDE.md', 'OUTPUTS.md', 'DEVELOPMENT.md', 'oscillations.ipynb',
+                  'oscillations.webp', 'report.ipynb'):
         assert (share / 'doc/iocaste/docs' / guide).read_bytes() == (Path('docs') / guide).read_bytes()
     for notice in ('LICENSE', 'data/bakoma/LICENSE_BAKOMA'):
         assert (share / 'doc/iocaste' / notice).read_bytes() == Path(notice).read_bytes()

@@ -92,6 +92,20 @@ static GPtrArray *scan(IocDraftStore *store, guint count, guint skipped)
     return found;
 }
 
+static GPtrArray *startup(IocDraftStore *store, guint count, guint skipped, guint reclaimed, guint retained)
+{
+    g_autoptr(GError) error = NULL;
+    IocDraftScan summary;
+    GPtrArray *found = ioc_draft_scan_startup(store, &summary, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(found);
+    g_assert_cmpuint(found->len, ==, count);
+    g_assert_cmpuint(summary.skipped, ==, skipped);
+    g_assert_cmpuint(summary.reclaimed, ==, reclaimed);
+    g_assert_cmpuint(summary.retained, ==, retained);
+    return found;
+}
+
 static char *directory(const char *runtime, IocDraft *draft)
 {
     return g_build_filename(runtime, "iocaste-drafts", ioc_draft_id(draft), NULL);
@@ -317,6 +331,24 @@ int fsync(int fd)
     return syscall(SYS_fsync, fd);
 }
 
+static void interrupt_write(IocDraftStore *store, const char *id, gboolean published)
+{
+    pid_t child = fork();
+    g_assert_cmpint(child, >=, 0);
+    if (!child) {
+        alarm(5);
+        IocDraft *lease = ioc_draft_claim(store, id, NULL);
+        g_assert_nonnull(lease);
+        cut = published ? AFTER_RENAME : BEFORE_RENAME;
+        save(lease, newer, 2, NULL);
+        _exit(1);
+    }
+    int status;
+    g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+    g_assert_true(WIFSIGNALED(status));
+    g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
+}
+
 static void interrupted_checkpoint(void)
 {
     const char *runtime = test_runtime();
@@ -328,26 +360,126 @@ static void interrupted_checkpoint(void)
     save(draft, json, 1, NULL);
     g_clear_pointer(&draft, ioc_draft_free);
     for (guint pass = 0; pass < 2; pass++) {
-        pid_t child = fork();
-        g_assert_cmpint(child, >=, 0);
-        if (!child) {
-            alarm(5);
-            IocDraft *lease = ioc_draft_claim(store, id, NULL);
-            g_assert_nonnull(lease);
-            cut = pass ? AFTER_RENAME : BEFORE_RENAME;
-            save(lease, newer, 2, NULL);
-            _exit(1);
-        }
-        int status;
-        g_assert_cmpint(waitpid(child, &status, 0), ==, child);
-        g_assert_true(WIFSIGNALED(status));
-        g_assert_cmpint(WTERMSIG(status), ==, SIGKILL);
-        g_autoptr(GPtrArray) found = scan(store, 1, 0);
+        interrupt_write(store, id, pass);
+        g_autoptr(GPtrArray) found = startup(store, 1, 0, 0, !pass);
         IocDraft *recovered = g_ptr_array_index(found, 0);
         g_assert_cmpstr(ioc_draft_id(recovered), ==, id);
         check(recovered, pass ? newer : json, pass ? 2 : 1, NULL);
         g_assert_cmpint(g_file_test(stage, G_FILE_TEST_EXISTS), ==, !pass);
     }
+}
+
+static void interrupted_first_writes(void)
+{
+    const char *runtime = test_runtime();
+    g_autoptr(IocDraftStore) store = open_store(runtime);
+    for (guint i = 0; i < IOC_DRAFT_MAX_RECORDS; i++) {
+        g_autoptr(IocDraft) draft = create(store);
+        g_autofree char *id = g_strdup(ioc_draft_id(draft));
+        g_clear_pointer(&draft, ioc_draft_free);
+        interrupt_write(store, id, FALSE);
+    }
+    g_clear_pointer(&store, ioc_draft_store_free);
+    store = open_store(runtime);
+    g_autoptr(IocDraft) next = create(store);
+    g_autoptr(GError) error = NULL;
+    g_assert_false(ioc_draft_write(next, json, strlen(json), 3, NULL, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+    g_ptr_array_unref(scan(store, 0, IOC_DRAFT_MAX_RECORDS));
+    g_ptr_array_unref(startup(store, 0, 0, IOC_DRAFT_MAX_RECORDS, 0));
+    save(next, json, 3, NULL);
+    check(next, json, 3, NULL);
+    g_assert_true(ioc_draft_discard(next, NULL));
+    g_autofree char *root = g_build_filename(runtime, "iocaste-drafts", NULL);
+    g_assert_cmpint(rmdir(root), ==, 0); /* No abandoned leases consuming the walk limit. */
+}
+
+static char *interrupted_directory(IocDraftStore *store, const char *runtime)
+{
+    g_autoptr(IocDraft) draft = create(store);
+    g_autofree char *id = g_strdup(ioc_draft_id(draft));
+    char *dir = directory(runtime, draft);
+    g_clear_pointer(&draft, ioc_draft_free);
+    interrupt_write(store, id, FALSE);
+    return dir;
+}
+
+static void untrusted_stages(void)
+{
+    const char *runtime = test_runtime();
+    g_autoptr(IocDraftStore) store = open_store(runtime);
+    g_autofree char *dir = interrupted_directory(store, runtime);
+    g_autofree char *stage = g_build_filename(dir, ".stage", NULL);
+    g_autofree char *extra = g_build_filename(dir, "unknown", NULL);
+    g_autofree char *outside = g_build_filename(runtime, "other", NULL);
+    g_assert_cmpint(close(open(extra, O_WRONLY | O_CREAT | O_EXCL, 0600)), ==, 0);
+    g_ptr_array_unref(startup(store, 0, 0, 0, 1));
+    assert_mode(extra, 0600);
+    g_assert_cmpint(unlink(extra), ==, 0);
+
+    g_assert_cmpint(link(stage, outside), ==, 0);
+    g_ptr_array_unref(startup(store, 0, 0, 0, 1));
+    g_assert_cmpint(unlink(stage), ==, 0);
+    g_assert_cmpint(symlink(outside, stage), ==, 0);
+    g_ptr_array_unref(startup(store, 0, 0, 0, 1));
+    g_assert_true(g_file_test(stage, G_FILE_TEST_IS_SYMLINK));
+    assert_mode(outside, 0600);
+    g_assert_cmpint(rename(outside, stage), ==, 0);
+
+    g_autofree char *id = g_uuid_string_random();
+    g_autofree char *other = g_build_filename(runtime, "iocaste-drafts", id, NULL);
+    g_assert_cmpint(rename(dir, other), ==, 0);
+    g_ptr_array_unref(startup(store, 0, 0, 0, 1)); /* Good checksum, wrong lease. */
+    g_assert_cmpint(rename(other, dir), ==, 0);
+    g_autofd int fd = open(stage, O_WRONLY | O_CLOEXEC);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(pwrite(fd, "X", 1, IOC_DRAFT_MAX_RECORD - IOC_DRAFT_MAX_JSON + 2), ==, 1);
+    g_ptr_array_unref(startup(store, 0, 0, 0, 1));
+    assert_mode(stage, 0600);
+}
+
+/* Exchange a verified file or its parent as the last payload read returns.
+ * The bytes just read are still valid, but the names no longer match. */
+static const char *exchange_from, *exchange_to;
+
+ssize_t pread(int fd, void *buf, size_t size, off_t offset)
+{
+    ssize_t n = syscall(SYS_pread64, fd, buf, size, offset);
+    if (n > 0 && offset && exchange_from) {
+        g_assert_cmpint(renameat2(AT_FDCWD, exchange_from, AT_FDCWD, exchange_to, RENAME_EXCHANGE), ==, 0);
+        exchange_from = NULL;
+    }
+    return n;
+}
+
+static void stage_identity(void)
+{
+    const char *runtime = test_runtime();
+    g_autoptr(IocDraftStore) store = open_store(runtime);
+    g_autofree char *dir = interrupted_directory(store, runtime);
+    g_autofree char *stage = g_build_filename(dir, ".stage", NULL);
+    g_autofree char *peer = g_build_filename(runtime, "peer", NULL);
+    g_autofree char *other = g_build_filename(peer, ".stage", NULL);
+    g_assert_cmpint(mkdir(peer, 0700), ==, 0);
+    struct stat before, after;
+    g_assert_cmpint(lstat(stage, &before), ==, 0);
+    g_autofd int fd = open(other, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(ftruncate(fd, before.st_size), ==, 0);
+    for (guint i = 0; i < 2; i++) {
+        const char *from = i ? dir : stage;
+        const char *to = i ? peer : other;
+        exchange_from = from;
+        exchange_to = to;
+        g_ptr_array_unref(startup(store, 0, 0, 0, 1));
+        g_assert_null(exchange_from);
+        g_assert_cmpint(lstat(other, &after), ==, 0);
+        g_assert_cmpuint(after.st_ino, ==, before.st_ino);
+        assert_mode(stage, 0600);
+        g_assert_cmpint(renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCHANGE), ==, 0);
+    }
+    g_ptr_array_unref(startup(store, 0, 0, 1, 0));
+    assert_mode(other, 0600);
 }
 
 static void failed_write(void)
@@ -494,8 +626,16 @@ static void byte_quota(void)
     g_autoptr(IocDraftStore) store = open_store(runtime);
     g_autoptr(IocDraft) draft = create(store);
     save(draft, json, 1, NULL);
-    /* Simulate reservations left by a crash, without writing 128 MiB. */
-    for (guint i = 0; i < IOC_DRAFT_MAX_TOTAL / IOC_DRAFT_MAX_RECORD; i++) {
+    g_autoptr(IocDraft) active = create(store);
+    g_autofree char *id = g_strdup(ioc_draft_id(active));
+    g_clear_pointer(&active, ioc_draft_free);
+    interrupt_write(store, id, FALSE);
+    active = ioc_draft_claim(store, id, NULL);
+    g_assert_nonnull(active);
+    /* Sparse, unidentifiable reservations plus the live stage leave the
+     * replacement one byte short. Only the live stage can ever be verified. */
+    const guint sparse = IOC_DRAFT_MAX_TOTAL / IOC_DRAFT_MAX_RECORD;
+    for (guint i = 0; i < sparse; i++) {
         g_autoptr(IocDraft) orphan = create(store);
         g_autofree char *dir = directory(runtime, orphan);
         g_autofree char *path = g_build_filename(dir, ".stage", NULL);
@@ -503,15 +643,26 @@ static void byte_quota(void)
         g_assert_cmpint(fd, >=, 0);
         gsize reserved = IOC_DRAFT_MAX_RECORD;
         if (i == 0)
-            reserved -= 2 * (IOC_DRAFT_MAX_RECORD - IOC_DRAFT_MAX_JSON) + strlen(json) + strlen(newer) - 1;
+            reserved -= 3 * (IOC_DRAFT_MAX_RECORD - IOC_DRAFT_MAX_JSON) + strlen(json) + 2 * strlen(newer) - 1;
         g_assert_cmpint(ftruncate(fd, reserved), ==, 0);
     }
-    g_ptr_array_unref(scan(store, 0, 0));
+    g_ptr_array_unref(scan(store, 0, sparse));
+    g_ptr_array_unref(startup(store, 0, 0, 0, sparse));
     g_autoptr(GError) error = NULL;
     g_assert_false(ioc_draft_write(draft, newer, strlen(newer), 2, NULL, NULL, &error));
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
     check(draft, json, 1, NULL);
     save(draft, "{}", 2, NULL);
+    check(draft, "{}", 2, NULL);
+    g_autofree char *larger = g_strnfill(2 * strlen(json), ' ');
+    memcpy(larger, json, strlen(json));
+    g_clear_error(&error);
+    g_assert_false(ioc_draft_write(draft, larger, strlen(larger), 3, NULL, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+    g_clear_pointer(&active, ioc_draft_free);
+    g_ptr_array_unref(startup(store, 0, 0, 1, sparse));
+    save(draft, larger, 3, NULL);
+    check(draft, larger, 3, NULL);
 }
 
 static void record_boundary(void)
@@ -522,9 +673,14 @@ static void record_boundary(void)
     g_autofree char *dir = directory(runtime, draft);
     g_autofree char *stage = g_build_filename(dir, ".stage", NULL);
     g_autofree char *label = g_strnfill(IOC_DRAFT_MAX_ORIGIN, 'a');
-    g_autofree char *payload = g_strnfill(IOC_DRAFT_MAX_JSON, ' ');
+    g_autofree char *payload = g_strnfill(IOC_DRAFT_MAX_JSON + 1, ' ');
     memcpy(payload, json, strlen(json));
+    payload[IOC_DRAFT_MAX_JSON] = 0;
     save(draft, payload, 1, label);
+    payload[IOC_DRAFT_MAX_JSON] = ' ';
+    g_autoptr(GError) error = NULL;
+    g_assert_false(ioc_draft_write(draft, payload, strlen(payload), 2, NULL, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_MESSAGE_TOO_LARGE);
     g_clear_pointer(&payload, g_free);
     /* A crash partway through the next write must not hide the last record. */
     g_assert_cmpint(close(open(stage, O_WRONLY | O_CREAT | O_EXCL, 0600)), ==, 0);
@@ -568,6 +724,9 @@ int main(int argc, char **argv)
     g_test_add_func("/draft/stale-lease", stale_lease);
     g_test_add_func("/draft/competing-claims", competing_claims);
     g_test_add_func("/draft/interrupted", interrupted_checkpoint);
+    g_test_add_func("/draft/interrupted-first-writes", interrupted_first_writes);
+    g_test_add_func("/draft/untrusted-stages", untrusted_stages);
+    g_test_add_func("/draft/stage-identity", stage_identity);
     g_test_add_func("/draft/failed-write", failed_write);
     g_test_add_func("/draft/corruption", corruption);
     g_test_add_func("/draft/untrusted-entries", untrusted_entries);

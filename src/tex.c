@@ -28,7 +28,8 @@ static gboolean read_exact(GInputStream *stream, void *dest, gsize len, GCancell
     return g_input_stream_read_all_finish(stream, result, &n, NULL) && n == len;
 }
 
-GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize *size, GCancellable *cancel)
+static GBytes *render(const GString *tex, gboolean display, int em, gsize print_pixels,
+                      IocTexSize *size, guint *print_scale, GCancellable *cancel)
 {
     if (!tex->len || tex->len > IOC_TEX_LIMIT || memchr(tex->str, 0, tex->len) ||
         g_cancellable_is_cancelled(cancel))
@@ -53,8 +54,9 @@ GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize 
     g_subprocess_launcher_take_stdin_fd(launcher, fd);
     if (write(fd, tex->str, tex->len) != (ssize_t)tex->len || lseek(fd, 0, SEEK_SET) != 0)
         return NULL;
-    char pixels[8];
+    char pixels[8], limit[32];
     g_snprintf(pixels, sizeof pixels, "%d", em);
+    g_snprintf(limit, sizeof limit, "%" G_GSIZE_FORMAT, print_pixels);
     g_autoptr(GSubprocess) process = g_subprocess_launcher_spawn(launcher, NULL,
         "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
         "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib64", "--symlink", "usr/lib", "/lib",
@@ -64,7 +66,7 @@ GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize 
 #ifdef __SANITIZE_ADDRESS__
         "--setenv", "ASAN_OPTIONS", "detect_leaks=0",
 #endif
-        "/app/math", display ? "display" : "inline", pixels, NULL);
+        "/app/math", display ? "display" : "inline", pixels, print_pixels ? limit : NULL, NULL);
     if (!process)
         return NULL;
     /* Killing bwrap during its startup handshake can strand its namespace
@@ -79,9 +81,14 @@ GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize 
 
     GInputStream *stream = g_subprocess_get_stdout_pipe(process);
     g_autoptr(GBytes) pixels_out = NULL;
+    guint scale = 0;
     if (!g_cancellable_is_cancelled(cancel) && read_exact(stream, size, sizeof *size, deadline) &&
-        !g_cancellable_is_cancelled(cancel) && ioc_tex_size_valid(*size)) {
-        gsize bytes = size->width * size->height * IOC_TEX_SCALE * IOC_TEX_SCALE * 4;
+        !g_cancellable_is_cancelled(cancel))
+        scale = ioc_tex_scale(*size, print_pixels);
+    if (scale) {
+        if (print_scale)
+            *print_scale = scale;
+        gsize bytes = size->width * size->height * scale * scale * 4;
         g_autofree guint8 *data = g_malloc(bytes);
         if (read_exact(stream, data, bytes, deadline))
             pixels_out = g_bytes_new_take(g_steal_pointer(&data), bytes);
@@ -101,6 +108,19 @@ GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize 
     g_subprocess_force_exit(process);
     g_subprocess_wait(process, NULL, NULL);
     return NULL;
+}
+
+GBytes *ioc_tex_render(const GString *tex, gboolean display, int em, IocTexSize *size, GCancellable *cancel)
+{
+    return render(tex, display, em, 0, size, NULL, cancel);
+}
+
+GBytes *ioc_tex_render_print(const GString *tex, gboolean display, gsize pixels_left,
+                             IocTexSize *size, guint *scale, GCancellable *cancel)
+{
+    if (!pixels_left)
+        return NULL;
+    return render(tex, display, IOC_TEX_PRINT_EM, pixels_left, size, scale, cancel);
 }
 
 static gboolean position(GtkOverlay *overlay, GtkWidget *picture, GdkRectangle *rect, gpointer data)

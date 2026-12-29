@@ -109,7 +109,8 @@ static void guards(void)
     const char *blocked[] = { "insert", "insert-above", "paste-cells", "cut-cells", "duplicate", "move-up", "move-down",
         "delete", "split", "merge", "convert", "undo-cells", "redo-cells", "replace", "clear", "clear-all",
         "clear-selected", "kernel", "start", "run", "run-all", "run-next", "run-insert", "run-section",
-        "run-above", "run-below", "run-selected", "restart-run-all", "complete", "inspect", "indent-newline" };
+        "run-above", "run-below", "run-selected", "repeat-selected", "restart-run-through", "restart-run-all",
+                "complete", "inspect", "indent-newline" };
     for (guint i = 0; i < G_N_ELEMENTS(blocked); i++) {
         g_assert_true(g_action_group_has_action(G_ACTION_GROUP(w), blocked[i]));
         if (g_action_group_get_action_enabled(G_ACTION_GROUP(w), blocked[i]))

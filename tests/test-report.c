@@ -1,14 +1,14 @@
 #include "report.h"
+#include "output.h"
+#include "pdf.h"
+#include "table.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
 
-static char *render(const IocNotebook *book, gboolean include_code)
+static void check_html(const char *html)
 {
-    g_autoptr(GError) error = NULL;
-    char *html = ioc_report_html(book, include_code, &error);
-    g_assert_no_error(error);
     g_assert_nonnull(html);
     g_assert_true(g_utf8_validate(html, -1, NULL));
     g_assert_true(g_str_has_prefix(html, "<!doctype html>"));
@@ -22,6 +22,29 @@ static char *render(const IocNotebook *book, gboolean include_code)
     g_assert_null(strstr(html, "src=\"data:image/svg"));
     g_assert_null(strstr(html, "<iframe"));
     g_assert_null(strstr(html, " href="));
+}
+
+static char *render(const IocNotebook *book, gboolean include_code)
+{
+    g_autoptr(GError) error = NULL;
+    char *html = ioc_report_html(book, include_code, &error);
+    g_assert_no_error(error);
+    check_html(html);
+    return html;
+}
+
+static char *render_html(const IocNotebook *book, const IocReportOptions *options)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = ioc_report_render(book, options, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(bytes);
+    gsize length;
+    const char *data = g_bytes_get_data(bytes, &length);
+    g_assert_cmpuint(length, >, 0);
+    g_assert_null(memchr(data, 0, length));
+    char *html = g_strndup(data, length);
+    check_html(html);
     return html;
 }
 
@@ -97,6 +120,17 @@ static void markdown(void)
     g_assert_null(strstr(html, "onclick"));
 }
 
+static void markdown_overflow(void)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    const char *records = "[{\"output_type\":\"display_data\",\"data\":{\"text/markdown\":"
+                          "\"| item | n |\\n|---|---|\\n| a|b | 27 |\"}}]";
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 0), NULL, records, NULL));
+    g_autofree char *html = render(book, FALSE);
+    g_assert_nonnull(strstr(html, "| a|b | 27 |"));
+    g_assert_null(strstr(html, "<table>"));
+}
+
 static void outputs(void)
 {
     g_autoptr(IocNotebook) book = ioc_notebook_new();
@@ -156,6 +190,106 @@ static void unsupported(void)
     g_assert_nonnull(strstr(html, "invalid JPEG"));
 }
 
+/* Parse saved records directly: an execution edit rejects duplicate routing keys. */
+static char *render_records(const char *records)
+{
+    g_autofree char *json = g_strconcat("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"\",\"outputs\":[", records, "]}]}", NULL);
+    g_autoptr(IocNotebook) book = parse(json);
+    return render(book, FALSE);
+}
+
+#define RESOURCE(rows) "\"" IOC_TABLE_MIME "\":{\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"any\"}]},\"data\":[" rows "]}"
+#define SAMPLE RESOURCE("{\"x\":0.0}")
+#define PRODUCER_HTML "\"text/html\":\"<table class=\\\"dataframe\\\"><caption>A matrix: 1 × 1 of type int</caption>" \
+                      "<tbody><tr><td>producer-only</td></tr></tbody></table>\""
+
+static void resource(void)
+{
+    g_autofree char *html = render_records(
+        "{\"output_type\":\"execute_result\",\"data\":{\"" IOC_TABLE_MIME "\":{\"schema\":{\"fields\":["
+        "{\"name\":\" <&> \",\"type\":\"number\",\"title\":\"<b>annotation-only</b>\"},{\"name\":\"x\",\"type\":\"any\"}]},\"data\":["
+        "{\"x\":\"  α  </td><script> & \\\"'\\n\\t**literal**  \",\" <&> \":9007199254740993},"
+        "{\"x\":null,\" <&> \":-0.1200E+2},{\"x\":\"\",\" <&> \":1},{\"x\":\"Null\",\" <&> \":2}]}}},"
+        "{\"output_type\":\"display_data\",\"data\":{" PRODUCER_HTML "," RESOURCE("") "}}");
+    g_assert_nonnull(strstr(html, "<caption class=\"notice\">4 rows supplied · Data may be partial or rounded</caption>"));
+    g_assert_nonnull(strstr(html, ".resource th,.resource td{white-space:break-spaces}"));
+    g_assert_nonnull(strstr(html, "<thead><tr><th scope=\"col\"> &lt;&amp;&gt; </th><th scope=\"col\">x</th></tr></thead>"));
+    g_assert_nonnull(strstr(html, "<tbody><tr><td>9007199254740993</td>"
+        "<td>  α  &lt;/td&gt;&lt;script&gt; &amp; &quot;&#39;\n\t**literal**  </td></tr>"
+        "<tr><td>-0.1200E+2</td><td aria-label=\"Null value\"><em>Null</em></td></tr>"
+        "<tr><td>1</td><td></td></tr><tr><td>2</td><td>Null</td></tr></tbody>"));
+    g_assert_nonnull(strstr(html, "0 rows supplied"));
+    g_assert_nonnull(strstr(html, "<tbody></tbody></table>"));
+    g_assert_null(strstr(html, "producer-only"));
+    g_assert_null(strstr(html, "annotation-only"));
+    g_assert_null(strstr(html, "No static representation"));
+}
+
+static void resource_newlines(void)
+{
+    g_autofree char *html = render_records("{\"output_type\":\"display_data\",\"data\":{" RESOURCE(
+        "{\"x\":\"a\\rb\"},{\"x\":\"a\\r\\nb\"},{\"x\":\"a\\nb\"},{\"x\":\"\\r<&\\r\"}") "}}");
+    g_assert_nonnull(strstr(html, "<tr><td>a&#13;b</td></tr><tr><td>a&#13;\nb</td></tr>"
+                                 "<tr><td>a\nb</td></tr><tr><td>&#13;&lt;&amp;&#13;</td></tr>"));
+}
+
+static void resource_selection(void)
+{
+    g_autofree char *html = render_records(
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"text/plain\":\"β  1.250000e-12\\n[65 rows x 1 columns]\","
+        "\"text/html\":\"producer-only\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"text/csv\":\"x,y\\n1,2\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"text/markdown\":\"**chosen**\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"application/json\":\"json-only\"}}");
+    g_assert_nonnull(strstr(html, "<samp>β  1.250000e-12\n[65 rows x 1 columns]</samp>"));
+    g_assert_nonnull(strstr(html, "<samp>x,y\n1,2</samp>"));
+    g_assert_nonnull(strstr(html, "<strong>chosen</strong>"));
+    g_assert_nonnull(strstr(html, "<samp>&quot;json-only&quot;</samp>"));
+    g_assert_null(strstr(html, "producer-only"));
+    g_assert_null(strstr(html, "<table"));
+}
+
+static void resource_json_budget(void)
+{
+    /* The formatted JSON needs more room than the initial traversal estimate. */
+    const int exact = strlen("{\n  \"x\": 1.25e-12\n}");
+    const int remaining[] = {28, exact, exact - 1, 14, 8, 0, -1};
+    for (guint i = 0; i < G_N_ELEMENTS(remaining); i++) {
+        g_autofree char *prefix = g_strnfill(IOC_OUTPUT_REPORT_LIMIT - remaining[i], 'x');
+        g_autofree char *records = g_strdup_printf(
+            "{\"output_type\":\"stream\",\"text\":\"%s\"},"
+            "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"application/json\":{\"x\":1.25e-12}}}", prefix);
+        g_autofree char *html = render_records(records);
+        g_assert_null(strstr(html, "<table"));
+        g_assert_null(strstr(html, "No static representation"));
+        g_assert_cmpint(strstr(html, "1.25e-12") != NULL, ==, remaining[i] >= exact);
+        g_assert_cmpint(strstr(html, "application/json omitted") != NULL, ==, remaining[i] < exact);
+        g_assert_cmpint(strstr(html, "output truncated") != NULL, ==, remaining[i] < exact);
+    }
+}
+
+static void resource_rejected(void)
+{
+    g_autoptr(GString) rows = g_string_new("{\"x\":\"partial-row\"}");
+    for (guint i = 0; i < IOC_TABLE_MAX_ROWS; i++)
+        g_string_append(rows, ",{\"x\":1}");
+    g_autofree char *records = g_strdup_printf(
+        "{\"output_type\":\"display_data\",\"data\":{" RESOURCE("{\"x\":\"partial-row\"},{\"x\":[]}") "}},"
+        "{\"output_type\":\"display_data\",\"data\":{" RESOURCE("%s") "}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE "," SAMPLE "}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE "},\"d\\u0061ta\":{}},"
+        "{\"output_type\":\"execute_result\",\"output_type\":\"stream\",\"data\":{" SAMPLE "}},"
+        "{\"output_type\":\"display_data\",\"data\":{" PRODUCER_HTML "}}",
+        rows->str);
+    g_autofree char *html = render_records(records);
+    g_assert_null(strstr(html, "<table"));
+    g_assert_null(strstr(html, "partial-row"));
+    g_assert_null(strstr(html, "producer-only"));
+    g_assert_nonnull(strstr(html, "No static representation: " IOC_TABLE_MIME));
+    g_assert_nonnull(strstr(html, "No static representation: text/html"));
+}
+
 static void limits(void)
 {
     g_autoptr(IocNotebook) book = ioc_notebook_new();
@@ -167,17 +301,23 @@ static void limits(void)
     g_string_append(source, "<script>deep</script>");
     IocCell *cell = ioc_notebook_insert(book, 0, "markdown");
     g_assert_true(ioc_cell_set_source(cell, source->str, -1, NULL));
-    g_autofree char *long_text = g_strnfill(50000, 'z');
-    g_autofree char *json = g_strdup_printf("[{\"output_type\":\"stream\",\"text\":\"%sEND\"},"
-        "{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"never\"}}]", long_text);
+    g_autofree char *half = g_strnfill(IOC_OUTPUT_REPORT_LIMIT / 2, 'z');
+    g_autofree char *json = g_strdup_printf("[{\"output_type\":\"stream\",\"text\":\"%sMID%sEND\"},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/html\":\"never\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"text/plain\":\"1.250000e-12\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" RESOURCE("{\"x\":true}") "}}]", half, half);
     g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 1), NULL, json, NULL));
     g_autofree char *html = render(book, FALSE);
     g_assert_null(strstr(html, "<h1>"));
     g_assert_nonnull(strstr(html, "Markdown shown as text"));
     g_assert_nonnull(strstr(html, "&lt;script&gt;deep"));
+    g_assert_nonnull(strstr(html, "zMIDz"));
     g_assert_nonnull(strstr(html, "output truncated"));
     g_assert_null(strstr(html, "END"));
     g_assert_nonnull(strstr(html, "No static representation: text/html"));
+    g_assert_null(strstr(html, "1.250000e-12"));
+    g_assert_null(strstr(html, "<td>0.0</td>"));
+    g_assert_nonnull(strstr(html, "<td>true</td>"));
     g_autoptr(IocNotebook) future = ioc_notebook_open("tests/fixtures/extensions.ipynb", NULL);
     g_assert_nonnull(future);
     g_autofree char *unknown = render(future, TRUE);
@@ -273,6 +413,331 @@ static void svg(void)
     g_assert_false(ioc_notebook_is_dirty(julia));
 }
 
+static IocNotebook *report_snapshot(void)
+{
+    g_autoptr(IocNotebook) live = parse("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"# Opening notes\"},"
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"first_input\",\"execution_count\":17,"
+        "\"outputs\":[{\"output_type\":\"stream\",\"text\":\"first_result\"}]},"
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"middle_input\","
+        "\"outputs\":[{\"output_type\":\"stream\",\"text\":\"middle_result\"}]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"raw notes\"},"
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"last_input\",\"outputs\":[]},"
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"silent_input\",\"outputs\":[]}]}");
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(live, 4), &(guint64){23},
+        "[{\"output_type\":\"execute_result\",\"data\":{\"text/plain\":\"last_result\"}}]", NULL));
+    return ioc_notebook_snapshot(live);
+}
+
+static void sparse_indices(void)
+{
+    g_autoptr(IocNotebook) book = report_snapshot();
+    const guint indices[] = {1, 4};
+    const IocReportOptions options = { .format = IOC_REPORT_HTML, .content = IOC_REPORT_ALL,
+        .indices = indices, .count = G_N_ELEMENTS(indices), .title = "Δ </title><script>", .author = "A & <B>" };
+    g_autofree char *html = render_html(book, &options);
+    g_assert_nonnull(strstr(html, "Δ &lt;/title&gt;&lt;script&gt;"));
+    g_assert_nonnull(strstr(html, "A &amp; &lt;B&gt;"));
+    const char *ordered[] = { "Cell 2", "Execution 17", "first_input", "first_result",
+                              "Cell 5", "Execution 23", "last_input", "last_result" };
+    const char *p = html;
+    for (guint i = 0; i < G_N_ELEMENTS(ordered); i++) {
+        p = strstr(p, ordered[i]);
+        g_assert_nonnull(p);
+    }
+    g_assert_null(strstr(html, "Opening notes"));
+    g_assert_null(strstr(html, "middle_input"));
+    g_assert_null(strstr(html, "middle_result"));
+    g_assert_null(strstr(html, "raw notes"));
+    g_assert_null(strstr(html, "silent_input"));
+}
+
+static void content_modes(void)
+{
+    g_autoptr(IocNotebook) book = report_snapshot();
+    const IocReportContent modes[] = { IOC_REPORT_ALL, IOC_REPORT_NO_CODE, IOC_REPORT_RESULTS };
+    for (guint i = 0; i < G_N_ELEMENTS(modes); i++) {
+        const IocReportOptions options = { .format = IOC_REPORT_HTML, .content = modes[i] };
+        g_autofree char *html = render_html(book, &options);
+        g_assert_cmpint(strstr(html, "Opening notes") != NULL, ==, modes[i] != IOC_REPORT_RESULTS);
+        g_assert_cmpint(strstr(html, "raw notes") != NULL, ==, modes[i] != IOC_REPORT_RESULTS);
+        g_assert_cmpint(strstr(html, "first_input") != NULL, ==, modes[i] == IOC_REPORT_ALL);
+        g_assert_cmpint(strstr(html, "silent_input") != NULL, ==, modes[i] == IOC_REPORT_ALL);
+        g_assert_cmpint(strstr(html, "Cell 6") != NULL, ==, modes[i] == IOC_REPORT_ALL);
+        g_assert_nonnull(strstr(html, "first_result"));
+        g_assert_nonnull(strstr(html, "middle_result"));
+        g_assert_nonnull(strstr(html, "last_result"));
+    }
+}
+
+static void invalid_options(void)
+{
+    g_autoptr(IocNotebook) book = report_snapshot();
+    const IocReportOptions invalid[] = {
+        { .format = IOC_REPORT_HTML, .count = 1 },
+        { .format = IOC_REPORT_HTML, .indices = (const guint[]){0} },
+        { .format = IOC_REPORT_HTML, .indices = (const guint[]){1, 1}, .count = 2 },
+        { .format = IOC_REPORT_HTML, .indices = (const guint[]){4, 1}, .count = 2 },
+        { .format = IOC_REPORT_HTML, .indices = (const guint[]){1, ioc_notebook_count(book)}, .count = 2 },
+        { .format = IOC_REPORT_PDF, .indices = (const guint[]){G_MAXUINT}, .count = 1 },
+        { .format = IOC_REPORT_HTML, .title = "bad\xff" },
+        { .format = IOC_REPORT_HTML, .author = "bad\xff" },
+        { .format = IOC_REPORT_PDF, .title = "bad\xff" },
+        { .format = IOC_REPORT_PDF, .author = "bad\xff" },
+        { .format = IOC_REPORT_PDF, .margin_mm = 9 },
+        { .format = IOC_REPORT_PDF, .margin_mm = 36 },
+        { .format = IOC_REPORT_PDF, .paper = (IocPaper)99 },
+        { .format = IOC_REPORT_HTML, .content = (IocReportContent)99 },
+        { .format = (IocReportFormat)99 },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(invalid); i++) {
+        g_autoptr(GError) error = NULL;
+        g_test_message("Invalid options case %u", i);
+        g_assert_null(ioc_report_render(book, &invalid[i], NULL, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    }
+}
+
+static void check_pdf(GBytes *bytes)
+{
+    g_assert_nonnull(bytes);
+    gsize length;
+    const guint8 *data = g_bytes_get_data(bytes, &length);
+    while (length && g_ascii_isspace(data[length - 1]))
+        length--;
+    g_assert_cmpuint(length, >, 10);
+    g_assert_cmpmem(data, 5, "%PDF-", 5);
+    g_assert_nonnull(memchr(data, 0, length));
+    g_assert_cmpmem(data + length - 5, 5, "%%EOF", 5);
+}
+
+static void pdf_binary(void)
+{
+    g_autoptr(IocNotebook) book = report_snapshot();
+    const guint indices[] = {0, 4};
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .content = IOC_REPORT_NO_CODE,
+        .indices = indices, .count = G_N_ELEMENTS(indices), .title = "Selected results", .author = "A. Writer",
+        .paper = IOC_PAPER_LETTER, .landscape = TRUE, .margin_mm = 35 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = ioc_report_render(book, &options, NULL, &error);
+    g_assert_no_error(error);
+    g_clear_pointer(&book, ioc_notebook_free);
+    check_pdf(bytes);
+}
+
+static void pdf_heading(void)
+{
+    const IocReportOptions options = { .format = IOC_REPORT_PDF };
+    g_autoptr(IocPdf) pdf = ioc_pdf_new(&options, "Observations", NULL);
+    /* A short heading fits by itself, but not with the next indivisible item. */
+    pdf->y = pdf->bottom - 120;
+    {
+        g_autoptr(GString) heading = g_string_new("## **Measurements**");
+        ioc_pdf_markdown(pdf, heading, NULL);
+    }
+    g_assert_true(ioc_pdf_fit(pdf, 200));
+    g_assert_cmpuint(pdf->page, ==, 2);
+    g_assert_cmpfloat(pdf->y, >, pdf->top);
+    g_assert_cmpfloat(pdf->bottom - pdf->y, >=, 200);
+    g_assert_cmpint(pdf->outlines[1], >, 0);
+    ioc_pdf_text(pdf, "Appendix", IOC_PDF_HEADING, 1, 0, NULL);
+    ioc_pdf_text(pdf, "End", IOC_PDF_HEADING, 2, 0, NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = ioc_pdf_finish(pdf, &error);
+    g_assert_no_error(error);
+    check_pdf(bytes);
+    g_assert_cmpint(pdf->outlines[0], >, 0);
+    g_assert_cmpint(pdf->outlines[1], >, pdf->outlines[0]);
+}
+
+static void illustrated_report(void)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_open("docs/report.ipynb", NULL);
+    g_assert_nonnull(book);
+    g_autofree char *html = render(book, FALSE);
+    g_assert_nonnull(strstr(html, "<h2>Distance between flashes</h2>"));
+    g_assert_null(strstr(html, "def fall_cm"));
+    g_assert_nonnull(strstr(html, "<td>500</td><td>122.5</td><td>44.1</td>"));
+    if (g_getenv("IOC_REPORT_REQUIRE_MEDIA")) {
+        g_assert_nonnull(strstr(html, "<img class=\"plot\""));
+        g_assert_nonnull(strstr(html, "<img class=\"math display\""));
+    }
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .content = IOC_REPORT_NO_CODE };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = ioc_report_render(book, &options, NULL, &error);
+    g_assert_no_error(error);
+    check_pdf(bytes);
+    g_assert_false(ioc_notebook_is_dirty(book));
+}
+
+static void pdf_bounds(void)
+{
+    /* One uninterrupted run of zero-width spaces must not hang the reflow loop. */
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_autoptr(GString) content = g_string_new(NULL);
+    for (guint i = 0; i < 4096; i++)
+        g_string_append(content, "\u200b");
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), content->str, -1, NULL));
+    g_autofree char *dir = g_dir_make_tmp("iocaste-bounds-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autoptr(GFile) dest = g_file_new_build_filename(dir, "failed.pdf", NULL);
+    const IocReportOptions options = { .format = IOC_REPORT_PDF };
+    g_autoptr(GError) error = NULL;
+    g_assert_cmpint(ioc_report_publish(book, dest, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+    g_assert_false(g_file_query_exists(dest, NULL));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void cancelled(void)
+{
+    g_autoptr(IocNotebook) book = report_snapshot();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-cancel-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    const IocReportFormat formats[] = { IOC_REPORT_PDF, IOC_REPORT_HTML };
+    for (guint i = 0; i < G_N_ELEMENTS(formats); i++) {
+        const IocReportOptions options = { .format = formats[i] };
+        const char *name = formats[i] == IOC_REPORT_PDF ? "cancel.pdf" : "cancel.html";
+        g_autoptr(GFile) file = g_file_new_build_filename(dir, name, NULL);
+        g_autoptr(GError) error = NULL;
+        g_assert_null(ioc_report_render(book, &options, cancel, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_clear_error(&error);
+        g_assert_cmpint(ioc_report_publish(book, file, &options, cancel, &error), ==, IOC_WRITE_FAILED);
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_assert_false(g_file_query_exists(file, NULL));
+    }
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void publish(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-publish-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autoptr(GFile) pdf = g_file_new_build_filename(dir, "report.PDF", NULL);
+    g_autoptr(GFile) html = g_file_new_build_filename(dir, "report.html", NULL);
+    g_autoptr(IocNotebook) book = report_snapshot();
+    g_autofree char *before = ioc_notebook_serialize(book, NULL);
+    g_assert_nonnull(before);
+    g_autofree char *baseline = ioc_notebook_baseline_digest(book);
+    guint64 revision = ioc_notebook_revision(book);
+    const guint indices[] = {1, 4};
+    const IocReportFormat formats[] = { IOC_REPORT_PDF, IOC_REPORT_HTML };
+    for (guint i = 0; i < G_N_ELEMENTS(formats); i++) {
+        IocReportOptions options = { .format = formats[i], .content = IOC_REPORT_RESULTS,
+            .indices = indices, .count = G_N_ELEMENTS(indices), .title = "Original report" };
+        GFile *file = formats[i] == IOC_REPORT_PDF ? pdf : html;
+        GFile *wrong = formats[i] == IOC_REPORT_PDF ? html : pdf;
+        g_autoptr(GError) error = NULL;
+        g_assert_cmpint(ioc_report_publish(book, wrong, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_assert_false(g_file_query_exists(wrong, NULL));
+        g_clear_error(&error);
+        IocReportOptions invalid = options;
+        invalid.indices = (const guint[]){1, ioc_notebook_count(book)};
+        g_assert_cmpint(ioc_report_publish(book, file, &invalid, NULL, &error), ==, IOC_WRITE_FAILED);
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_assert_false(g_file_query_exists(file, NULL));
+        g_clear_error(&error);
+        g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
+        g_assert_no_error(error);
+        g_autoptr(GBytes) saved = g_file_load_bytes(file, NULL, NULL, &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(saved);
+        if (formats[i] == IOC_REPORT_PDF) {
+            check_pdf(saved);
+        } else {
+            g_autofree char *expected = render_html(book, &options);
+            g_assert_nonnull(strstr(expected, "first_result"));
+            g_assert_nonnull(strstr(expected, "last_result"));
+            g_assert_null(strstr(expected, "middle_result"));
+            g_assert_null(strstr(expected, "first_input"));
+            g_assert_cmpmem(g_bytes_get_data(saved, NULL), g_bytes_get_size(saved), expected, strlen(expected));
+        }
+        options.title = "Replacement";
+        g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS);
+        g_clear_error(&error);
+        g_autoptr(GBytes) unchanged = g_file_load_bytes(file, NULL, NULL, &error);
+        g_assert_no_error(error);
+        g_assert_true(g_bytes_equal(saved, unchanged));
+        g_assert_true(g_file_delete(file, NULL, NULL));
+    }
+    g_autofree char *after = ioc_notebook_serialize(book, NULL);
+    g_autofree char *digest = ioc_notebook_baseline_digest(book);
+    g_assert_cmpstr(after, ==, before);
+    g_assert_cmpstr(digest, ==, baseline);
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    g_assert_null(ioc_notebook_path(book));
+    g_assert_true(ioc_notebook_is_dirty(book));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void pdf_replacement(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-pdf-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "report.PDF", NULL);
+    g_autofree char *other = g_build_filename(dir, "other.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autoptr(IocNotebook) book = report_snapshot();
+    g_autoptr(GError) error = NULL;
+    IocReportOptions options = { .format = IOC_REPORT_PDF, .replace_pdf = TRUE };
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
+    g_assert_no_error(error);
+    g_autoptr(GBytes) first = g_file_load_bytes(file, NULL, NULL, NULL);
+    check_pdf(first);
+    struct stat original, replaced;
+    g_assert_cmpint(lstat(path, &original), ==, 0);
+    options.title = "Revised edition";
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
+    g_assert_no_error(error);
+    g_autoptr(GBytes) second = g_file_load_bytes(file, NULL, NULL, NULL);
+    check_pdf(second);
+    g_assert_false(g_bytes_equal(first, second));
+    g_assert_cmpint(lstat(path, &replaced), ==, 0);
+    g_assert_cmpuint(original.st_ino, !=, replaced.st_ino);
+    g_assert_cmpuint(original.st_mode, ==, replaced.st_mode);
+    g_assert_cmpint(ioc_write_bytes(path, first, &original, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_clear_error(&error);
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    g_assert_cmpint(ioc_report_publish(book, file, &options, cancel, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error(&error);
+    options.margin_mm = 1;
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    options.margin_mm = 20;
+    g_assert_cmpint(g_rename(path, other), ==, 0);
+    g_assert_cmpint(symlink(other, path), ==, 0);
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_assert_true(g_file_test(path, G_FILE_TEST_IS_SYMLINK));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rename(other, path), ==, 0);
+    g_assert_cmpint(g_chmod(path, 0400), ==, 0);
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_autoptr(GBytes) unchanged = g_file_load_bytes(file, NULL, NULL, NULL);
+    g_assert_true(g_bytes_equal(unchanged, second));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    /* The loader accepts a notebook even if its name ends in .pdf. */
+    g_autofree char *json = ioc_notebook_serialize(book, NULL);
+    g_assert_true(g_file_set_contents(path, json, -1, NULL));
+    g_autoptr(IocNotebook) source = ioc_notebook_open(path, NULL);
+    g_assert_nonnull(source);
+    g_assert_cmpint(ioc_report_publish(source, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void publication(void)
 {
     g_autofree char *dir = g_dir_make_tmp("iocaste-report-XXXXXX", NULL);
@@ -326,12 +791,28 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/report/snapshot", snapshot);
     g_test_add_func("/report/markdown", markdown);
+    g_test_add_func("/report/markdown-overflow", markdown_overflow);
     g_test_add_func("/report/outputs", outputs);
     g_test_add_func("/report/unsupported", unsupported);
+    g_test_add_func("/report/resource", resource);
+    g_test_add_func("/report/resource-newlines", resource_newlines);
+    g_test_add_func("/report/resource-selection", resource_selection);
+    g_test_add_func("/report/resource-json-budget", resource_json_budget);
+    g_test_add_func("/report/resource-rejected", resource_rejected);
     g_test_add_func("/report/limits", limits);
     g_test_add_func("/report/math", math);
     g_test_add_func("/report/raster", raster);
     g_test_add_func("/report/svg", svg);
+    g_test_add_func("/report/sparse-indices", sparse_indices);
+    g_test_add_func("/report/content-modes", content_modes);
+    g_test_add_func("/report/invalid-options", invalid_options);
+    g_test_add_func("/report/pdf-binary", pdf_binary);
+    g_test_add_func("/report/pdf-heading", pdf_heading);
+    g_test_add_func("/report/illustrated", illustrated_report);
+    g_test_add_func("/report/pdf-bounds", pdf_bounds);
+    g_test_add_func("/report/cancelled", cancelled);
+    g_test_add_func("/report/publish", publish);
+    g_test_add_func("/report/pdf-replacement", pdf_replacement);
     g_test_add_func("/report/publication", publication);
     return g_test_run();
 }

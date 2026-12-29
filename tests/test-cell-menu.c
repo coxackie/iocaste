@@ -126,7 +126,7 @@ static void actions(void)
     g_assert_cmpuint(w->selected, ==, 2);
     GMenuModel *model = menu(row);
     const char *names[] = {
-        "win.run", "win.run-above", "win.run-below", "win.run-section",
+        "win.run", "win.run-above", "win.run-below", "win.run-section", "win.restart-run-through", "win.repeat-selected",
         "win.insert-above::code", "win.insert-above::markdown", "win.insert-above::raw",
         "win.insert::code", "win.insert::markdown", "win.insert::raw",
         "win.convert::code", "win.convert::markdown", "win.convert::raw",
@@ -163,6 +163,8 @@ static void selection(void)
     g_assert_cmpuint(w->selected, ==, 1);
     GMenuModel *model = menu(row);
     g_assert_true(has(model, "win.run-selected"));
+    g_assert_true(has(model, "win.repeat-selected"));
+    g_assert_true(has(model, "win.restart-run-through"));
     g_assert_true(has(model, "win.clear-selected"));
     g_assert_false(has(model, "win.merge"));
     g_assert_false(has(model, "win.move-down"));
@@ -355,6 +357,150 @@ static void lifetime(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static GtkWidget *palette(IocWindow *w)
+{
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.commands", NULL));
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
+    g_assert_nonnull(focus);
+    GtkWidget *entry = gtk_widget_get_ancestor(focus, GTK_TYPE_SEARCH_ENTRY);
+    g_assert_nonnull(entry);
+    g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "");
+    return entry;
+}
+
+static GtkWidget *command_row(GtkWidget *entry, const char *title, const char *action)
+{
+    GtkWidget *popover = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
+    GtkWidget *label = labelled(popover, title);
+    g_assert_nonnull(label);
+    GtkWidget *row = gtk_widget_get_ancestor(label, GTK_TYPE_LIST_BOX_ROW);
+    g_assert_nonnull(row);
+    g_assert_true(gtk_widget_get_child_visible(row));
+    GActionGroup *window = G_ACTION_GROUP(gtk_widget_get_root(entry));
+    g_assert_true(g_action_group_has_action(window, action));
+    g_assert_cmpint(gtk_widget_is_sensitive(row), ==, g_action_group_get_action_enabled(window, action));
+    return row;
+}
+
+static void command_search(void)
+{
+    IocWindow *w = open_book();
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 1);
+    gtk_bitset_add(set, 3);
+    ioc_editor_select_set(w, set, 3, 1);
+    GtkWidget *entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "FAILED");
+    GtkWidget *failed = command_row(entry, "Go to Last Failed Cell", "go-failed");
+    g_assert_false(gtk_widget_is_sensitive(failed));
+    gtk_editable_set_text(GTK_EDITABLE(entry), "section");
+    g_assert_false(gtk_widget_get_child_visible(failed));
+    command_row(entry, "Fold or Unfold Section", "fold-section");
+    command_row(entry, "Unfold All Sections", "unfold-all");
+    command_row(entry, "Run Section", "run-section");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "repeat");
+    command_row(entry, "Repeat Last Run of Selected Cells", "repeat-selected");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "restart through");
+    command_row(entry, "Restart Kernel and Run Through This Cell…", "restart-run-through");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "split");
+    g_assert_false(gtk_widget_is_sensitive(command_row(entry, "Split at Cursor", "split")));
+    g_signal_emit_by_name(entry, "activate");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "output");
+    command_row(entry, "Output Options…", "output-options");
+    command_row(entry, "Show or Hide Outputs", "toggle-outputs");
+    command_row(entry, "Clear Selected Outputs", "clear-selected");
+    command_row(entry, "Clear All Outputs…", "clear-all");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "no such command");
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_true(gtk_widget_get_mapped(entry));
+    g_assert_null(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w)));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    g_signal_emit_by_name(entry, "stop-search");
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry));
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 1)));
+    g_assert_cmpuint(w->selected, ==, 1);
+    g_assert_cmpuint(w->anchor, ==, 3);
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+
+    /* The only saved output is in the gap. */
+    entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "selected output");
+    g_signal_emit_by_name(entry, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry));
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(ioc_cell_output_count(ioc_notebook_cell(w->book, 2)), ==, 1);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void command_refine(void)
+{
+    IocWindow *w = open_book();
+    ioc_editor_focus(w, 1);
+    GtkWidget *entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "insert ra");
+    GtkWidget *above = command_row(entry, "Insert Raw Cell Above", "insert-above");
+    GtkWidget *below = command_row(entry, "Insert Raw Cell Below", "insert");
+    GtkListBox *list = GTK_LIST_BOX(gtk_widget_get_parent(above));
+    g_assert_true(gtk_list_box_row_is_selected(GTK_LIST_BOX_ROW(below)));
+    gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(above));
+    g_assert_true(gtk_widget_grab_focus(above));
+    gtk_editable_set_text(GTK_EDITABLE(entry), "insert raw");
+    g_assert_true(gtk_list_box_row_is_selected(GTK_LIST_BOX_ROW(below)));
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), entry));
+    g_signal_emit_by_name(entry, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry) && w->rows->len == 5);
+    g_assert_cmpstr(ioc_cell_kind(ioc_notebook_cell(w->book, 2)), ==, "raw");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void command_activation(void)
+{
+    IocWindow *w = open_book();
+    ioc_editor_focus(w, 1);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ioc_editor_input(w, 1)));
+    GtkTextIter caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 5);
+    gtk_text_buffer_place_cursor(buffer, &caret);
+    GtkWidget *entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "split");
+    GtkWidget *split = command_row(entry, "Split at Cursor", "split");
+    g_assert_true(gtk_widget_is_sensitive(split));
+    ioc_window_enable(w, "split", FALSE);
+    g_assert_false(gtk_widget_is_sensitive(split));
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_true(gtk_widget_get_mapped(entry));
+    g_assert_cmpuint(w->rows->len, ==, 4);
+    ioc_window_update(w);
+    g_assert_true(gtk_widget_is_sensitive(split));
+    g_signal_emit_by_name(entry, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry) && w->rows->len == 5);
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 1))->str, ==, "first");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 2))->str, ==, "()");
+
+    entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "output");
+    GtkWidget *row = command_row(entry, "Clear All Outputs…", "clear-all");
+    g_assert_true(gtk_widget_activate(row));
+    AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
+    g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
+    g_assert_true(adw_alert_dialog_has_response(ADW_ALERT_DIALOG(dialog), "clear"));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "commands"));
+    g_assert_false(gtk_widget_get_mapped(entry));
+    adw_dialog_close(dialog);
+    WAIT_UNTIL(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "commands"));
+    g_assert_cmpuint(ioc_cell_output_count(ioc_notebook_cell(w->book, 3)), ==, 1);
+
+    guint before = gtk_bitset_get_minimum(w->selection);
+    entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "markdown above");
+    g_signal_emit_by_name(entry, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry) && w->rows->len == 6);
+    g_assert_cmpstr(ioc_cell_kind(ioc_notebook_cell(w->book, before)), ==, "markdown");
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -373,5 +519,8 @@ int main(int argc, char **argv)
     g_test_add_func("/cell-menu/safe-areas", safe_areas);
     g_test_add_func("/cell-menu/reading", reading);
     g_test_add_func("/cell-menu/lifetime", lifetime);
+    g_test_add_func("/commands/search", command_search);
+    g_test_add_func("/commands/activation", command_activation);
+    g_test_add_func("/commands/refine", command_refine);
     return g_test_run();
 }

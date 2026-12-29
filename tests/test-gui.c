@@ -9,8 +9,10 @@
 
 #include <epoxy/gl.h>
 
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <gtksourceview/gtksource.h>
 
@@ -344,13 +346,31 @@ static void clean_save_conflict(void)
         respond(window, "close");
         WAIT_UNTIL(!dialog(window));
         g_assert_false(ioc_notebook_is_dirty(window->book));
+        g_assert_true(ioc_window_needs_save(window));
+        g_assert_nonnull(strstr(adw_window_title_get_title(window->title), "Original changed or missing"));
         g_assert_cmpstr(ioc_notebook_path(window->book), ==, path);
         g_assert_cmpint(g_file_test(path, G_FILE_TEST_EXISTS), ==, i);
+        action(window, "win.close");
+        respond(window, "cancel");
+        WAIT_UNTIL(!dialog(window));
+        if (!i) {
+            g_assert_true(g_file_set_contents(path, original, -1, NULL));
+            action(window, "win.save");
+            WAIT_UNTIL(!window->busy);
+            g_assert_null(dialog(window));
+            g_assert_false(ioc_window_needs_save(window));
+        }
     }
+    ioc_window_save(window, path);
+    WAIT_UNTIL(!window->busy);
+    respond(window, "close");
+    WAIT_UNTIL(!dialog(window));
+    g_assert_true(ioc_window_needs_save(window));
     ioc_window_save(window, copy);
     WAIT_UNTIL(!window->busy);
     g_assert_null(dialog(window));
     g_assert_cmpstr(ioc_notebook_path(window->book), ==, copy);
+    g_assert_false(ioc_window_needs_save(window));
     g_autofree char *saved = NULL, *external = NULL;
     g_assert_true(g_file_get_contents(copy, &saved, NULL, NULL));
     g_assert_true(g_file_get_contents(path, &external, NULL, NULL));
@@ -403,8 +423,12 @@ static gboolean dismiss_picker(IocWindow *window)
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 
+static gboolean separate_display_client(void);
+
 static void cancel_picker(void)
 {
+    if (separate_display_client())
+        return;
     IocWindow *window = open_window(NULL);
     gtk_text_buffer_set_text(buffer(window, 0), "unsaved", -1);
     action(window, "win.open");
@@ -479,6 +503,186 @@ static char *draft_record(const char *root)
     return g_file_test(path, G_FILE_TEST_IS_REGULAR) ? g_steal_pointer(&path) : NULL;
 }
 
+static IocWindow *draft_window(IocDraftStore *store, const char *path)
+{
+    g_assert_nonnull(store);
+    g_autoptr(IocNotebook) original = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(original, path, NULL));
+    IocWindow *window = open_window(path);
+    g_assert_null(dialog(window));
+    ioc_recovery_start(app, store);
+    WAIT_UNTIL(enabled(window, "drafts"));
+    return window;
+}
+
+/* Isolate long checkpoint waits and picker teardown from other windows' late
+ * frame timings on viewerless Broadway without making GTK warnings nonfatal. */
+static gboolean separate_display_client(void)
+{
+    if (g_test_subprocess() || g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        return FALSE;
+    g_test_trap_subprocess(NULL, 25 * G_TIME_SPAN_SECOND, 0);
+    g_test_trap_assert_passed();
+    return TRUE;
+}
+
+static void lost_original(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-lost-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *window = draft_window(store, path);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    action(window, "win.save");
+    respond(window, "close");
+    WAIT_UNTIL(!dialog(window));
+    g_assert_true(ioc_window_needs_save(window));
+    g_assert_false(ioc_notebook_is_dirty(window->book));
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    action(window, "win.close");
+    respond(window, "save");
+    WAIT_UNTIL(window->picker);
+    WAIT_UNTIL(!window->picker || dismiss_picker(window));
+    WAIT_UNTIL(!window->picker);
+    g_assert_false(window->close_after_save);
+    g_assert_true(ioc_window_needs_save(window));
+    g_assert_true(g_file_test(record, G_FILE_TEST_IS_REGULAR));
+    action(window, "win.close");
+    respond(window, "discard");
+    WAIT_UNTIL(!gtk_application_get_windows(app));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void blocked_save(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-busy-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *window = draft_window(store, path);
+    g_autofd int lock = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    g_assert_cmpint(flock(lock, LOCK_EX), ==, 0);
+    action(window, "win.save");
+    WAIT_UNTIL(!window->busy && dialog(window));
+    g_assert_nonnull(strstr(adw_alert_dialog_get_body(ADW_ALERT_DIALOG(dialog(window))), "busy"));
+    respond(window, "close");
+    WAIT_UNTIL(!dialog(window));
+    g_assert_false(ioc_window_needs_save(window));
+
+    IocCell *cell = ioc_notebook_cell(window->book, 0);
+    guint64 count = 1;
+    g_assert_true(ioc_cell_set_execution(cell, &count, "[]", NULL));
+    ioc_window_update(window);
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    GStatBuf before, after;
+    g_assert_cmpint(g_stat(record, &before), ==, 0);
+    count = 2;
+    g_assert_true(ioc_cell_set_execution(cell, &count, "[]", NULL));
+    action(window, "win.save");
+    g_assert_true(window->busy);
+    gtk_window_close(GTK_WINDOW(window));
+    count = 3;
+    const char *outputs = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"late\"}]";
+    g_assert_true(ioc_cell_set_execution(cell, &count, outputs, NULL));
+    ioc_window_update(window);
+    WAIT_UNTIL(!window->busy && dialog(window));
+    g_assert_nonnull(strstr(adw_alert_dialog_get_body(ADW_ALERT_DIALOG(dialog(window))), "busy"));
+    g_assert_true(ioc_notebook_is_dirty(window->book));
+    respond(window, "close");
+    WAIT_UNTIL(enabled(window, "save-as") && enabled(window, "close"));
+    WAIT_UNTIL(g_stat(record, &after) == 0 && after.st_ino != before.st_ino);
+    gtk_window_destroy(GTK_WINDOW(window));
+    g_assert_cmpint(flock(lock, LOCK_UN), ==, 0);
+    g_autoptr(IocNotebook) disk = ioc_notebook_open(path, NULL);
+    g_assert_nonnull(disk);
+    g_assert_false(ioc_cell_execution_count(ioc_notebook_cell(disk, 0), &count));
+    g_autofree char *folder = g_path_get_dirname(record);
+    g_autofree char *id = g_path_get_basename(folder);
+    g_autoptr(IocDraft) lease = NULL;
+    WAIT_UNTIL((lease = ioc_draft_claim(store, id, NULL)) != NULL);
+    g_autoptr(IocDraftRecord) saved = ioc_draft_load(lease, NULL);
+    g_assert_nonnull(saved);
+    g_autoptr(IocNotebook) draft = ioc_notebook_parse(saved->json, saved->length, NULL);
+    g_assert_nonnull(draft);
+    check_execution(ioc_notebook_cell(draft, 0), 3, outputs);
+    g_assert_true(ioc_draft_discard(lease, NULL));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static guint draft_count(const char *root)
+{
+    g_autoptr(GDir) dir = g_dir_open(root, 0, NULL);
+    g_assert_nonnull(dir);
+    const char *id;
+    guint count = 0;
+    while ((id = g_dir_read_name(dir))) {
+        g_autofree char *path = g_build_filename(root, id, "record", NULL);
+        count += g_file_test(path, G_FILE_TEST_IS_REGULAR);
+    }
+    return count;
+}
+
+static void competing_windows(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-windows-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autofree char *copy = g_build_filename(dir, "copy.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *a = draft_window(store, path);
+    IocWindow *b = open_window(path);
+    gtk_text_buffer_insert_at_cursor(buffer(a, 0), "one", -1);
+    gtk_text_buffer_insert_at_cursor(buffer(b, 0), "two", -1);
+    WAIT_UNTIL(draft_count(root) == 2);
+    action(a, "win.save");
+    action(b, "win.save");
+    WAIT_UNTIL(!a->busy && !b->busy);
+    IocWindow *loser = dialog(a) ? a : b;
+    IocWindow *winner = loser == a ? b : a;
+    g_assert_null(dialog(winner));
+    g_assert_false(ioc_window_needs_save(winner));
+    g_assert_true(ioc_notebook_is_dirty(loser->book));
+    respond(loser, "close");
+    WAIT_UNTIL(!dialog(loser) && ioc_recovery_can_reuse(winner));
+    g_assert_cmpuint(draft_count(root), ==, 1);
+    gtk_text_buffer_undo(buffer(loser, 0));
+    g_assert_false(ioc_notebook_is_dirty(loser->book));
+    g_assert_true(ioc_window_needs_save(loser));
+    gtk_text_buffer_redo(buffer(loser, 0));
+    ioc_window_save(loser, copy);
+    WAIT_UNTIL(!loser->busy && ioc_recovery_can_reuse(loser));
+    g_assert_false(ioc_window_needs_save(loser));
+    g_autoptr(IocNotebook) first = ioc_notebook_open(path, NULL);
+    g_autoptr(IocNotebook) second = ioc_notebook_open(copy, NULL);
+    g_assert_nonnull(first);
+    g_assert_nonnull(second);
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(first, 0))->str, ==, winner == a ? "one" : "two");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(second, 0))->str, ==, loser == a ? "one" : "two");
+    gtk_window_destroy(GTK_WINDOW(a));
+    gtk_window_destroy(GTK_WINDOW(b));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_unlink(copy), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void recovery_checkpoint(void)
 {
     g_autofree char *dir = g_dir_make_tmp("iocaste-drafts-XXXXXX", NULL);
@@ -525,8 +729,93 @@ static void recovery_checkpoint(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static GtkWidget *widget_part(GtkWidget *root, GType type, const char *name);
+
+static void recovery_warning(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-coverage-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "large.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_autofree char *text = g_strnfill(17 * 1024 * 1024, 'a');
+    g_autofree char *out = g_strdup_printf("[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"%s\"}]", text);
+    g_clear_pointer(&text, g_free);
+    guint64 count = 1;
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 0), &count, out, NULL));
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    IocWindow *w = open_window(path);
+    ioc_recovery_start(app, store);
+    WAIT_UNTIL(enabled(w, "drafts"));
+    IocCell *cell = ioc_notebook_cell(w->book, 0);
+    for (guint pass = 0; pass < 2; pass++) {
+        count++;
+        out[strlen(out) - 4] = 'b';
+        g_assert_true(ioc_cell_set_execution(cell, &count, out, NULL));
+        ioc_window_update(w);
+        AdwBanner *banner = NULL;
+        WAIT_UNTIL((banner = ADW_BANNER(widget_part(GTK_WIDGET(w), ADW_TYPE_BANNER, NULL))) && adw_banner_get_revealed(banner));
+        g_assert_nonnull(strstr(adw_banner_get_title(banner), "conservative size estimate"));
+        g_assert_nonnull(strstr(adw_banner_get_title(banner), pass ? "draft is stale" : "No confirmed recovery draft"));
+        if (!pass) {
+            count++;
+            g_assert_true(ioc_cell_set_execution(cell, &count, "[]", NULL));
+            ioc_window_update(w);
+            WAIT_UNTIL(!adw_banner_get_revealed(banner));
+            g_assert_cmpuint(draft_count(root), ==, 1);
+        } else {
+            action(w, "win.save");
+            WAIT_UNTIL(!w->busy && !adw_banner_get_revealed(banner) && ioc_recovery_can_reuse(w));
+            g_assert_false(ioc_window_needs_save(w));
+        }
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void recovery_quota(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-quota-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *w = draft_window(store, path);
+    g_autoptr(GPtrArray) active = g_ptr_array_new_with_free_func((GDestroyNotify)ioc_draft_free);
+    for (guint i = 0; i < IOC_DRAFT_MAX_RECORDS; i++) {
+        IocDraft *draft = ioc_draft_create(store, NULL);
+        g_assert_nonnull(draft);
+        g_assert_true(ioc_draft_write(draft, "{}", 2, 1, NULL, NULL, NULL));
+        g_ptr_array_add(active, draft);
+    }
+    gtk_text_buffer_set_text(buffer(w, 0), "unsaved", -1);
+    AdwBanner *banner = NULL;
+    WAIT_UNTIL((banner = ADW_BANNER(widget_part(GTK_WIDGET(w), ADW_TYPE_BANNER, NULL))) && adw_banner_get_revealed(banner));
+    g_assert_nonnull(strstr(adw_banner_get_title(banner), "quota is full"));
+    g_assert_nonnull(strstr(adw_banner_get_title(banner), "No confirmed recovery draft"));
+    action(w, "win.drafts");
+    WAIT_UNTIL(ioc_recovery_can_reuse(w));
+    g_assert_false(adw_banner_get_revealed(banner));
+    g_assert_true(ioc_window_needs_save(w));
+    for (guint i = 0; i < active->len; i++)
+        g_assert_true(ioc_draft_discard(active->pdata[i], NULL));
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void recovery_copy(void)
 {
+    if (separate_display_client())
+        return;
     g_autofree char *dir = g_dir_make_tmp("iocaste-copy-XXXXXX", NULL);
     g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
     g_autofree char *path = g_build_filename(dir, "copy.ipynb", NULL);
@@ -550,6 +839,7 @@ static void recovery_copy(void)
         WAIT_UNTIL(dialog(window));
         const char *body = adw_alert_dialog_get_body(ADW_ALERT_DIALOG(dialog(window)));
         g_assert_nonnull(strstr(body, "work.ipynb"));
+        g_assert_nonnull(strstr(body, "older than the original"));
         respond(window, pass ? "recover" : "later");
         WAIT_UNTIL(!dialog(window));
         if (!pass) {
@@ -584,6 +874,17 @@ static void recovery_copy(void)
                 WAIT_UNTIL(!copy->picker);
                 g_assert_true(ioc_window_needs_save(copy));
                 g_assert_true(g_file_test(record, G_FILE_TEST_IS_REGULAR));
+                g_assert_true(g_file_set_contents(path, "outside", -1, NULL));
+                ioc_window_save(copy, path);
+                WAIT_UNTIL(!copy->busy && dialog(copy));
+                g_assert_null(ioc_notebook_path(copy->book));
+                g_assert_true(ioc_window_needs_save(copy));
+                g_autofree char *external = NULL;
+                g_assert_true(g_file_get_contents(path, &external, NULL, NULL));
+                g_assert_cmpstr(external, ==, "outside");
+                respond(copy, "close");
+                WAIT_UNTIL(!dialog(copy));
+                g_assert_cmpint(g_unlink(path), ==, 0);
                 ioc_window_save(copy, path);
                 WAIT_UNTIL(!copy->busy && ioc_recovery_can_reuse(copy));
                 g_assert_false(ioc_window_needs_save(copy));
@@ -1124,6 +1425,41 @@ static void offline_driver(void)
     g_assert_true(g_subprocess_get_successful(suite));
     g_assert_nonnull(strstr(listing, "/gui/offline-outputs"));
     g_assert_null(strstr(listing, "/live/"));
+}
+
+static void language_hints(void)
+{
+    static const char json[] = "{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{"
+        "\"kernelspec\":{\"name\":\"example\",\"display_name\":\"Example\",\"language\":\"unknown-dialect\"},"
+        "\"language_info\":{\"name\":\"python\",\"mimetype\":\"text/x-sh\"}},\"cells\":["
+        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"42\",\"outputs\":[],\"execution_count\":null},"
+        "{\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"# Title\"}]}";
+    IocWindow *window = open_window(NULL);
+    IocNotebook *book = ioc_notebook_parse(json, sizeof json - 1, NULL);
+    g_assert_nonnull(book);
+    ioc_editor_reset(window, book);
+    WAIT_UNTIL(!window->build_source);
+    g_assert_cmpstr(syntax(window, 0), ==, "python3");
+    g_assert_cmpstr(ioc_notebook_language(book), ==, "unknown-dialect");
+    CylleneKernelInfo shell = { .language_name = "unknown-shell", .mimetype = "text/x-sh" };
+    ioc_editor_highlight(window, &shell);
+    g_assert_cmpstr(syntax(window, 0), ==, "sh");
+    g_assert_cmpstr(syntax(window, 1), ==, "markdown");
+    g_assert_false(ioc_notebook_is_dirty(book));
+    g_assert_true(ioc_notebook_set_kernel(book, "other", "Other", "unknown-other", NULL));
+    ioc_editor_highlight(window, NULL);
+    g_assert_null(syntax(window, 0));
+    ioc_editor_highlight(window, &(CylleneKernelInfo){ .language_name = "Python" });
+    g_assert_cmpstr(syntax(window, 0), ==, "python3");
+    g_assert_true(ioc_notebook_set_kernel(book, "known", "Known", "python", NULL));
+    ioc_editor_highlight(window, &shell);
+    g_assert_cmpstr(syntax(window, 0), ==, "python3");
+    g_assert_true(ioc_notebook_set_kernel(book, NULL, NULL, NULL, NULL));
+    ioc_editor_highlight(window, NULL);
+    g_assert_cmpstr(syntax(window, 0), ==, "python3");
+    g_assert_cmpint(window->phase, ==, IOC_OFF);
+    g_assert_false(ioc_notebook_is_dirty(book));
+    gtk_window_destroy(GTK_WINDOW(window));
 }
 
 static void missing_kernel(void)
@@ -3217,6 +3553,46 @@ static void overlay_pixels(GBytes *pixels, gboolean below)
         g_assert_cmpuint(red, >, green * 1.5);
         g_assert_cmpuint(blue, ==, 0);
     }
+}
+
+/* Project a receding path with several short segments per pixel. The faint
+ * end cap of one segment must not occlude the next segment's center. */
+static void dense_path(void)
+{
+    IocWindow *window = open_window(NULL);
+    g_autoptr(IocOutput) out = ioc_output_new();
+    g_autoptr(GString) ramp = g_string_new("0");
+    g_autoptr(GString) zero = g_string_new("0");
+    for (int i = 1; i <= 512; i++) {
+        g_string_append_printf(ramp, ",%d", i);
+        g_string_append(zero, ",0");
+    }
+    g_autofree char *plot = g_strdup_printf("{\"data\":{\"" IOC_MESH_MIME "\":{\"data\":["
+        "{\"type\":\"scatter3d\",\"mode\":\"lines\",\"line\":{\"width\":3,\"color\":\"red\"},"
+        "\"x\":[%s],\"y\":[%s],\"z\":[%s]},{\"type\":\"scatter3d\",\"mode\":\"markers\","
+        "\"x\":[0,512],\"y\":[0,512],\"z\":[0,0],\"marker\":{\"size\":12,\"color\":\"blue\"}}],"
+        "\"layout\":{\"scene\":{\"camera\":{\"eye\":{\"x\":0,\"y\":-2,\"z\":0},"
+        "\"projection\":{\"type\":\"orthographic\"}}}}}}}", ramp->str, ramp->str, zero->str);
+    g_assert_true(ioc_output_push(out, "display_data", plot, NULL));
+    ioc_results_show(g_ptr_array_index(window->rows, 0), NULL, out);
+    WAIT_UNTIL(area_at(window, 0, 0));
+    GtkWidget *area = area_at(window, 0, 0);
+    g_autoptr(GBytes) frame = mesh_pixels(area, 480);
+    const guint8 *p = g_bytes_get_data(frame, NULL);
+    guint blue = 0;
+    for (int x = 0; x < 480; x++) {
+        gboolean red = FALSE;
+        for (int y = 0; y < 340; y++) {
+            const guint8 *rgb = p + 4 * (480 * y + x);
+            red |= rgb[0] > 220 && rgb[1] < 35 && rgb[2] < 35;
+            blue += rgb[0] < 35 && rgb[1] < 35 && rgb[2] > 220;
+        }
+        if (ABS(x - 240) < 50)
+            g_assert_true(red);
+    }
+    g_assert_cmpuint(blue, >, 130);
+    check_export(area, frame, NULL);
+    gtk_window_destroy(GTK_WINDOW(window));
 }
 
 static void line_overlays(void)
@@ -5654,6 +6030,13 @@ static void m9_producers(void)
         WAIT_UNTIL(image_child(window, i, 0));
         GtkWidget *child = image_child(window, i, 0);
         if (g_strv_contains(fallbacks, id)) {
+            if (g_str_equal(id, "r-matrix") || g_str_equal(id, "r-frame")) {
+                g_assert_true(GTK_IS_BOX(child));
+                GtkWidget *link = gtk_widget_get_last_child(child);
+                g_assert_true(GTK_IS_BUTTON(link));
+                g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(link)), ==, "View Table");
+                child = gtk_widget_get_first_child(child);
+            }
             g_assert_true(GTK_IS_LABEL(child));
             /* Julia embeds ANSI colour escapes in its plain representation. */
             const char *expected = g_str_equal(id, "jl-prose") ? "  A formula: x^2" :
@@ -6013,6 +6396,7 @@ int main(int argc, char **argv)
     }
     if (g_getenv("M4_NOTEBOOK") || live_probe("M4_LIVE")) {
         g_test_add_func("/m4/overlays", line_overlays);
+        g_test_add_func("/m4/dense-path", dense_path);
         g_test_add_func("/m4/scenes", scene_controls);
         if (g_getenv("M4_NOTEBOOK"))
             g_test_add_func("/m4/notebook", overlay_notebook);
@@ -6116,6 +6500,7 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/replacing-graphics", replacing_graphics);
     g_test_add_func("/gui/long-output", long_output);
     g_test_add_func("/gui/missing-kernel", missing_kernel);
+    g_test_add_func("/gui/language-hints", language_hints);
     g_test_add_func("/gui/about", about);
     g_test_add_func("/gui/editing", editing);
     g_test_add_func("/gui/markdown-formatting", markdown_formatting);
@@ -6136,10 +6521,15 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/save-race", save_race);
     g_test_add_func("/gui/failed-save", failed_save);
     g_test_add_func("/gui/clean-save-conflict", clean_save_conflict);
+    g_test_add_func("/gui/lost-original", lost_original);
+    g_test_add_func("/gui/blocked-save", blocked_save);
+    g_test_add_func("/gui/competing-windows", competing_windows);
     g_test_add_func("/gui/delayed-edit", delayed_edit);
     g_test_add_func("/gui/delayed-open", delayed_open);
     g_test_add_func("/gui/recovery-checkpoint", recovery_checkpoint);
     g_test_add_func("/gui/recovery-copy", recovery_copy);
+    g_test_add_func("/gui/recovery-warning", recovery_warning);
+    g_test_add_func("/gui/recovery-quota", recovery_quota);
     g_test_add_func("/gui/failed-open", failed_open);
     g_test_add_func("/gui/cancel-picker", cancel_picker);
     g_test_add_func("/gui/read-only", read_only);

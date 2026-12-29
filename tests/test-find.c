@@ -63,6 +63,20 @@ static void toggle(Search *s, const char *name)
     gtk_toggle_button_set_active(button, !gtk_toggle_button_get_active(button));
 }
 
+static void choose_scope(Search *s, const char *name)
+{
+    GtkDropDown *drop = GTK_DROP_DOWN(lookup(s->bar, "GtkDropDown"));
+    g_assert_nonnull(drop);
+    GtkStringList *kinds = GTK_STRING_LIST(gtk_drop_down_get_model(drop));
+    for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(kinds)); i++) {
+        if (g_str_equal(gtk_string_list_get_string(kinds, i), name)) {
+            gtk_drop_down_set_selected(drop, i);
+            return;
+        }
+    }
+    g_error("Missing search scope: %s", name);
+}
+
 static void wait_count(Search *s, const char *expected)
 {
     WAIT_UNTIL(g_str_equal(gtk_label_get_text(s->count), expected));
@@ -196,6 +210,165 @@ static void outputs_and_undo(void)
 
 static const char hit_output[] = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hit output\"}]";
 
+static void source_scopes(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    const char *kinds[] = {"code", "markdown", "raw", "code", "markdown", "code"};
+    for (guint i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        IocCell *cell = i ? ioc_notebook_insert(book, i, kinds[i]) : ioc_notebook_cell(book, 0);
+        g_assert_true(ioc_cell_set_source(cell, i ? "hit" : "hit hit", -1, NULL));
+    }
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 0), NULL, hit_output, NULL));
+    Search s = open_book(book);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(0, 6);
+    gtk_bitset_remove(set, 1);
+    gtk_bitset_remove(set, 3);
+    ioc_editor_select_set(s.window, set, 0, 5);
+    action(&s, "win.replace");
+    toggle(&s, "Selection");
+    gtk_editable_set_text(s.query, "hit");
+    gtk_editable_set_text(s.replacement, "done");
+    wait_count(&s, "5 matches");
+    toggle(&s, "Outputs");
+    wait_count(&s, "6 matches");
+    g_signal_emit_by_name(s.all, "clicked");
+    choose_scope(&s, "Code only");  /* Cancel the mixed batch before its first slice. */
+    wait_count(&s, "3 matches");
+    action(&s, "win.find-next");
+    selection(&s, 0, 0, 3);
+    g_signal_emit_by_name(s.one, "clicked");
+    wait_count(&s, "1 / 2");
+    selection(&s, 0, 5, 8);
+    g_signal_emit_by_name(s.all, "clicked");
+    wait_count(&s, "0 matches");
+    choose_scope(&s, "Markdown only");  /* Keep the original set, not the current cell. */
+    wait_count(&s, "1 match");
+    action(&s, "win.find-next");
+    selection(&s, 4, 0, 3);
+    g_signal_emit_by_name(s.all, "clicked");
+    wait_count(&s, "0 matches");
+    const char *expected[] = {"done done", "hit", "hit", "hit", "done", "done"};
+    for (guint i = 0; i < G_N_ELEMENTS(expected); i++)
+        g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(book, i))->str, ==, expected[i]);
+    gtk_text_buffer_undo(buffer(&s, 4));
+    wait_count(&s, "1 match");
+    choose_scope(&s, "All sources");
+    wait_count(&s, "3 matches");  /* Raw, Markdown and the still-enabled output. */
+    toggle(&s, "Outputs");
+    wait_count(&s, "2 matches");
+    gtk_window_destroy(GTK_WINDOW(s.window));
+}
+
+static void output_scope(void)
+{
+    const char outputs[] = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hit\"},"
+        "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\" continued\"},"
+        "{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"text/plain\":\"hit result\"}},"
+        "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hit again\"}]";
+    IocNotebook *book = ioc_notebook_new();
+    IocCell *cell = ioc_notebook_cell(book, 0);
+    g_assert_true(ioc_cell_set_source(cell, "hit", -1, NULL));
+    g_assert_true(ioc_cell_set_execution(cell, NULL, outputs, NULL));
+    guint64 revision = ioc_notebook_revision(book);
+    Search s = open_book(book);
+    AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(s.window);
+    GtkWidget *reader = lookup(s.bar, "Open in Reader");
+    g_assert_nonnull(reader);
+    action(&s, "win.replace");
+    gtk_editable_set_text(s.query, "HiT");
+    gtk_editable_set_text(s.replacement, "oops");
+    wait_count(&s, "1 match");
+    action(&s, "win.find-next");
+    g_assert_true(gtk_widget_is_sensitive(s.one));
+    g_assert_false(gtk_widget_is_visible(reader));
+    g_signal_emit_by_name(s.all, "clicked");
+    choose_scope(&s, "Outputs only");
+    wait_count(&s, "3 matches");
+    g_assert_false(gtk_widget_is_sensitive(GTK_WIDGET(s.replacement)));
+    action(&s, "win.find-next");
+    wait_count(&s, "1 / 3");
+    g_assert_false(gtk_widget_is_sensitive(s.one));
+    g_assert_false(gtk_widget_is_sensitive(s.all));
+    g_signal_emit_by_name(s.one, "clicked");
+    g_signal_emit_by_name(s.all, "clicked");
+    g_assert_true(gtk_widget_is_visible(reader));
+    g_assert_false(gtk_widget_is_sensitive(reader));  /* Two streams share this block. */
+    int minimum;
+    gtk_widget_measure(s.bar, GTK_ORIENTATION_HORIZONTAL, -1, &minimum, NULL, NULL, NULL);
+    g_assert_cmpint(minimum, <=, 720);
+    g_signal_emit_by_name(reader, "clicked");
+    g_assert_null(adw_application_window_get_visible_dialog(window));
+    action(&s, "win.find-next");
+    g_assert_nonnull(strstr(gtk_label_get_text(s.context), "Output block 2"));
+    g_assert_true(gtk_widget_is_sensitive(reader));
+    g_assert_null(adw_application_window_get_visible_dialog(window));
+    g_signal_emit_by_name(reader, "clicked");
+    WAIT_UNTIL(adw_application_window_get_visible_dialog(window));
+    AdwDialog *dialog = adw_application_window_get_visible_dialog(window);
+    GtkWidget *spin = lookup(GTK_WIDGET(dialog), "GtkSpinButton");
+    GtkWidget *query = lookup(GTK_WIDGET(dialog), "GtkEntry");
+    g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)), ==, 3);
+    g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(query)), ==, "HiT");
+    adw_dialog_close(dialog);
+    WAIT_UNTIL(!adw_application_window_get_visible_dialog(window));
+    wait_count(&s, "3 matches");
+    action(&s, "win.find-previous");
+    g_assert_true(gtk_widget_is_sensitive(reader));  /* The final stream stands alone. */
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    guint64 count = 5;
+    g_assert_true(ioc_cell_set_execution(cell, &count, outputs, NULL));
+    g_signal_emit_by_name(reader, "clicked");  /* Stale even before the window refresh. */
+    g_assert_null(adw_application_window_get_visible_dialog(window));
+    ioc_window_update(s.window);
+    choose_scope(&s, "All sources");
+    wait_count(&s, "1 match");
+    g_assert_true(gtk_widget_is_sensitive(s.all));
+    gtk_window_destroy(GTK_WINDOW(s.window));
+}
+
+static gboolean log_hit_visible(GtkTextView *view, const GtkTextIter *hit)
+{
+    GdkRectangle line, visible;
+    gtk_text_view_get_iter_location(view, hit, &line);
+    gtk_text_view_get_visible_rect(view, &visible);
+    return line.y >= visible.y && line.y + line.height <= visible.y + visible.height;
+}
+
+static void output_log(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    g_autoptr(GString) json = g_string_new("[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"");
+    for (guint i = 0; i < 600; i++)
+        g_string_append(json, "λ reading\\n");
+    g_string_append(json, "Sun 03:45\\n");
+    while (json->len < IOC_OUTPUT_PREVIEW_LIMIT + 4096)
+        g_string_append(json, "more readings\\n");
+    g_string_append(json, "Sun 23:45\"}]");
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 0), NULL, json->str, NULL));
+    Search s = open_book(book);
+    action(&s, "win.find");
+    toggle(&s, "Outputs");
+    gtk_editable_set_text(s.query, "Sun 23:45");
+    wait_count(&s, "0 matches");
+    g_assert_true(gtk_widget_is_visible(GTK_WIDGET(s.context)));
+    g_assert_nonnull(strstr(gtk_label_get_text(s.context), "truncated"));
+    gtk_editable_set_text(s.query, "Sun 03:45");
+    wait_count(&s, "1 match");
+    action(&s, "win.find-next");
+    GtkWidget *output = g_object_get_data(g_ptr_array_index(s.window->rows, 0), "output");
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(gtk_widget_get_first_child(output));
+    GtkTextView *log = GTK_TEXT_VIEW(gtk_scrolled_window_get_child(scroll));
+    GtkTextBuffer *text = gtk_text_view_get_buffer(log);
+    GtkTextIter a, b;
+    g_assert_true(gtk_text_buffer_get_selection_bounds(text, &a, &b));
+    g_autofree char *hit = gtk_text_buffer_get_text(text, &a, &b, FALSE);
+    g_assert_cmpstr(hit, ==, "Sun 03:45");
+    WAIT_UNTIL(log_hit_visible(log, &a));
+    g_assert_true(gtk_widget_is_sensitive(lookup(s.bar, "Open in Reader")));
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(s.window)), GTK_WIDGET(s.query)));
+    gtk_window_destroy(GTK_WINDOW(s.window));
+}
+
 static Search disjoint_search(void)
 {
     IocNotebook *book = ioc_notebook_new();
@@ -235,6 +408,11 @@ static void disjoint_find(void)
     g_assert_false(gtk_widget_is_sensitive(s.one));
     action(&s, "win.find-next");
     selection(&s, 3, 0, 3);
+    choose_scope(&s, "Outputs only");
+    wait_count(&s, "3 matches");
+    action(&s, "win.find-previous");
+    g_assert_cmpuint(s.window->selected, ==, 5);
+    g_assert_false(gtk_widget_is_sensitive(s.all));
     gtk_window_destroy(GTK_WINDOW(s.window));
 }
 
@@ -522,6 +700,9 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/find/navigation", navigation);
     g_test_add_func("/find/outputs-undo", outputs_and_undo);
+    g_test_add_func("/find/scope/sources", source_scopes);
+    g_test_add_func("/find/scope/outputs", output_scope);
+    g_test_add_func("/find/output-log", output_log);
     g_test_add_func("/find/disjoint/navigation", disjoint_find);
     g_test_add_func("/find/disjoint/replace-all", disjoint_replace_all);
     g_test_add_data_func("/find/disjoint/move", "win.move-up", disjoint_stale);

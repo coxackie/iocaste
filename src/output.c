@@ -13,11 +13,13 @@ static const char *const types[] = {
 
 /* A single update can replace several outputs. Share the new document, not
  * the original result type/count, and release superseded images immediately. */
-typedef struct {
+typedef struct IocPayload {
     yyjson_doc *doc;
     guint revision;
     yyjson_val *id;
     gsize update_cost;
+    gboolean checked;
+    IocTableKind table;
 } Payload;
 
 typedef struct {
@@ -56,6 +58,42 @@ static void payload_clear(gpointer data)
     yyjson_doc_free(payload->doc);
 }
 
+IocPayload *ioc_payload_ref(IocPayload *payload)
+{
+    return g_rc_box_acquire(payload);
+}
+
+void ioc_payload_unref(IocPayload *payload)
+{
+    g_rc_box_release_full(payload, payload_clear);
+}
+
+IocTableKind ioc_block_table_kind(const IocBlock *block)
+{
+    Payload *payload = block->payload;
+    if (payload && payload->checked)
+        return payload->table;
+    yyjson_val *data = ioc_table_data(block->record);
+    IocTableKind kind = IOC_TABLE_NONE;
+    for (guint i = 0; data && i < IOC_TABLE_NONE; i++) {
+        g_autoptr(IocTable) table = ioc_table_parse(data, i);
+        if (table) {
+            kind = i;
+            break;
+        }
+    }
+    if (payload) {
+        payload->checked = TRUE;
+        payload->table = kind;
+    }
+    return kind;
+}
+
+IocTable *ioc_payload_table(IocPayload *payload)
+{
+    return ioc_table_parse(ioc_table_data(yyjson_doc_get_root(payload->doc)), payload->table);
+}
+
 static yyjson_val *display_id(yyjson_doc *doc)
 {
     yyjson_val *transient = yyjson_obj_get(yyjson_doc_get_root(doc), "transient");
@@ -73,7 +111,7 @@ static void watch_free(gpointer data)
 {
     Watch *watch = data;
     if (watch->latest)
-        g_rc_box_release_full(watch->latest, payload_clear);
+        ioc_payload_unref(watch->latest);
     g_free(watch);
 }
 
@@ -81,7 +119,7 @@ static void item_clear(gpointer data)
 {
     Item *item = data;
     if (item->payload)
-        g_rc_box_release_full(item->payload, payload_clear);
+        ioc_payload_unref(item->payload);
     if (item->text) {
         g_string_free(item->name, TRUE);
         g_string_free(item->text, TRUE);
@@ -250,15 +288,15 @@ static void update_displays(IocOutput *out, yyjson_doc *doc)
     out->watched_cost = out->watched_cost - prior + remote * replacement->update_cost;
     for (guint i = 0; i < local; i++) {
         Item *item = &g_array_index(out->items, Item, indices[i]);
-        g_rc_box_release_full(item->payload, payload_clear);
-        item->payload = g_rc_box_acquire(replacement);
+        ioc_payload_unref(item->payload);
+        item->payload = ioc_payload_ref(replacement);
     }
     if (watch) {
         if (watch->latest)
-            g_rc_box_release_full(watch->latest, payload_clear);
-        watch->latest = g_rc_box_acquire(replacement);
+            ioc_payload_unref(watch->latest);
+        watch->latest = ioc_payload_ref(replacement);
     }
-    g_rc_box_release_full(replacement, payload_clear);
+    ioc_payload_unref(replacement);
 }
 
 gboolean ioc_output_push(IocOutput *out, const char *type, const char *content_json, GError **error)
@@ -387,8 +425,17 @@ IocOutput *ioc_output_replacement(const IocOutput *previous, yyjson_val *records
             const Item *old = &g_array_index(previous->items, Item, index);
             if (old->kind == kind && yyjson_doc_get_read_size(old->payload->doc) == size) {
                 g_autofree char *prior = yyjson_write(old->payload->doc, 0, NULL);
-                if (prior && g_str_equal(json, prior))
-                    g_array_index(out->items, Item, index).payload->revision = old->payload->revision;
+                if (prior && g_str_equal(json, prior)) {
+                    Item *item = &g_array_index(out->items, Item, index);
+                    /* Share unchanged widget records across views and updates.
+                     * A charged display update belongs to its original accumulator. */
+                    if (!old->payload->update_cost) {
+                        ioc_payload_unref(item->payload);
+                        item->payload = ioc_payload_ref(old->payload);
+                    } else {
+                        item->payload->revision = old->payload->revision;
+                    }
+                }
             }
         }
     }
@@ -482,13 +529,28 @@ char *ioc_output_feedback(IocOutput *out, gsize budget)
 #define BLOCK_LIMIT 256
 #define SPAN_LIMIT 512
 #define COPY_LIMIT (64 * 1024)
+#define REPORT_BLOCK_LIMIT 2048u
+#define REPORT_WORK_LIMIT (4 * IOC_OUTPUT_REPORT_LIMIT)
+#define REPORT_SPAN_LIMIT 16384u
+#define TRUNCATED "\n[… output truncated …]"
+#define JSON_OMITTED "[… output truncated: application/json omitted …]"
+
+typedef struct {
+    char *text;
+    gboolean truncated;
+} Summary;
 
 typedef struct {
     GPtrArray *blocks;
     GString *text;
-    guint used, work, inspected, ordinal;
-    guint limit;  /* The full-text reader has a separate, single-output budget. */
+    guint used, work, inspected, ordinal, stream_ordinal;
+    guint limit;  /* Excludes space reserved for upcoming error summaries. */
+    Summary *errors;
+    guint remaining_errors;
     gboolean truncated, marked;
+    gboolean report, omitted, json_omitted;
+    guint notices, unstyled;
+    char *json_buffer;
     gboolean start, cr, stderr_stream;
     const char *stream;
     gsize name_len, line;
@@ -500,10 +562,15 @@ typedef struct {
     GArray *spans;
 } Preview;
 
+static guint work_limit(const Preview *p)
+{
+    return p->report ? REPORT_WORK_LIMIT : WORK_LIMIT;
+}
+
 /* Bound invisible work too: empty elements and discarded terminal sequences. */
 static gboolean more(Preview *p)
 {
-    if (++p->work > 4 * p->limit)
+    if (++p->work > (p->blocks ? work_limit(p) : 4 * p->limit))
         p->truncated = TRUE;
     return !p->truncated;
 }
@@ -515,7 +582,7 @@ static yyjson_val *preview_get(Preview *p, yyjson_val *obj, const char *field)
     size_t i, n;
     yyjson_val *key, *value;
     yyjson_obj_foreach(obj, i, n, key, value) {
-        if (p->truncated || p->inspected >= WORK_LIMIT) {
+        if (p->truncated || p->inspected >= work_limit(p)) {
             p->truncated = TRUE;
             break;
         }
@@ -617,16 +684,20 @@ static void style_char(Preview *p, guint start)
             return;
         }
     }
-    if (p->span_count < SPAN_LIMIT) {
+    if (p->span_count < (p->report ? REPORT_SPAN_LIMIT : SPAN_LIMIT)) {
         IocSpan span = { start, p->text->len, p->foreground, p->bold };
         g_array_append_val(p->spans, span);
         p->span_count++;
+    } else if (p->report && !p->unstyled) {
+        p->unstyled = p->text->len;
     }
 }
 
 static void discard_line(Preview *p)
 {
     g_string_truncate(p->text, p->line);
+    if (p->unstyled > p->line)
+        p->unstyled = 0;
     while (p->spans && p->spans->len) {
         IocSpan *last = &g_array_index(p->spans, IocSpan, p->spans->len - 1);
         if (last->start < p->line) {
@@ -703,12 +774,23 @@ char *ioc_output_plain_text(yyjson_val *value)
 
 static void preview_stream(Preview *p, const char *name, gsize len)
 {
+    /* Control sequences and carriage returns can span records in one preview. */
+    p->stream_ordinal = p->stream || p->text->len ? G_MAXUINT : p->ordinal;
     if (!name) {
         name = "stdout";
         len = strlen(name);
     }
-    if (p->stream && p->name_len == len && !memcmp(p->stream, name, len))
-        return;
+    if (p->stream && p->name_len == len) {
+        if (p->report) {
+            if (len > REPORT_WORK_LIMIT - p->inspected) {
+                p->truncated = TRUE;
+                return;
+            }
+            p->inspected += len;
+        }
+        if (!memcmp(p->stream, name, len))
+            return;
+    }
     reset_run(p, TRUE);
     p->stream = name;
     p->name_len = len;
@@ -723,20 +805,35 @@ static void block_free(gpointer data)
     g_free(block);
 }
 
-static void flush(Preview *p, yyjson_val *data, yyjson_val *metadata, guint revision)
+static IocBlock *flush(Preview *p, yyjson_val *data, yyjson_val *metadata, guint revision)
 {
-    if (p->truncated && !p->marked) {
-        g_string_append(p->text, "\n[… output truncated …]");
+    guint bytes = p->text->len;
+    if (p->report && (p->truncated || p->unstyled)) {
+        const char *notice = p->json_omitted ? JSON_OMITTED :
+                             p->truncated ? TRUNCATED : "\n[… output styling truncated …]";
+        p->notices += strlen(notice);
+        g_string_append(p->text, notice);
+    } else if (p->truncated && !p->marked) {
+        g_string_append(p->text, TRUNCATED);
         p->marked = TRUE;
     }
     if (!p->text->len && !data)
-        return;
+        return NULL;
     IocBlock *block = g_new0(IocBlock, 1);
-    *block = (IocBlock){ g_strdup(p->text->str), data, metadata, revision, g_steal_pointer(&p->spans),
-                         p->ordinal, p->truncated };
+    *block = (IocBlock){ .text = g_strdup(p->text->str), .data = data, .metadata = metadata,
+                         .revision = revision, .spans = g_steal_pointer(&p->spans),
+                         .ordinal = p->stream_ordinal, .truncated = p->truncated || p->unstyled };
     g_ptr_array_add(p->blocks, block);
-    p->used += p->text->len;
+    p->used += p->report ? bytes : p->text->len;
+    if (p->report) {
+        /* A refused alternative is local to its bundle. Subsequent records
+         * still share the running budgets, not the previous omission flag. */
+        p->truncated = p->json_omitted = FALSE;
+        p->unstyled = 0;
+    }
     g_string_truncate(p->text, 0);
+    p->stream_ordinal = G_MAXUINT;
+    return block;
 }
 
 /* Validate the whole nbformat string array before using any part of it. */
@@ -796,15 +893,28 @@ static gboolean preview_json(Preview *p, yyjson_val *value)
 {
     if (!value)
         return FALSE;
-    gsize budget = MIN(PREVIEW_LIMIT - p->used, WORK_LIMIT - p->inspected);
+    /* fits_json charges even a raw number one extra byte for its node. */
+    gsize budget = MIN(p->limit - p->used + p->report, work_limit(p) - p->inspected);
     gsize room = budget;
     gboolean fits = fits_json(value, 0, &room);
     p->inspected += budget - room;
     if (!fits)
         return FALSE;
     size_t len;
-    g_autofree char *json = yyjson_val_write(value, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
-    if (!json || len > PREVIEW_LIMIT - p->used)
+    g_autofree char *owned = NULL;
+    const char *json;
+    if (p->report) {
+        /* yyjson reserves worst-case escaping (six bytes per input byte)
+         * even for a single unescaped string. Limit the actual result below. */
+        gsize size = 6 * IOC_OUTPUT_REPORT_LIMIT + 4096;
+        if (!p->json_buffer)
+            p->json_buffer = g_malloc(size);
+        json = p->json_buffer;
+        len = yyjson_val_write_buf(p->json_buffer, size, value, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL);
+    } else {
+        json = owned = yyjson_val_write(value, YYJSON_WRITE_PRETTY_TWO_SPACES, &len);
+    }
+    if (!json || !len || len > p->limit - p->used)
         return FALSE;
     /* This is already literal JSON, including quoted strings and raw numbers,
      * not a terminal stream or a multiline text field. */
@@ -815,10 +925,13 @@ static gboolean preview_json(Preview *p, yyjson_val *value)
 static gboolean preview_mime(Preview *p, yyjson_val *value, gboolean plain, gsize limit)
 {
     gsize parts = yyjson_arr_size(value);
-    if (parts > MIN(PREVIEW_LIMIT, WORK_LIMIT - p->inspected))
-        return FALSE;
+    if (parts > MIN(p->report ? IOC_OUTPUT_REPORT_LIMIT : PREVIEW_LIMIT, work_limit(p) - p->inspected)) {
+        if (p->report)
+            p->truncated = TRUE;
+        return p->report;
+    }
     p->inspected += parts;
-    if (!fits_text(value, limit))
+    if (!fits_text(value, p->report ? G_MAXSIZE : limit))
         return FALSE;
     reset_run(p, plain);
     preview_field(p, value, FALSE);
@@ -827,8 +940,15 @@ static gboolean preview_mime(Preview *p, yyjson_val *value, gboolean plain, gsiz
 
 static void preview_bundle(Preview *p, yyjson_val *data)
 {
-    if (p->truncated || preview_json(p, preview_get(p, data, "application/json")))
+    if (p->truncated)
         return;
+    yyjson_val *json = preview_get(p, data, "application/json");
+    if (preview_json(p, json))
+        return;
+    if (p->report && json) {
+        p->truncated = p->json_omitted = TRUE;
+        return;
+    }
     yyjson_val *md = preview_get(p, data, "text/markdown");
     yyjson_val *plain = preview_get(p, data, "text/plain");
     yyjson_val *tex = preview_get(p, data, "text/latex");
@@ -846,8 +966,111 @@ static void preview_bundle(Preview *p, yyjson_val *data)
     preview_mime(p, tex, FALSE, G_MAXSIZE);
 }
 
-static void preview_output(Preview *p, Kind kind, yyjson_val *obj, guint revision)
+/* Filter the two fields independently: neither a huge name nor an unfinished
+ * terminal escape in it should swallow the message. The reader is all-or-none. */
+static Summary error_summary(Preview *p, yyjson_val *obj, guint limit)
 {
+    gboolean reader = !p->blocks;
+    g_autoptr(GString) text = g_string_new(NULL);
+    Preview field = { .text = text, .limit = reader ? limit : limit / 4, .inspected = p->inspected,
+                      .report = p->report };
+    yyjson_val *name = preview_get(&field, obj, "ename");
+    yyjson_val *value = preview_get(&field, obj, "evalue");
+    p->inspected = field.inspected;
+    if (yyjson_is_str(name))
+        preview_field(&field, name, FALSE);
+    p->work += field.work;
+    gboolean truncated = field.truncated;
+    if (field.truncated) {
+        if (reader)
+            return (Summary){0};
+        g_string_append(text, "…");
+    }
+    if (yyjson_is_str(value) && yyjson_get_len(value)) {
+        if (!text->len)
+            g_string_append(text, error_fallback(obj));
+        gsize before = text->len;
+        g_string_append(text, ": ");
+        gsize start = text->len;
+        field = (Preview){ .text = text, .limit = reader ? limit : limit - strlen("…") };
+        preview_field(&field, value, FALSE);
+        p->work += field.work;
+        if (field.truncated) {
+            if (reader)
+                return (Summary){0};
+            truncated = TRUE;
+            g_string_append(text, "…");
+        } else if (text->len == start) {
+            g_string_truncate(text, before);
+        }
+    }
+    return (Summary){ g_string_free(g_steal_pointer(&text), FALSE), truncated };
+}
+
+/* Only protocol errors get a reservation, shared across the cell. Leave at
+ * least half the text budget for normal output, including the tracebacks. */
+static void reserve_errors(Preview *p, yyjson_val **errors, guint count)
+{
+    if (!count)
+        return;
+    guint share = p->limit / 2 / count;
+    guint limit = (p->report ? share : MIN(1024u, share)) - 1;
+    p->errors = g_new(Summary, count);
+    p->remaining_errors = count;
+    for (guint i = 0; i < count; i++) {
+        Summary summary = error_summary(p, errors[i], limit);
+        p->limit -= 1 + strlen(*summary.text ? summary.text : error_fallback(errors[i]));
+        p->errors[count - 1 - i] = summary;
+    }
+}
+
+static guint preview_error(Preview *p, yyjson_val *obj)
+{
+    Summary entry = {0};
+    if (!p->blocks)
+        entry = error_summary(p, obj, p->limit);
+    else if (p->remaining_errors)
+        entry = p->errors[--p->remaining_errors];
+    g_autofree char *summary = entry.text;
+    if (!summary) {
+        p->truncated = TRUE;
+        return 0;
+    }
+    preview_field(p, preview_get(p, obj, "traceback"), TRUE);
+    if (p->report && entry.truncated)
+        p->truncated = TRUE;
+    const char *line = *summary ? summary : error_fallback(obj);
+    gsize length = strlen(line);
+    if (p->blocks)
+        p->limit += length + 1;
+    if (p->text->len && (!*summary || strstr(p->text->str, summary)))
+        return 0;
+    guint trace = p->text->len;
+    gboolean newline = trace && p->text->str[trace - 1] != '\n';
+    if (!p->blocks && trace + newline + length > p->limit) {
+        p->truncated = TRUE;
+        return 0;
+    }
+    if (newline)
+        g_string_append_c(p->text, '\n');
+    g_string_append_len(p->text, line, length);
+    return trace;
+}
+
+/* Reserve block slots as well as bytes: a long run of separate displays
+ * must not displace an already identified exception. */
+static gboolean report_room(Preview *p, Kind kind)
+{
+    if (kind == ERROR_OUTPUT || p->blocks->len + p->remaining_errors < REPORT_BLOCK_LIMIT)
+        return TRUE;
+    p->omitted = TRUE;
+    return FALSE;
+}
+
+static void preview_output(Preview *p, Kind kind, yyjson_val *obj, Payload *payload)
+{
+    if (p->report && !report_room(p, kind))
+        return;
     if (kind == STREAM) {
         yyjson_val *name = preview_get(p, obj, "name");
         preview_stream(p, yyjson_get_str(name), yyjson_get_len(name));
@@ -855,12 +1078,24 @@ static void preview_output(Preview *p, Kind kind, yyjson_val *obj, guint revisio
         return;
     }
     reset_run(p, TRUE);
-    if (kind == RESULT || kind == DISPLAY) {
-        /* Always reserve a separate position for a bundle. Text truncation
-         * must not hide a subsequent image or collapse two distinct results. */
+    if (kind == RESULT || kind == DISPLAY || kind == ERROR_OUTPUT) {
+        /* Keep the original ordinal even when neighbouring streams coalesce. */
         flush(p, NULL, NULL, 0);
-        if (p->blocks->len >= BLOCK_LIMIT) {
+        if (p->report) {
+            if (!report_room(p, kind))
+                return;
+        } else if (p->blocks->len >= BLOCK_LIMIT) {
             p->truncated = TRUE;
+            return;
+        }
+        if (kind == ERROR_OUTPUT) {
+            guint trace = preview_error(p, obj);
+            IocBlock *block = flush(p, NULL, NULL, 0);
+            if (block) {
+                block->ordinal = p->ordinal;
+                block->error = TRUE;
+                block->trace_len = trace;
+            }
             return;
         }
         yyjson_val *data = yyjson_obj_get(obj, "data");
@@ -869,22 +1104,12 @@ static void preview_output(Preview *p, Kind kind, yyjson_val *obj, guint revisio
             return;
         }
         preview_bundle(p, data);
-        flush(p, data, yyjson_obj_get(obj, "metadata"), revision);
-    } else if (kind == ERROR_OUTPUT) {
-        preview_field(p, preview_get(p, obj, "traceback"), TRUE);
-        if (p->start) {
-            yyjson_val *value = preview_get(p, obj, "evalue");
-            preview_field(p, preview_get(p, obj, "ename"), FALSE);
-            if (p->start) {
-                const char *fallback = error_fallback(obj);
-                preview_text(p, fallback, strlen(fallback));
-            }
-            if (yyjson_is_str(value) && yyjson_get_len(value)) {
-                preview_text(p, ": ", 2);
-                preview_field(p, value, FALSE);
-            }
-        }
+        IocBlock *block = flush(p, data, yyjson_obj_get(obj, "metadata"), payload ? payload->revision : 0);
+        block->ordinal = p->ordinal;
+        block->record = obj;
+        block->payload = payload;
     } else {
+        p->stream_ordinal = G_MAXUINT;
         preview_text(p, "[Unsupported output]", strlen("[Unsupported output]"));
     }
 }
@@ -900,7 +1125,7 @@ char *ioc_output_read_text(yyjson_val *output, const char *mime)
         value = yyjson_obj_get(yyjson_obj_get(output, "data"), mime);
         if (!value)
             return NULL;
-        if (g_str_equal(mime, "application/json")) {
+        if (g_str_equal(mime, "application/json") || g_str_equal(mime, IOC_TABLE_MIME)) {
             gsize room = IOC_OUTPUT_READER_LIMIT;
             if (!fits_json(value, 0, &room))
                 return NULL;
@@ -932,7 +1157,7 @@ char *ioc_output_read_text(yyjson_val *output, const char *mime)
             p.stream = "stdout";
         preview_field(&p, value, FALSE);
     } else {
-        preview_output(&p, ERROR_OUTPUT, output, 0);
+        preview_error(&p, output);
     }
     g_clear_pointer(&p.spans, g_array_unref);
     return p.truncated ? NULL : g_string_free(g_steal_pointer(&text), FALSE);
@@ -940,13 +1165,15 @@ char *ioc_output_read_text(yyjson_val *output, const char *mime)
 
 static Preview preview_new(void)
 {
-    return (Preview){ .blocks = g_ptr_array_new_with_free_func(block_free),
+    return (Preview){ .blocks = g_ptr_array_new_with_free_func(block_free), .stream_ordinal = G_MAXUINT,
                       .text = g_string_new(NULL), .limit = PREVIEW_LIMIT };
 }
 
+/* Terminal processing can run out of work before running out of characters.
+ * Bound record traversal separately so reserved errors still get their slots. */
 static gboolean room(Preview *p)
 {
-    if (p->blocks->len >= BLOCK_LIMIT || ++p->work > WORK_LIMIT) {
+    if (p->blocks->len >= BLOCK_LIMIT || p->ordinal >= WORK_LIMIT) {
         p->truncated = TRUE;
         return FALSE;
     }
@@ -956,40 +1183,147 @@ static gboolean room(Preview *p)
 static GPtrArray *finish_preview(Preview *p)
 {
     flush(p, NULL, NULL, 0);
+    for (guint i = 0; i < p->remaining_errors; i++)
+        g_free(p->errors[i].text);
+    g_free(p->errors);
     g_string_free(p->text, TRUE);
+    g_free(p->json_buffer);
     return p->blocks;
 }
 
 GPtrArray *ioc_output_blocks(IocOutput *out, gboolean complete)
 {
     Preview p = preview_new();
-    for (guint i = 0; i < out->items->len && room(&p); i++) {
+    yyjson_val *errors[BLOCK_LIMIT];
+    guint count = 0;
+    if (out->saw_error) {
+        for (guint i = 0; i < MIN(out->items->len, WORK_LIMIT) && count < BLOCK_LIMIT; i++) {
+            Item *item = &g_array_index(out->items, Item, i);
+            if (item->kind == ERROR_OUTPUT)
+                errors[count++] = yyjson_doc_get_root(item->payload->doc);
+        }
+    } else if (complete && out->reply_error) {
+        errors[count++] = yyjson_doc_get_root(out->reply_error);
+    }
+    reserve_errors(&p, errors, count);
+    for (guint i = 0; i < out->items->len; i++) {
         p.ordinal = i;
+        if (!room(&p))
+            break;
         Item *item = &g_array_index(out->items, Item, i);
         if (item->kind == STREAM) {
             preview_stream(&p, item->name->str, item->name->len);
             preview_text(&p, item->text->str, item->text->len);
         } else {
-            preview_output(&p, item->kind, yyjson_doc_get_root(item->payload->doc), item->payload->revision);
+            preview_output(&p, item->kind, yyjson_doc_get_root(item->payload->doc), item->payload);
         }
     }
-    if (complete && out->reply_error)
-        preview_output(&p, ERROR_OUTPUT, yyjson_doc_get_root(out->reply_error), 0);
+    p.ordinal = out->items->len;
+    if (complete && out->reply_error && room(&p))
+        preview_output(&p, ERROR_OUTPUT, yyjson_doc_get_root(out->reply_error), NULL);
     return finish_preview(&p);
+}
+
+static void report_omission(Preview *p)
+{
+    /* Keep the notice inside the block cap and independent of any media
+     * alternative. If every slot is an error, keep all their summaries. */
+    guint pos = p->blocks->len;
+    if (pos == REPORT_BLOCK_LIMIT) {
+        while (pos && ((IocBlock *)p->blocks->pdata[pos - 1])->error)
+            pos--;
+        if (!pos) {
+            IocBlock *last = p->blocks->pdata[REPORT_BLOCK_LIMIT - 1];
+            if (!last->truncated) {
+                char *text = g_strconcat(last->text, TRUNCATED, NULL);
+                g_free(last->text);
+                last->text = text;
+                last->truncated = TRUE;
+                p->notices += strlen(TRUNCATED);
+            }
+            return;
+        }
+        g_ptr_array_remove_index(p->blocks, --pos);
+    }
+    IocBlock *notice = g_new0(IocBlock, 1);
+    notice->ordinal = G_MAXUINT;
+    notice->truncated = TRUE;
+    notice->text = g_strdup(TRUNCATED);
+    g_ptr_array_insert(p->blocks, pos, notice);
+    p->notices += strlen(TRUNCATED);
+}
+
+static GPtrArray *saved_blocks(yyjson_val *outputs, gboolean report, guint limit)
+{
+    Preview p = preview_new();
+    p.report = report;
+    p.limit = limit;
+    size_t i, n;
+    yyjson_val *obj;
+    guint cap = report ? REPORT_BLOCK_LIMIT : BLOCK_LIMIT;
+    g_autofree yyjson_val **errors = g_new(yyjson_val *, cap);
+    guint count = 0, slots = 0;
+    gboolean stream = FALSE;
+    Preview scan = {0};
+    yyjson_arr_foreach(outputs, i, n, obj) {
+        if (count >= cap)
+            break;
+        yyjson_val *type;
+        if (report) {
+            /* Charge whole envelopes before any direct lookup in either
+             * pass, including metadata, status and the output type itself. */
+            gsize fields = yyjson_obj_size(obj);
+            if (fields >= REPORT_WORK_LIMIT - scan.inspected)
+                break;
+            scan.inspected += 1 + fields;
+            type = yyjson_obj_get(obj, "output_type");
+            gboolean next_stream = yyjson_equals_str(type, "stream");
+            if (!stream || !next_stream)
+                slots++;
+            stream = next_stream;
+        } else {
+            if (i >= WORK_LIMIT || scan.truncated)
+                break;
+            type = preview_get(&scan, obj, "output_type");
+        }
+        if (yyjson_equals_str(type, "error"))
+            errors[count++] = obj;
+    }
+    size_t scanned = i;
+    reserve_errors(&p, errors, count);
+    yyjson_arr_foreach(outputs, i, n, obj) {
+        p.ordinal = i;
+        if (report) {
+            if (i >= scanned) {
+                p.omitted = TRUE;
+                break;
+            }
+        } else if (!room(&p)) {
+            break;
+        }
+        yyjson_val *type = yyjson_obj_get(obj, "output_type");
+        Kind kind = yyjson_is_str(type) ? kind_of(yyjson_get_str(type), yyjson_get_len(type)) : UNKNOWN;
+        preview_output(&p, kind, obj, NULL);
+    }
+    GPtrArray *blocks = finish_preview(&p);
+    if (p.omitted)
+        report_omission(&p);
+    /* Don't penalise an exact fit. Only if notices themselves overflow,
+     * allow one bounded retry reserving the longest notice per slot. */
+    if (report && limit == IOC_OUTPUT_REPORT_LIMIT && p.used + p.notices > limit) {
+        slots = MIN(slots + p.omitted, REPORT_BLOCK_LIMIT);
+        g_ptr_array_unref(blocks);
+        return saved_blocks(outputs, TRUE, limit - slots * strlen(JSON_OMITTED));
+    }
+    return blocks;
 }
 
 GPtrArray *ioc_output_saved_blocks(yyjson_val *outputs)
 {
-    Preview p = preview_new();
-    size_t i, n;
-    yyjson_val *obj;
-    yyjson_arr_foreach(outputs, i, n, obj) {
-        if (!room(&p))
-            break;
-        p.ordinal = i;
-        yyjson_val *type = yyjson_obj_get(obj, "output_type");
-        Kind kind = yyjson_is_str(type) ? kind_of(yyjson_get_str(type), yyjson_get_len(type)) : UNKNOWN;
-        preview_output(&p, kind, obj, 0);
-    }
-    return finish_preview(&p);
+    return saved_blocks(outputs, FALSE, PREVIEW_LIMIT);
+}
+
+GPtrArray *ioc_output_report_blocks(yyjson_val *outputs)
+{
+    return saved_blocks(outputs, TRUE, IOC_OUTPUT_REPORT_LIMIT);
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Rotate up to 16 opaque meshes and surfaces together in a [3D preview](docs/OUTPUTS.md#interactive-3d-previews). View lines and circular markers on their own or with solids, and compare face, vertex and surface colors offline.
+- Inspect [native tables](docs/OUTPUTS.md#native-tables) offline. Sort supplied Data Resource and CSV rows, preview rectangular HTML tables from any kernel, and copy a value or selected rows (TSV or CSV).
+- Read formatted results, equations and merged table headings in [HTML Preview](docs/OUTPUTS.md#html-preview), without a browser or JavaScript. Desktop builds and offline output tests now require Gumbo ≥ 0.14.1.
+- Open a table snapshot from a live widget without changing saved results. Tables and snapshots fit their contents, with resizable columns and scrolling for larger results.
+- Data Resource tables accept short schema and field annotations from any producer. Reports can use a static Data Resource table as a fallback.
+- [Export PDF or HTML](docs/OUTPUTS.md#export-a-report) for a whole notebook, selected cells or the current section, with code, without code or as results only. PDF adds paper settings, page numbers, heading bookmarks and searchable text. Confirm **Replace** to update an existing PDF. No kernel or browser required.
+- Export up to 1 MiB of output text per cell independently of the shorter editor preview. Label static alternatives for animations, widgets and Plotly figures.
+- Use Jupyter language hints for syntax highlighting when the kernel’s registered language has no matching grammar.
+- Keep selected cells visible across heading edits and the caret in view while typing. Changing cell types preserves edits and text history in cells already of the requested type.
+- Flag edited code even when a run returned only a count. See failures in folded sections, jump to the failed cell and distinguish skipped cells from fresh results.
+- Show short error summaries after long streams. Open the exact error in [Output Options](docs/OUTPUTS.md#inline-results), including in saved notebooks.
+- Closing an active kernel input prompt requests an interrupt and stops all queued cells in that window.
+- Limit the wait for a busy folder lock during Save. If Save detects a changed or missing original, offer **Save As** on close even without local edits.
+- Search commands with **Ctrl+Shift+P**. Add or remove individual cells with **Ctrl+G**, run a selection again after editing it, or restart and run through the active cell.
+- Select a named section in the outline to see its runnable count, fold it or run it without jumping there first.
+- Limit Find and Replace to code or Markdown, search only saved output previews and search longer text in the output reader.
+- Warn when recovery drafts are missing or stale after a failed checkpoint. Check unfinished writes at startup and release verified abandoned first-write reservations.
+
 ## 0.1.0 — First public beta (2026-12-26)
 
 Earlier higher-numbered local builds were private snapshots, not public releases.

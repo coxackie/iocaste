@@ -17,6 +17,8 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocNotebook, ioc_notebook_free)
 const char *ioc_notebook_path(const IocNotebook *book);
 const char *ioc_notebook_kernel(const IocNotebook *book);
 const char *ioc_notebook_language(const IocNotebook *book);
+/* Saved language_info strings are not hints for a newly selected kernel. */
+const char *ioc_notebook_language_info(const IocNotebook *book, const char *key);
 /* NULL or the saved ID restores the saved kernelspec, ignoring the other arguments.
  * A new ID uses ASCII letters, digits, '.', '-' or '_' and requires a nonempty
  * UTF-8 display name and language. */
@@ -56,6 +58,9 @@ gboolean ioc_notebook_remove(IocNotebook *book, guint index);
 void ioc_cells_free(IocCells *cells);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocCells, ioc_cells_free)
 guint ioc_cells_count(const IocCells *cells);
+/* Conversion and its inverse span the whole range, but leave matching
+ * offsets live. Such a range requires an equal-length exchange. */
+gboolean ioc_cells_keeps(const IocCells *cells, guint offset);
 gsize ioc_cells_size(const IocCells *cells);
 /* Replace [first, first + remove) with *swap. On success *swap owns the
  * removed handles, even across Save. For the inverse, remove the number

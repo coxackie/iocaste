@@ -6,8 +6,8 @@
 
 From the source root (the directory containing `VERSION`), use a C23 compiler, GNU Make, GNU coreutils, pkg-config and the development files for GLib/GIO ≥ 2.76 and yyjson ≥ 0.13.0. Storage uses Linux `renameat2`.
 
-- **Desktop:** GLib ≥ 2.80 (including `glib-compile-resources` at build time), GTK ≥ 4.16, libadwaita ≥ 1.8, GtkSourceView 5, Graphene, Pango, Cairo, libepoxy, md4c, Glycin ≥ 2.0.1 with its GTK4 bridge and image loaders, Lasem 0.6, Fontconfig and **public Cyllene ≥ 0.1.0**. Bubblewrap and working user namespaces are needed for isolated previews. The math sandbox expects `/usr/bin/bwrap` and a Linux `/usr/lib` layout.
-- **Headless only:** `make headless` builds `build/iocaste-cli` with GLib/GIO and yyjson. `make check` runs the offline core tests. Neither needs GTK, Cyllene, a display or a kernel.
+- **Desktop:** GLib ≥ 2.80 (including `glib-compile-resources` at build time), GTK ≥ 4.16, libadwaita ≥ 1.8, GtkSourceView 5, Graphene, Pango with PangoCairo, Cairo ≥ 1.16 with PDF support (`pangocairo` and `cairo-pdf` in pkg-config), libepoxy, md4c, [Gumbo ≥ 0.14.1](https://github.com/gumbo-parser/gumbo-parser) (`gumbo` in pkg-config, `gumbo-parser` on Arch), Glycin ≥ 2.0.1 with its GTK4 bridge and image loaders, Lasem 0.6, Fontconfig and **public Cyllene ≥ 0.1.0**. Bubblewrap and working user namespaces are needed for isolated previews. The math sandbox expects `/usr/bin/bwrap` and a Linux `/usr/lib` layout.
+- **Headless only:** `make headless` builds `build/iocaste-cli` with GLib/GIO and yyjson. `make check` also needs Gumbo for the offline output tests. Neither needs GTK, Cyllene, a display or a kernel.
 
 For the desktop, **install Cyllene first**, even if you only read notebooks. Building it alone is not enough: `cyllene.pc` points to the installation prefix. If building both from source, check [Cyllene’s build requirements](https://github.com/coxackie/cyllene/blob/main/docs/GUIDE.md#build-and-check) too.
 

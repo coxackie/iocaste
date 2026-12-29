@@ -1,10 +1,10 @@
 # Iocaste
 
 **A native GTK editor for Jupyter notebooks on Linux.** Open a local `.ipynb` file,
-read the equations and plots, edit cells or export an HTML report. You can
+read equations and plots, edit cells or [export a PDF or HTML report](docs/OUTPUTS.md#export-a-report). You can
 do all of this offline, without starting a kernel or a Jupyter server.
 
-**[Build from source](#build-from-source)** · [Install for your user](docs/INSTALL.md#install-for-your-user) · [User guide](docs/GUIDE.md) · [Math and plots](docs/OUTPUTS.md)
+**[Build from source](#build-from-source)** · [Install for your user](docs/INSTALL.md#install-for-your-user) · [User guide](docs/GUIDE.md) · [Math and plots](docs/OUTPUTS.md) · [Tables](docs/OUTPUTS.md#native-tables)
 
 ![Iocaste showing the equation, Python code and saved plot for two damped oscillations. The orange curve fades faster than the blue one.](docs/oscillations.webp)
 
