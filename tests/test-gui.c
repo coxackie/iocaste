@@ -3169,6 +3169,14 @@ static GtkEventController *controller_of(GtkWidget *widget, GType type)
     g_error("Missing %s", g_type_name(type));
 }
 
+static gboolean plot_wheel(GtkWidget *area)
+{
+    g_autoptr(GtkEventController) scroll = controller_of(area, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
+    gboolean handled;
+    g_signal_emit_by_name(scroll, "scroll", 0., -1., &handled);
+    return handled;
+}
+
 static void check_export(GtkWidget *area, GBytes *expected, const char *destination)
 {
     g_autoptr(GError) error = NULL;
@@ -3240,6 +3248,7 @@ static void export_dialog(void)
     g_autofree char *name = NULL;
     g_assert_true(g_menu_model_get_item_attribute(model, 0, G_MENU_ATTRIBUTE_ACTION, "s", &name));
     gtk_popover_popdown(GTK_POPOVER(menu));
+    g_assert_false(plot_wheel(area));
     g_assert_true(gtk_widget_activate_action(menu, name, NULL));
     WAIT_UNTIL(dialog(window) || dismiss_picker(window));
     if (dialog(window))
@@ -3286,19 +3295,63 @@ static void mesh_controls(GtkWidget *area, GtkWidget *other)
 {
     g_autoptr(GBytes) before = mesh_pixels(area, 480);
     g_autoptr(GBytes) independent = mesh_pixels(other, 480);
+    g_autoptr(GtkEventController) motion = controller_of(area, GTK_TYPE_EVENT_CONTROLLER_MOTION);
+    g_assert_true(gtk_widget_grab_focus(other));
+    g_signal_emit_by_name(motion, "enter", 10., 10.);
+    g_assert_true(gtk_widget_is_focus(other));
+    g_assert_null(gtk_widget_get_cursor(area));
+    g_assert_false(plot_wheel(area));
+    g_assert_true(gtk_widget_grab_focus(area));
+    g_assert_false(plot_wheel(area));
+    g_autoptr(GBytes) untouched = mesh_pixels(area, 480);
+    g_assert_true(g_bytes_equal(before, untouched));
+
+    /* GtkGestureDrag starts at the primary press, even for a stationary click. */
     g_autoptr(GtkEventController) drag = controller_of(area, GTK_TYPE_GESTURE_DRAG);
+    g_assert_cmpuint(gtk_gesture_single_get_button(GTK_GESTURE_SINGLE(drag)), ==, GDK_BUTTON_PRIMARY);
     g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
+    g_signal_emit_by_name(drag, "drag-end", 0., 0.);
+    g_assert_nonnull(gtk_widget_get_cursor(area));
+    g_assert_cmpstr(gdk_cursor_get_name(gtk_widget_get_cursor(area)), ==, "grab");
+    g_assert_null(gtk_widget_get_cursor(other));
+    g_assert_true(plot_wheel(area));
+    g_assert_false(plot_wheel(other));
+    g_autoptr(GBytes) clicked = mesh_pixels(area, 480);
+    g_assert_false(g_bytes_equal(before, clicked));
+    g_signal_emit_by_name(motion, "leave");
+    g_assert_null(gtk_widget_get_cursor(area));
+    g_assert_true(gtk_widget_is_focus(area));
+    g_assert_false(plot_wheel(area));
+
+    g_signal_emit_by_name(motion, "enter", 10., 10.);
+    g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
+    g_assert_true(gtk_widget_grab_focus(other));
+    g_assert_null(gtk_widget_get_cursor(area));
+    g_assert_false(plot_wheel(other));
+    g_assert_true(gtk_widget_grab_focus(area));
+    g_assert_false(plot_wheel(area));
+    g_assert_true(gtk_widget_grab_focus(other));
+    g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
+    g_assert_true(gtk_widget_is_focus(area));
     g_signal_emit_by_name(drag, "drag-update", 50., 12.);
     g_autoptr(GBytes) orbited = mesh_pixels(area, 480);
-    g_assert_false(g_bytes_equal(before, orbited));
-    g_autoptr(GtkEventController) scroll = controller_of(area, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
-    gboolean handled;
-    g_signal_emit_by_name(scroll, "scroll", 0., -1., &handled);
-    g_assert_true(handled);
+    g_assert_false(g_bytes_equal(clicked, orbited));
+    g_assert_true(plot_wheel(area));
     g_autoptr(GBytes) zoomed = mesh_pixels(area, 480);
     g_assert_false(g_bytes_equal(orbited, zoomed));
     g_autoptr(GBytes) unchanged = mesh_pixels(other, 480);
     g_assert_true(g_bytes_equal(independent, unchanged));
+    g_autoptr(GtkEventController) keys = controller_of(area, GTK_TYPE_EVENT_CONTROLLER_KEY);
+    gboolean handled;
+    g_signal_emit_by_name(keys, "key-pressed", GDK_KEY_Escape, 0u, 0, &handled);
+    g_assert_true(handled);
+    g_assert_true(gtk_widget_is_focus(area));
+    g_assert_null(gtk_widget_get_cursor(area));
+    g_assert_false(plot_wheel(area));
+    g_signal_emit_by_name(keys, "key-pressed", GDK_KEY_Escape, 0u, 0, &handled);
+    g_assert_false(handled);
+    g_autoptr(GBytes) escaped = mesh_pixels(area, 480);
+    g_assert_true(g_bytes_equal(zoomed, escaped));
     GtkWidget *panel = gtk_widget_get_parent(area);
     g_signal_emit_by_name(find_button(panel, "Reset"), "clicked");
     g_autoptr(GBytes) restored = mesh_pixels(area, 480);
@@ -3309,10 +3362,13 @@ static void mesh_controls(GtkWidget *area, GtkWidget *other)
     GtkWidget *original = gtk_widget_get_next_sibling(area);
     g_assert_null(adw_clamp_get_child(ADW_CLAMP(original)));
     g_assert_false(gtk_widget_get_visible(original));
+    g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
     gtk_widget_set_visible(area, FALSE);
+    g_assert_null(gtk_widget_get_cursor(area));
     gtk_widget_unrealize(area);
     g_assert_null(gtk_gl_area_get_context(GTK_GL_AREA(area)));
     gtk_widget_set_visible(area, TRUE);
+    g_assert_false(plot_wheel(area));
     g_autoptr(GBytes) again = mesh_pixels(area, 480);
     g_assert_true(g_bytes_equal(before, again));
     GtkWidget *grip = gtk_widget_get_next_sibling(original);
@@ -3369,10 +3425,7 @@ static void mesh_updates(IocWindow *window)
     g_assert_true(ioc_result_pending(output_at(window, 0, 1)));
 
     /* The old plot remains interactive until the main loop commits the swap. */
-    gboolean handled;
-    g_autoptr(GtkEventController) scroll = controller_of(prior, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
-    g_signal_emit_by_name(scroll, "scroll", 0., -1., &handled);
-    g_assert_true(handled);
+    g_assert_true(plot_wheel(prior));
     g_autoptr(GBytes) zoomed = mesh_pixels(prior, 480);
     g_assert_false(g_bytes_equal(orbited, zoomed));
     GtkWidget *grip = gtk_widget_get_last_child(gtk_widget_get_parent(prior));
@@ -3382,6 +3435,8 @@ static void mesh_updates(IocWindow *window)
     WAIT_UNTIL(area_at(window, 0, 1) != prior);
     g_assert_nonnull(area_at(window, 0, 1));
     GtkWidget *area = area_at(window, 0, 1);
+    g_assert_false(plot_wheel(prior));
+    g_assert_false(plot_wheel(area));
     g_autoptr(GBytes) swapped = mesh_pixels(area, 480);
     g_assert_cmpint(gtk_widget_get_height(area), ==, 400);
     g_assert_true(g_bytes_equal(latest, swapped));
@@ -3431,6 +3486,7 @@ static void mesh_updates(IocWindow *window)
     g_assert_true(kept != area_at(window, 0, 1));
     g_object_unref(kept);
     kept = g_object_ref(area_at(window, 0, 1));
+    g_assert_false(plot_wheel(kept));
     g_autoptr(GBytes) promoted = mesh_pixels(kept, 480);
     g_assert_true(g_bytes_equal(promoted, at_swap));
     gtk_box_remove(GTK_BOX(output_box(window, 0)), gate);
@@ -3454,6 +3510,7 @@ static void mesh_updates(IocWindow *window)
     g_assert_true(kept == area_at(window, 0, 1));
     g_autoptr(GError) error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "lost GL");
     gtk_gl_area_set_error(GTK_GL_AREA(kept), error);
+    gboolean handled;
     g_signal_emit_by_name(kept, "render", gtk_gl_area_get_context(GTK_GL_AREA(kept)), &handled);
     g_assert_true(handled);
     WAIT_UNTIL(!gtk_widget_get_realized(kept));
@@ -3462,8 +3519,11 @@ static void mesh_updates(IocWindow *window)
     g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(fallback)), ==, "surface");
 
     /* Clearing a staged replacement ends the slot, even with a reused ID. */
-    g_autoptr(GtkEventController) wheel = controller_of(fresh, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
-    g_signal_emit_by_name(wheel, "scroll", 0., -1., &handled);
+    g_autoptr(GtkEventController) click = controller_of(fresh, GTK_TYPE_GESTURE_DRAG);
+    g_signal_emit_by_name(click, "drag-begin", 0., 0.);
+    g_assert_true(plot_wheel(fresh));
+    g_autoptr(GBytes) adjusted = mesh_pixels(fresh, 480);
+    g_assert_false(g_bytes_equal(expected, adjusted));
     g_autoptr(GtkWidget) held = g_object_ref(output_at(window, 0, 0));
     g_assert_true(ioc_output_push(out, "update_display_data", plot, NULL));
     ioc_results_show(card, NULL, out);
@@ -3475,6 +3535,7 @@ static void mesh_updates(IocWindow *window)
     g_assert_true(ioc_output_push(out, "display_data", tilted, NULL));
     ioc_results_show(card, NULL, out);
     WAIT_UNTIL(area_at(window, 0, 0));
+    g_assert_false(plot_wheel(area_at(window, 0, 0)));
     g_autoptr(GBytes) cleared = mesh_pixels(area_at(window, 0, 0), 480);
     g_assert_true(g_bytes_equal(defaults, cleared));
 }
@@ -5988,10 +6049,7 @@ static void m8_torus(IocWindow *window, guint index)
     g_autoptr(GtkEventController) drag = controller_of(area, GTK_TYPE_GESTURE_DRAG);
     g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
     g_signal_emit_by_name(drag, "drag-update", 63., 41.);
-    gboolean handled;
-    g_autoptr(GtkEventController) scroll = controller_of(area, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
-    g_signal_emit_by_name(scroll, "scroll", 0., -1., &handled);
-    g_assert_true(handled);
+    g_assert_true(plot_wheel(area));
     g_autoptr(GBytes) moved = mesh_pixels(area, 480);
     g_assert_false(g_bytes_equal(home, moved));
     gint64 start = g_get_monotonic_time();

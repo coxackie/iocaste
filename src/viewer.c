@@ -31,8 +31,9 @@ typedef struct {
     IocCamera camera, start;
     IocView view;
     float max_diameter;
-    gboolean pan, adjusted, failed, export_pending;
-    gulong watch;
+    gboolean pan, wheel_zoom, adjusted, failed, export_pending;
+    GdkDevice *keyboard;
+    gulong watch, modifiers;
 } Viewer;
 
 /* Let GTK composite crisp upright text over the GL depth-tested frame. Keep
@@ -458,8 +459,54 @@ static void mapped(GtkWidget *area, Viewer *viewer)
     viewer->watch = g_signal_connect_object(clock, "after-paint", G_CALLBACK(after_paint), area, 0);
 }
 
+static void zoom_cursor(GtkWidget *area)
+{
+    Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
+    gboolean grab = viewer->wheel_zoom ||
+                    (viewer->keyboard && (gdk_device_get_modifier_state(viewer->keyboard) & GDK_CONTROL_MASK));
+    gtk_widget_set_cursor_from_name(area, grab ? "grab" : NULL);
+}
+
+static void stop_wheel_zoom(GtkWidget *area)
+{
+    Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
+    viewer->wheel_zoom = FALSE;
+    zoom_cursor(area);
+}
+
+/* Only the hovered plot observes modifiers, even when the editor has focus. */
+static void plot_enter(GtkWidget *area)
+{
+    Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
+    GdkSeat *seat = gdk_display_get_default_seat(gtk_widget_get_display(area));
+    GdkDevice *keyboard = seat ? gdk_seat_get_keyboard(seat) : NULL;
+    if (!keyboard || viewer->keyboard)
+        return;
+    viewer->keyboard = g_object_ref(keyboard);
+    viewer->modifiers = g_signal_connect_object(keyboard, "notify::modifier-state", G_CALLBACK(zoom_cursor),
+                                                area, G_CONNECT_SWAPPED);
+    zoom_cursor(area);
+}
+
+static void plot_leave(GtkWidget *area)
+{
+    Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
+    g_clear_signal_handler(&viewer->modifiers, viewer->keyboard);
+    g_clear_object(&viewer->keyboard);
+    stop_wheel_zoom(area);
+}
+
+static void focus_changed(GtkWidget *area, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    if (!gtk_widget_has_focus(area))
+        stop_wheel_zoom(area);
+}
+
 static void unmapped(GtkWidget *area, Viewer *viewer)
 {
+    plot_leave(area);
     viewer->export_pending = FALSE;
     g_clear_signal_handler(&viewer->watch, gtk_widget_get_frame_clock(area));
 }
@@ -613,13 +660,18 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
     return TRUE;
 }
 
-static void drag_begin(GtkGestureDrag *drag, double x, double y, GtkGLArea *area)
+static void drag_begin(GtkGestureDrag *drag, double x, double y, GtkWidget *area)
 {
     (void)x;
     (void)y;
     Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
     viewer->start = viewer->camera;
     viewer->pan = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(drag)) & GDK_SHIFT_MASK;
+    /* The primary press starts this gesture even if the pointer never moves. */
+    if (gtk_widget_grab_focus(area)) {
+        viewer->wheel_zoom = TRUE;
+        zoom_cursor(area);
+    }
 }
 
 static void move_camera(GtkWidget *area, IocCamera start, gboolean pan, double dx, double dy)
@@ -655,8 +707,11 @@ static void zoom_camera(GtkGLArea *area, double dy)
 
 static gboolean zoom(GtkEventControllerScroll *scroll, double dx, double dy, GtkGLArea *area)
 {
-    (void)scroll;
     (void)dx;
+    Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
+    GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(scroll));
+    if (!dy || (!viewer->wheel_zoom && !(state & GDK_CONTROL_MASK)))
+        return FALSE;
     zoom_camera(area, dy);
     return TRUE;
 }
@@ -703,6 +758,8 @@ static gboolean plot_key(GtkEventControllerKey *keys, guint key, guint code, Gdk
         zoom_camera(GTK_GL_AREA(area), -1);
     } else if (key == GDK_KEY_minus || key == GDK_KEY_KP_Subtract) {
         zoom_camera(GTK_GL_AREA(area), 1);
+    } else if (key == GDK_KEY_Escape && viewer->wheel_zoom) {
+        stop_wheel_zoom(area);
     } else if (key == GDK_KEY_Home) {
         reset(NULL, GTK_GL_AREA(area));
     } else if (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down) {
@@ -798,7 +855,9 @@ static void area_parent(GtkWidget *area, GParamSpec *spec, Viewer *viewer)
 static void describe_plot(GtkWidget *area, const IocMesh *mesh)
 {
     const char *hint = "Arrow keys or drag to orbit · Shift+arrows or Shift+drag to pan\n"
-                       "+/− or scroll to zoom · Home to reset · Page Up/Down to resize\n"
+                       "+/−, Ctrl+scroll or click then scroll to zoom\n"
+                       "Escape or leave the plot to scroll the notebook again\n"
+                       "Home to reset · Page Up/Down to resize\n"
                        "Right-click or press Shift+F10 to export as PNG";
     static const char *const names[] = { "x", "y", "z" };
     const char *kind = mesh->n_indices ? "Surface plot." : mesh->n_segments ? "Line plot." : "Scatter plot.";
@@ -856,6 +915,15 @@ static void install(GtkWidget *panel, IocMesh *mesh, float max_diameter)
     g_signal_connect(area, "map", G_CALLBACK(mapped), viewer);
     g_signal_connect(area, "unmap", G_CALLBACK(unmapped), viewer);
     g_signal_connect(area, "notify::parent", G_CALLBACK(area_parent), viewer);
+    /* Local focus can move while the toplevel lacks global input focus. */
+    g_signal_connect(area, "notify::has-focus", G_CALLBACK(focus_changed), NULL);
+    GtkEventController *focus = gtk_event_controller_focus_new();
+    g_signal_connect_object(focus, "leave", G_CALLBACK(stop_wheel_zoom), area, G_CONNECT_SWAPPED);
+    gtk_widget_add_controller(area, focus);
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    g_signal_connect_object(motion, "enter", G_CALLBACK(plot_enter), area, G_CONNECT_SWAPPED);
+    g_signal_connect_object(motion, "leave", G_CALLBACK(plot_leave), area, G_CONNECT_SWAPPED);
+    gtk_widget_add_controller(area, motion);
     GtkGesture *drag = gtk_gesture_drag_new();
     g_signal_connect_object(drag, "drag-begin", G_CALLBACK(drag_begin), area, 0);
     g_signal_connect_object(drag, "drag-update", G_CALLBACK(drag_update), area, 0);

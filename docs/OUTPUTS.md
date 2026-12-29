@@ -147,7 +147,9 @@ The [HTML table limits](#native-tables) apply here too, counting every position 
 
 ### Interactive 3D previews
 
-**Drag** to orbit, **Shift+drag** to pan and **scroll** over the plot to zoom. Drag the rounded horizontal handle centered below the plot to change the height. It highlights on hover; the draggable area extends beyond the visible bar. **Reset** restores the producer's initial camera, fit and position. Saved plots work without a running kernel; camera and size changes are not saved.
+Scrolling over a plot normally scrolls the notebook. To zoom, hold **Ctrl** while scrolling, or **click** the plot first and then scroll. **Drag** to orbit or **Shift+drag** to pan. Dragging also enables wheel zoom. A hand cursor shows when scrolling will zoom. Release **Ctrl** for normal scrolling; if you clicked or dragged the plot, press **Escape**, move the pointer off the plot or move focus elsewhere.
+
+Drag the rounded horizontal handle centered below the plot to change the height. It highlights on hover; the draggable area extends beyond the visible bar. **Reset** restores the producer's initial camera, fit and position. Saved plots work without a running kernel; camera and size changes are not saved.
 
 With the plot focused, **arrows** orbit, **Shift+arrows** pan, **+ / −** zoom, **Page Up / Down** shrink or grow the plot and **Home** resets the view.
 

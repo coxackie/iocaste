@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Rotate up to 16 opaque meshes and surfaces together in a [3D preview](docs/OUTPUTS.md#interactive-3d-previews). View lines and circular markers on their own or with solids, and compare face, vertex and surface colors offline.
+- Scroll past 3D plots without zooming. Zoom with **Ctrl+scroll** or scroll after clicking or dragging a plot. A hand cursor shows when zoom is active.
 - Inspect [native tables](docs/OUTPUTS.md#native-tables) offline. Sort supplied Data Resource and CSV rows, preview rectangular HTML tables from any kernel, and copy a value or selected rows (TSV or CSV).
 - Read formatted results, equations and merged table headings in [HTML Preview](docs/OUTPUTS.md#html-preview), without a browser or JavaScript. Desktop builds and offline output tests now require Gumbo ≥ 0.14.1.
 - Open a table snapshot from a live widget without changing saved results. Tables and snapshots fit their contents, with resizable columns and scrolling for larger results.

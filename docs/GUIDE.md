@@ -35,7 +35,7 @@ build/iocaste tests/fixtures/geometry-python.ipynb
 **Offline 3D check.** Open the geometry notebooks one at a time without running any cells. Each has eight saved [3D previews](OUTPUTS.md#interactive-3d-previews).
 
 - **Julia:** In example 7, drag to look under the saddle. Hidden parts of the red line come into view. Two gold dots mark the crossings.
-- **Python:** Rotate both octahedra together (2). Compare the stars colored by face (3) and by vertex (4). Scroll to zoom in on the sphere (5): the dots spread apart but keep their sizes. Choose **Reset** to restore the view.
+- **Python:** Rotate both octahedra together (2). Compare the stars colored by face (3) and by vertex (4). Hold **Ctrl** over the sphere (5). When the hand appears, scroll to zoom in: the dots spread apart but keep their sizes. Release **Ctrl** to scroll the notebook again. Choose **Reset** to restore the view.
 
 Use **Save As** to experiment without modifying a fixture. Open accepts multiple local paths from the command line. Each notebook has its own window. Open can reuse a clean, offline untitled window; if a paste arrives during Open, the edited window is kept. Closing a modified notebook prompts to save, discard or cancel. Save As creates a new file and refuses to overwrite an existing one.
 

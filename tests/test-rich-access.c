@@ -210,11 +210,17 @@ static void plot(void)
     tab_to(window, area);
     gtk_test_accessible_assert_role(area, GTK_ACCESSIBLE_ROLE_IMG);
     gtk_test_accessible_assert_property(area, GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, TRUE);
+    const char *hint = gtk_widget_get_tooltip_text(area);
+    g_assert_nonnull(strstr(hint, "Ctrl+scroll"));
+    g_assert_nonnull(strstr(hint, "Escape"));
+    gtk_test_accessible_assert_property(area, GTK_ACCESSIBLE_PROPERTY_HELP_TEXT, hint);
     g_assert_false(plot_key(area, GDK_KEY_Up, GDK_ALT_MASK));
     g_assert_false(plot_key(area, GDK_KEY_Tab, 0));
     g_assert_true(plot_key(area, GDK_KEY_Left, 0));
     g_assert_true(plot_key(area, GDK_KEY_Up, GDK_SHIFT_MASK));
     g_assert_true(plot_key(area, GDK_KEY_plus, GDK_SHIFT_MASK));
+    g_assert_true(plot_key(area, GDK_KEY_minus, 0));
+    g_assert_false(plot_key(area, GDK_KEY_Escape, 0));
     g_assert_true(plot_key(area, GDK_KEY_Home, 0));
     g_assert_true(plot_key(area, GDK_KEY_Page_Down, 0));
     int height;
