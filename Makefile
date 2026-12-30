@@ -175,7 +175,7 @@ $(BUILD)/w5-recovery.o: tests/w5-recovery.c | $(BUILD) check-cyllene
 $(BUILD)/test-w5-recovery: $(BUILD)/w5-recovery.o $(BUILD)/main.o $(GUI) $(MODEL) $(OUTPUT) $(MESH) | $(RENDERER)
 	$(CC) $(LDFLAGS) -Wl,--wrap=renameat2 -o $@ $^ $(LDLIBS) $(GUI_LIBS)
 
-$(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-structure $(BUILD)/test-table-view: | $(BUILD)/control-pointer
+$(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-structure $(BUILD)/test-table-view $(BUILD)/test-cell-menu: | $(BUILD)/control-pointer
 $(GUI_TESTS) $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-table-live $(BUILD)/m10-lifetime: | $(BUILD)/broadway
 $(BUILD)/w5-run: | $(BUILD)/test-w5-recovery
 $(BUILD)/n8-desktop: | $(BUILD)/n8-checks $(APP)
@@ -201,6 +201,7 @@ check-gui: $(BUILD)/test-control $(BUILD)/test-range-control $(GUI_TESTS) | chec
 	set -e; for group in /gui /gui/save /gui/recovery; do $(BUILD)/broadway $(GUI_TEST) -p "$$group"; done
 	set -e; for test in $(filter-out $(GUI_TEST),$^); do $(BUILD)/broadway "$$test"; done
 	IOC_CELL_POINTER=1 $(BUILD)/broadway $(BUILD)/test-structure -p /structure/pointer
+	IOC_CELL_POINTER=1 $(BUILD)/broadway $(BUILD)/test-cell-menu -p /commands/keys
 
 check-live: $(LIVE_TESTS)
 	set -e; for test in $^; do $(BUILD)/broadway --live '$(KERNEL)' "$$test"; done

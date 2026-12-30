@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require an explicit command choice before clearing results or executing code from Search Commands. Show which cells the clear actions affect.
+
 - Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Scroll an equation sideways without moving the notebook.
 - Align inline formulas with surrounding text in Markdown tables and exported HTML reports.
 - Render `\dagger`, `\otimes`, `\hbar`, `\aleph` and `\triangle` in Markdown and kernel output.

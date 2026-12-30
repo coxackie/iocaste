@@ -1,6 +1,7 @@
 /* Offline: build/broadway build/test-cell-menu */
 #include "cell-menu.h"
 #include "gui-wait.h"
+#include "test-tools.h"
 
 #include <string.h>
 
@@ -21,14 +22,18 @@ static GtkWidget *card(IocWindow *w, guint i)
     return g_ptr_array_index(w->rows, i);
 }
 
-static IocWindow *open_book(void)
+static IocWindow *show_book(IocNotebook *book)
 {
-    IocNotebook *book = ioc_notebook_parse(sample, strlen(sample), NULL);
     g_assert_nonnull(book);
     IocWindow *w = ioc_window_new_for_book(app, book);
     WAIT_UNTIL(!w->build_source && gtk_widget_get_width(card(w, 3)));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     return w;
+}
+
+static IocWindow *open_book(void)
+{
+    return show_book(ioc_notebook_parse(sample, strlen(sample), NULL));
 }
 
 static gboolean has(GMenuModel *model, const char *action)
@@ -350,15 +355,20 @@ static void lifetime(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
-static GtkWidget *palette(IocWindow *w)
+static GtkWidget *command_entry(IocWindow *w)
 {
-    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.commands", NULL));
     GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
     g_assert_nonnull(focus);
     GtkWidget *entry = gtk_widget_get_ancestor(focus, GTK_TYPE_SEARCH_ENTRY);
     g_assert_nonnull(entry);
     g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "");
     return entry;
+}
+
+static GtkWidget *palette(IocWindow *w)
+{
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.commands", NULL));
+    return command_entry(w);
 }
 
 static GtkWidget *command_row(GtkWidget *entry, const char *title, const char *action)
@@ -373,6 +383,16 @@ static GtkWidget *command_row(GtkWidget *entry, const char *title, const char *a
     g_assert_true(g_action_group_has_action(window, action));
     g_assert_cmpint(gtk_widget_is_sensitive(row), ==, g_action_group_get_action_enabled(window, action));
     return row;
+}
+
+static void check_result(IocWindow *w, guint index, guint outputs, guint64 count)
+{
+    IocCell *cell = ioc_notebook_cell(w->book, index);
+    guint64 actual;
+    g_assert_cmpuint(ioc_cell_output_count(cell), ==, outputs);
+    g_assert_cmpint(ioc_cell_execution_count(cell, &actual), ==, count != 0);
+    if (count)
+        g_assert_cmpuint(actual, ==, count);
 }
 
 static void command_search(void)
@@ -416,13 +436,123 @@ static void command_search(void)
     g_assert_cmpuint(w->anchor, ==, 3);
     g_assert_true(gtk_bitset_equals(w->selection, set));
 
-    /* The only saved output is in the gap. */
+    /* The only saved output is in the gap; the selected code cell has just a count. */
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(w->book, 1), &(guint64){ 9 }, "[]", NULL));
     entry = palette(w);
     gtk_editable_set_text(GTK_EDITABLE(entry), "selected output");
     g_signal_emit_by_name(entry, "activate");
+    g_assert_true(gtk_widget_get_mapped(entry));
+    check_result(w, 1, 0, 9);
+    g_assert_true(gtk_widget_activate(command_row(entry, "Clear Selected Outputs", "clear-selected")));
     WAIT_UNTIL(!gtk_widget_get_mapped(entry));
     g_assert_true(gtk_bitset_equals(w->selection, set));
-    g_assert_cmpuint(ioc_cell_output_count(ioc_notebook_cell(w->book, 2)), ==, 1);
+    check_result(w, 1, 0, 0);
+    check_result(w, 2, 1, 7);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void command_output(void)
+{
+    IocWindow *w = show_book(ioc_notebook_open("docs/report.ipynb", NULL));
+    g_autofree char *before = ioc_notebook_serialize(w->book, NULL);
+    const struct { guint anchor, active; } cases[] = { { 1, 3 }, { 3, 1 }, { 2, 2 } };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        guint anchor = cases[i].anchor, active = cases[i].active;
+        ioc_editor_select_range(w, anchor, active);
+        g_autoptr(GtkBitset) selection = gtk_bitset_new_range(MIN(anchor, active), anchor == active ? 1 : 3);
+        GtkWidget *entry = palette(w);
+        gtk_editable_set_text(GTK_EDITABLE(entry), "output");
+        GtkWidget *options = command_row(entry, "Output Options…", "output-options");
+        GtkWidget *current = command_row(entry, "Clear Current Cell Outputs", "clear");
+        GtkWidget *selected = command_row(entry, "Clear Selected Outputs", "clear-selected");
+        g_assert_cmpint(gtk_widget_is_sensitive(options), ==, anchor == active);
+        g_assert_cmpint(gtk_widget_is_sensitive(current), ==, active != 1);
+        g_assert_true(gtk_widget_is_sensitive(selected));
+        g_signal_emit_by_name(entry, "activate");
+        check_result(w, 2, 1, 1);
+        check_result(w, 3, 1, 2);
+        check_result(w, 6, 1, 3);
+        AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
+        if (anchor == active) {
+            g_assert_nonnull(dialog);
+            g_assert_cmpstr(adw_dialog_get_title(dialog), ==, "Output Options");
+            adw_dialog_close(dialog);
+            WAIT_UNTIL(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "commands"));
+        } else {
+            g_assert_null(dialog);
+            g_assert_true(gtk_widget_get_mapped(entry));
+            g_assert_null(gtk_list_box_get_selected_row(GTK_LIST_BOX(gtk_widget_get_parent(current))));
+            g_signal_emit_by_name(entry, "stop-search");
+        }
+        WAIT_UNTIL(!gtk_widget_get_mapped(entry));
+        g_assert_cmpuint(w->anchor, ==, anchor);
+        g_assert_cmpuint(w->selected, ==, active);
+        g_assert_true(gtk_bitset_equals(w->selection, selection));
+        g_assert_cmpint(w->phase, ==, IOC_OFF);
+        g_assert_false(ioc_notebook_is_dirty(w->book));
+        g_autofree char *after = ioc_notebook_serialize(w->book, NULL);
+        g_assert_cmpstr(after, ==, before);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void command_choice(void)
+{
+    IocWindow *w = show_book(ioc_notebook_open("docs/report.ipynb", NULL));
+    ioc_editor_select_range(w, 1, 3);
+    GtkWidget *entry = palette(w);
+    const char *queries[] = { "clear", "current output", "selected output", "clear all", "cut", "delete" };
+    for (guint i = 0; i < G_N_ELEMENTS(queries); i++) {
+        gtk_editable_set_text(GTK_EDITABLE(entry), queries[i]);
+        g_signal_emit_by_name(entry, "activate");
+        g_assert_true(gtk_widget_get_mapped(entry));
+        g_assert_null(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w)));
+        g_assert_false(ioc_notebook_is_dirty(w->book));
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), "output");
+    GtkWidget *current = command_row(entry, "Clear Current Cell Outputs", "clear");
+    GtkWidget *selected = command_row(entry, "Clear Selected Outputs", "clear-selected");
+    g_assert_nonnull(labelled(current, "Cell 4 · Also clears execution count"));
+    g_assert_nonnull(labelled(selected, "Code cells 3, 4 · Also clears execution counts"));
+    GtkListBox *list = GTK_LIST_BOX(gtk_widget_get_parent(current));
+    gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(current));
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_true(gtk_widget_get_mapped(entry));
+    g_assert_true(gtk_widget_grab_focus(current));
+    gtk_editable_set_text(GTK_EDITABLE(entry), "outputs");
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), entry));
+    g_assert_null(gtk_list_box_get_selected_row(list));
+    g_signal_emit_by_name(entry, "activate");
+    gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(current));
+    g_assert_true(gtk_widget_grab_focus(current));
+    ioc_window_enable(w, "clear", FALSE);
+    g_assert_false(gtk_widget_is_sensitive(current));
+    g_assert_null(gtk_list_box_get_selected_row(list));
+    g_assert_true(gtk_widget_is_ancestor(gtk_window_get_focus(GTK_WINDOW(w)), entry));
+    gtk_widget_activate(current);
+    g_assert_true(gtk_widget_get_mapped(entry));
+    ioc_window_update(w);
+    g_assert_true(gtk_widget_is_sensitive(current));
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+
+    /* Changing membership without moving the active cell invalidates the old choice. */
+    gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(selected));
+    g_assert_true(gtk_widget_grab_focus(selected));
+    ioc_editor_select_range(w, 3, 3);
+    g_assert_false(gtk_widget_get_mapped(entry));
+    gtk_widget_activate(selected);
+    check_result(w, 3, 1, 2);
+    ioc_editor_select_range(w, 1, 3);
+    entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "clear current");
+    g_assert_true(gtk_widget_activate(command_row(entry, "Clear Current Cell Outputs", "clear")));
+    WAIT_UNTIL(!gtk_widget_get_mapped(entry));
+    check_result(w, 2, 1, 1);
+    check_result(w, 3, 0, 0);
+    check_result(w, 6, 1, 3);
+    g_assert_true(ioc_notebook_is_dirty(w->book));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -478,6 +608,7 @@ static void command_activation(void)
     AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
     g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
     g_assert_true(adw_alert_dialog_has_response(ADW_ALERT_DIALOG(dialog), "clear"));
+    g_assert_cmpstr(adw_alert_dialog_get_default_response(ADW_ALERT_DIALOG(dialog)), ==, "cancel");
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "commands"));
     g_assert_false(gtk_widget_get_mapped(entry));
     adw_dialog_close(dialog);
@@ -491,6 +622,108 @@ static void command_activation(void)
     WAIT_UNTIL(!gtk_widget_get_mapped(entry) && w->rows->len == 6);
     g_assert_cmpstr(ioc_cell_kind(ioc_notebook_cell(w->book, before)), ==, "markdown");
     g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+typedef struct {
+    GOutputStream *input;
+    guint released;
+} Keyboard;
+
+static void released(GtkEventControllerKey *controller, guint key, guint code, GdkModifierType state, Keyboard *keys)
+{
+    (void)controller;
+    (void)code;
+    (void)state;
+    keys->released = key;
+}
+
+static void send_key(Keyboard *keys, guint key, GdkModifierType state)
+{
+    /* control-pointer accepts the Broadway keysym as a single UTF-8 character. */
+    char text[7] = { 0 };
+    g_unichar_to_utf8(key, text);
+    keys->released = 0;
+    g_assert_true(g_output_stream_printf(keys->input, NULL, NULL, NULL, "%s 1 1 %u\n", text, state));
+    WAIT_UNTIL(keys->released == key);
+}
+
+/* First surface on a fresh private display only:
+ * IOC_CELL_POINTER=1 build/broadway build/test-cell-menu -p /commands/keys */
+static void command_keys(void)
+{
+    IocWindow *w = show_book(ioc_notebook_open("docs/report.ipynb", NULL));
+    g_autofree char *tool = test_tool("control-pointer");
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL, tool, NULL);
+    g_assert_nonnull(driver);
+    Keyboard keys = { .input = g_subprocess_get_stdin_pipe(driver) };
+    GtkWidget *popup = gtk_widget_get_ancestor(palette(w), GTK_TYPE_POPOVER);
+    gtk_popover_popdown(GTK_POPOVER(popup));
+    GtkWidget *targets[] = { GTK_WIDGET(w), popup };
+    for (guint i = 0; i < G_N_ELEMENTS(targets); i++) {
+        GtkEventController *controller = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
+        g_signal_connect(controller, "key-released", G_CALLBACK(released), &keys);
+        gtk_widget_add_controller(targets[i], controller);
+    }
+    for (guint anchor = 1; anchor <= 3; anchor++) {
+        g_test_message("Start at cell %u", anchor + 1);
+        ioc_editor_focus(w, anchor);
+        if (anchor != 2) {
+            guint arrow = anchor == 1 ? GDK_KEY_Down : GDK_KEY_Up;
+            send_key(&keys, arrow, GDK_ALT_MASK | GDK_SHIFT_MASK);
+            send_key(&keys, arrow, GDK_ALT_MASK | GDK_SHIFT_MASK);
+        }
+        g_assert_cmpuint(w->anchor, ==, anchor);
+        g_assert_cmpuint(w->selected, ==, 4 - anchor);
+        send_key(&keys, GDK_KEY_P, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+        GtkWidget *entry = command_entry(w);
+        for (const char *p = "output"; *p; p++)
+            send_key(&keys, *p, 0);
+        g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "output");
+        send_key(&keys, GDK_KEY_Return, 0);
+        g_assert_false(ioc_notebook_is_dirty(w->book));
+        if (anchor == 2) {
+            AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
+            g_assert_nonnull(dialog);
+            g_assert_cmpstr(adw_dialog_get_title(dialog), ==, "Output Options");
+            adw_dialog_close(dialog);
+            WAIT_UNTIL(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "commands"));
+            continue;
+        }
+        g_assert_true(gtk_widget_get_mapped(entry));
+        send_key(&keys, GDK_KEY_Down, 0);
+        GtkWidget *row = anchor == 1 ? command_row(entry, "Clear Current Cell Outputs", "clear") :
+                                      command_row(entry, "Clear Selected Outputs", "clear-selected");
+        g_assert_true(gtk_widget_is_focus(row));
+        if (anchor == 1) {
+            send_key(&keys, GDK_KEY_s, 0);
+            g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "outputs");
+            send_key(&keys, GDK_KEY_Return, 0);
+            send_key(&keys, GDK_KEY_Down, 0);
+            g_assert_true(gtk_widget_is_focus(row));
+            ioc_window_enable(w, "clear", FALSE);
+            send_key(&keys, GDK_KEY_Return, 0);
+            g_assert_true(gtk_widget_get_mapped(entry));
+            g_assert_false(ioc_notebook_is_dirty(w->book));
+            ioc_window_update(w);
+            send_key(&keys, GDK_KEY_Return, 0);
+            g_assert_true(gtk_widget_get_mapped(entry));
+            send_key(&keys, GDK_KEY_Up, 0);
+            g_assert_true(gtk_widget_is_focus(command_row(entry, "Clear All Outputs…", "clear-all")));
+            send_key(&keys, GDK_KEY_Escape, 0);
+            g_assert_false(ioc_notebook_is_dirty(w->book));
+        } else {
+            send_key(&keys, GDK_KEY_Return, 0);
+            check_result(w, 2, 0, 0);
+            check_result(w, 3, 0, 0);
+            check_result(w, 6, 1, 3);
+        }
+        g_assert_false(gtk_widget_get_mapped(entry));
+        g_assert_cmpint(w->phase, ==, IOC_OFF);
+    }
+    g_assert_true(g_output_stream_close(keys.input, NULL, NULL));
+    g_assert_true(g_subprocess_wait_check(driver, NULL, NULL));
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -513,6 +746,10 @@ int main(int argc, char **argv)
     g_test_add_func("/cell-menu/reading", reading);
     g_test_add_func("/cell-menu/lifetime", lifetime);
     g_test_add_func("/commands/search", command_search);
+    g_test_add_func("/commands/output", command_output);
+    g_test_add_func("/commands/choice", command_choice);
+    if (g_getenv("IOC_CELL_POINTER"))
+        g_test_add_func("/commands/keys", command_keys);
     g_test_add_func("/commands/activation", command_activation);
     g_test_add_func("/commands/refine", command_refine);
     return g_test_run();

@@ -85,7 +85,7 @@ Reading Mode belongs to one window. It does not start a kernel, change notebook 
 
 ## Finding and navigating
 
-**Ctrl+Shift+P** opens Search Commands. Try `failed`, `section`, `split` or `output`. Type to filter, use the arrow keys to choose, then press Enter to run the command. Unavailable commands are dimmed. Escape cancels. Searching alone never runs code.
+**Ctrl+Shift+P** opens Search Commands. Try `failed`, `section`, `split` or `output`. Type to filter, use the arrow keys to choose, then press Enter to run the command. Unavailable commands are dimmed. Commands such as clearing results or running code require an explicit choice: focus the row with the arrow keys and press Enter, or click it. Enter in the search field alone won’t run those commands. Escape cancels.
 
 **Ctrl+G** takes a cell number, starting at 1 and counting every cell, even folded Markdown and raw cells. **Alt+Left** returns to a previous cell (up to 32 distinct locations). **F10 → Navigate** also offers **Last Edit**, **Running or Queued Cell** and **Last Failed Cell**. These follow cards across moves and forget deleted cards. During loading, a distant jump or **Select All Cells** can wait for more editors. Editing or a newer jump cancels the pending request. **Select All Cells** never selects just the loaded part. Whole-range structural operations can still take time.
 

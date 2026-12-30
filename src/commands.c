@@ -88,7 +88,71 @@ static const struct { const char *action, *title; } commands[] = {
     { "close", "Close Window" },
 };
 
-static void add_command(IocWindow *self, GtkListBox *list, const char *detailed, const char *title)
+/* A search match isn't consent to discard cells, results or kernel state,
+ * or to execute code. Keep these rows available for direct activation. */
+static gboolean can_default(GtkListBoxRow *row)
+{
+    const char *name = g_object_get_data(G_OBJECT(row), "command");
+    static const char *const explicit[] = {
+        "cut-cells", "delete", "merge", "convert", "repeat-selected", "start", "interrupt", "shutdown", "close", NULL
+    };
+    return !g_str_has_prefix(name, "clear") && !g_str_has_prefix(name, "run") &&
+           !g_str_has_prefix(name, "restart") && !g_strv_contains(explicit, name);
+}
+
+typedef struct {
+    GtkLabel *current, *selected;
+    guint active;
+    guint64 epoch;
+    GtkBitset *members;
+} Scope;
+
+static void scope_free(gpointer data)
+{
+    Scope *scope = data;
+    g_clear_pointer(&scope->members, gtk_bitset_unref);
+    g_free(scope);
+}
+
+static gboolean same_scope(GtkWidget *popup, IocWindow *self)
+{
+    Scope *scope = g_object_get_data(G_OBJECT(popup), "scope");
+    return scope->epoch == self->structure_epoch && scope->active == self->selected &&
+           gtk_bitset_equals(scope->members, self->selection);
+}
+
+static void set_scope(GtkPopover *popup, IocWindow *self)
+{
+    Scope *scope = g_object_get_data(G_OBJECT(popup), "scope");
+    scope->epoch = self->structure_epoch;
+    scope->active = self->selected;
+    g_clear_pointer(&scope->members, gtk_bitset_unref);
+    scope->members = gtk_bitset_copy(self->selection);
+
+    /* Show actual code members, not a bounding range that includes gaps. */
+    g_autoptr(GString) numbers = g_string_new(NULL);
+    gboolean active_code = FALSE;
+    GtkBitsetIter iter;
+    guint i, n = 0;
+    for (gboolean valid = gtk_bitset_iter_init_first(&iter, scope->members, &i); valid;
+         valid = gtk_bitset_iter_next(&iter, &i)) {
+        if (!g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, i)), "code"))
+            continue;
+        if (i == scope->active)
+            active_code = TRUE;
+        if (++n <= 4)
+            g_string_append_printf(numbers, "%s%u", n == 1 ? "" : ", ", i + 1);
+    }
+    g_autofree char *current = scope->active < self->rows->len ? g_strdup_printf("Cell %u · %s", scope->active + 1,
+        active_code ? "Also clears execution count" : "Not a code cell") : NULL;
+    g_autofree char *selected = n > 4 ? g_strdup_printf("%u code cells · Also clears execution counts", n) :
+        n > 1 ? g_strdup_printf("Code cells %s · Also clears execution counts", numbers->str) :
+        n == 1 ? g_strdup_printf("Code cell %s · Also clears execution count", numbers->str) : NULL;
+    gtk_label_set_text(scope->current, current ? current : "No current cell");
+    gtk_label_set_text(scope->selected, selected ? selected : "No code cells selected");
+}
+
+static GtkWidget *add_command(IocWindow *self, GtkListBox *list, Scope *scope, const char *detailed, const char *title)
 {
     g_autofree char *name = NULL;
     GVariant *target = NULL;
@@ -113,14 +177,46 @@ static void add_command(IocWindow *self, GtkListBox *list, const char *detailed,
     g_auto(GStrv) keys = gtk_application_get_accels_for_action(app, full);
     if (keys[0])
         gtk_box_append(GTK_BOX(box), gtk_shortcut_label_new(keys[0]));
+    if (g_str_equal(detailed, "clear") || g_str_equal(detailed, "clear-selected")) {
+        GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        GtkWidget *detail = gtk_label_new(NULL);
+        gtk_widget_add_css_class(detail, "caption");
+        gtk_label_set_xalign(GTK_LABEL(detail), 0);
+        gtk_label_set_ellipsize(GTK_LABEL(detail), PANGO_ELLIPSIZE_END);
+        gtk_box_append(GTK_BOX(column), box);
+        gtk_box_append(GTK_BOX(column), detail);
+        box = column;
+        if (g_str_equal(detailed, "clear"))
+            scope->current = GTK_LABEL(detail);
+        else
+            scope->selected = GTK_LABEL(detail);
+    }
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
     gtk_list_box_append(list, row);
+    return row;
 }
 
 static gboolean matches(GtkListBoxRow *row, gpointer data)
 {
     const char *query = gtk_editable_get_text(data);
     return !*query || g_str_match_string(query, commands[gtk_list_box_row_get_index(row)].title, TRUE);
+}
+
+static gboolean available(GtkWidget *row)
+{
+    return GTK_IS_LIST_BOX_ROW(row) && gtk_widget_get_child_visible(row) && gtk_widget_is_sensitive(row);
+}
+
+static void sensitivity(GtkWidget *row, GParamSpec *property, GtkWidget *search)
+{
+    (void)property;
+    /* Disabling the focused result can leave the popover without a key target.
+     * Don't transfer the choice to another row, or revive it on re-enable. */
+    if (gtk_widget_get_mapped(row) && !gtk_widget_get_sensitive(row) && !gtk_root_get_focus(gtk_widget_get_root(row))) {
+        gtk_list_box_unselect_all(GTK_LIST_BOX(gtk_widget_get_parent(row)));
+        gtk_widget_grab_focus(search);
+        gtk_editable_set_position(GTK_EDITABLE(search), -1);
+    }
 }
 
 static void filter(GtkSearchEntry *entry, GtkListBox *list)
@@ -136,7 +232,7 @@ static void filter(GtkSearchEntry *entry, GtkListBox *list)
     gtk_list_box_invalidate_filter(list);
     GtkListBoxRow *first = NULL;
     for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(list)); row; row = gtk_widget_get_next_sibling(row)) {
-        if (GTK_IS_LIST_BOX_ROW(row) && gtk_widget_get_child_visible(row) && gtk_widget_is_sensitive(row)) {
+        if (available(row) && can_default(GTK_LIST_BOX_ROW(row))) {
             first = GTK_LIST_BOX_ROW(row);
             break;
         }
@@ -148,11 +244,12 @@ static void filter(GtkSearchEntry *entry, GtkListBox *list)
 static void activate(GtkListBox *list, GtkListBoxRow *row, IocWindow *self)
 {
     GtkWidget *popup = gtk_widget_get_ancestor(GTK_WIDGET(list), GTK_TYPE_POPOVER);
-    if (!popup || !gtk_widget_get_mapped(popup) || !row || !gtk_widget_get_child_visible(GTK_WIDGET(row)) ||
-        !gtk_widget_is_sensitive(GTK_WIDGET(row)))
+    if (!popup || !gtk_widget_get_mapped(popup) || !available(GTK_WIDGET(row)))
         return;
     /* Release the grab before the action opens another popup or dialog. */
     gtk_popover_popdown(GTK_POPOVER(popup));
+    if (!same_scope(popup, self))
+        return;
     g_action_group_activate_action(G_ACTION_GROUP(self), g_object_get_data(G_OBJECT(row), "command"),
                                    g_object_get_data(G_OBJECT(row), "target"));
 }
@@ -161,7 +258,8 @@ static void enter(GtkSearchEntry *entry, GtkListBox *list)
 {
     (void)entry;
     GtkListBoxRow *row = gtk_list_box_get_selected_row(list);
-    if (row)
+    /* A deliberately focused row handles its own Enter, just like a click. */
+    if (row && can_default(row))
         gtk_widget_activate(GTK_WIDGET(row));
 }
 
@@ -174,13 +272,16 @@ static gboolean search_key(GtkEventControllerKey *keys, guint key, guint code, G
     if (key != GDK_KEY_Down && key != GDK_KEY_Up)
         return FALSE;
     GtkWidget *row = GTK_WIDGET(gtk_list_box_get_selected_row(list));
-    while (row) {
-        row = key == GDK_KEY_Down ? gtk_widget_get_next_sibling(row) : gtk_widget_get_prev_sibling(row);
-        if (GTK_IS_LIST_BOX_ROW(row) && gtk_widget_get_child_visible(row) && gtk_widget_is_sensitive(row)) {
-            gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(row));
-            gtk_widget_grab_focus(row);
-            break;
-        }
+    gboolean down = key == GDK_KEY_Down;
+    do {
+        if (row)
+            row = down ? gtk_widget_get_next_sibling(row) : gtk_widget_get_prev_sibling(row);
+        else
+            row = down ? gtk_widget_get_first_child(GTK_WIDGET(list)) : gtk_widget_get_last_child(GTK_WIDGET(list));
+    } while (row && !available(row));
+    if (row) {
+        gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(row));
+        gtk_widget_grab_focus(row);
     }
     return TRUE;
 }
@@ -220,8 +321,12 @@ static GtkPopover *create_palette(IocWindow *self)
     gtk_list_box_set_placeholder(list, gtk_label_new("No matching commands"));
     gtk_scrolled_window_set_child(scroll, GTK_WIDGET(list));
     gtk_list_box_set_adjustment(list, gtk_scrolled_window_get_vadjustment(scroll));
-    for (guint i = 0; i < G_N_ELEMENTS(commands); i++)
-        add_command(self, list, commands[i].action, commands[i].title);
+    Scope *scope = g_new0(Scope, 1);
+    g_object_set_data_full(G_OBJECT(popup), "scope", scope, scope_free);
+    for (guint i = 0; i < G_N_ELEMENTS(commands); i++) {
+        GtkWidget *row = add_command(self, list, scope, commands[i].action, commands[i].title);
+        g_signal_connect_object(row, "notify::sensitive", G_CALLBACK(sensitivity), search, 0);
+    }
     gtk_list_box_set_filter_func(list, matches, search, NULL);
     g_signal_connect_object(list, "row-activated", G_CALLBACK(activate), self, 0);
     g_signal_connect_object(search, "map", G_CALLBACK(filter), list, 0);
@@ -247,6 +352,7 @@ static void open_palette(GSimpleAction *action, GVariant *parameter, gpointer da
         popup = create_palette(self);
         g_object_set_data(G_OBJECT(self), "command-palette", popup);
     }
+    set_scope(popup, self);
     GtkWidget *search = gtk_widget_get_first_child(gtk_popover_get_child(popup));
     gtk_editable_set_text(GTK_EDITABLE(search), "");
     gtk_popover_popup(popup);
@@ -263,6 +369,6 @@ void ioc_commands_update(IocWindow *self, gboolean ready)
 {
     ioc_window_enable(self, "commands", ready);
     GtkPopover *popup = g_object_get_data(G_OBJECT(self), "command-palette");
-    if (!ready && popup)
+    if (popup && gtk_widget_get_mapped(GTK_WIDGET(popup)) && (!ready || !same_scope(GTK_WIDGET(popup), self)))
         gtk_popover_popdown(popup);
 }
