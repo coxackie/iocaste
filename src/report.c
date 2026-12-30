@@ -10,14 +10,14 @@
 #define MAX_HTML (64 * 1024 * 1024)
 
 typedef struct {
-    GString *html;
+    GString *html, *css;
     IocPdf *pdf;
     IocReportMedia media;
     gsize png_left;
 } Report;
 
-/* Only this stylesheet is authorized by the CSP. No notebook value enters
- * a URL, a CSS declaration or a tag name. */
+/* Only this stylesheet plus integer metrics from the renderer are authorized
+ * by the CSP. No notebook text enters a URL, CSS declaration or tag name. */
 static const char style[] =
     ":root{color-scheme:light dark;--paper:#fff;--ink:#222226;--dim:#5e6268;--line:#dedfe3;"
     "--panel:#f5f6f8;--accent:#175da8;--red:#b1252c;--green:#167244;--gold:#905500;--purple:#833da1;--teal:#006970}"
@@ -36,12 +36,18 @@ static const char style[] =
     "th,td{border-bottom:1px solid var(--line);padding:.35em .8em}th,tr:nth-child(even){background:var(--panel)}"
     ".resource caption{text-align:left;caption-side:bottom}.resource th,.resource td{white-space:break-spaces}"
     ".right{text-align:right}.center{text-align:center}img{max-width:100%;height:auto;vertical-align:middle;break-inside:avoid}"
+    /* Lower the bottom edge by the descent. If max-width shrinks the image,
+     * give back the unused descent as margin: percentages here track the
+     * containing width, whereas vertical-align percentages track line height. */
+    "img.math:not(.display){--unit:1px;vertical-align:calc(-1 * var(--d) * var(--unit));"
+    "margin-bottom:max(0px,(var(--unit) - 100% / var(--w)) * var(--d))}"
     ".plot{background:white}.display,.plot{display:block;margin:1em auto;text-align:center}.display{white-space:pre-wrap}"
     ".c31{color:var(--red)}.c32{color:var(--green)}.c33{color:var(--gold)}.c34{color:var(--accent)}.c35{color:var(--purple)}.c36{color:var(--teal)}"
     "@media screen and (prefers-color-scheme:dark){:root{--paper:#202124;--ink:#f2f2f3;--dim:#b9bdc3;--line:#45474d;"
     "--panel:#2c2e33;--accent:#87bcfa;--red:#ff9595;--green:#75dc9d;--gold:#f6be70;--purple:#df9fff;--teal:#75d6de}"
     "img.math{filter:invert(1)}}@media print{:root{color-scheme:light}body{padding:0;font-size:11pt}pre{font-size:9pt}"
-    ".table{overflow:visible}table{max-width:100%}tr{break-inside:avoid}img{max-height:85vh;object-fit:contain}}";
+    ".table{overflow:visible}table{max-width:100%}tr{break-inside:avoid}img{max-height:85vh;object-fit:contain}"
+    "img.math:not(.display){--unit:min(1px,85vh / var(--h))}}";
 
 /* Lengths matter even for valid notebook strings. A NUL must neither end the
  * document early in storage nor hide the rest of a source line. */
@@ -60,20 +66,25 @@ static void escape(GString *html, const char *text, gsize len)
     }
 }
 
-static void begin_report(GString *html, const IocReportOptions *options, const char *name, guint count)
+static char *report_head(const GString *css)
 {
     g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (const guchar *)style, sizeof style - 1);
+    g_checksum_update(checksum, (const guchar *)css->str, css->len);
     guchar digest[32];
     gsize len = sizeof digest;
     g_checksum_get_digest(checksum, digest, &len);
     g_autofree char *hash = g_base64_encode(digest, len);
-    g_string_append_printf(html, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
+    return g_strdup_printf("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; base-uri 'none'; "
         "form-action 'none'; script-src 'none'; img-src data:; style-src 'sha256-%s'\">\n"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>", hash);
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>%s</style>", hash, css->str);
+}
+
+static void begin_report(GString *html, const IocReportOptions *options, const char *name, guint count)
+{
+    g_string_append(html, "<title>");
     escape(html, name, strlen(name));
-    g_string_append_printf(html, " · Iocaste</title><style>%s</style></head>\n<body><header><strong>", style);
+    g_string_append(html, " · Iocaste</title></head>\n<body><header><strong>");
     escape(html, name, strlen(name));
     g_string_append(html, "</strong>");
     if (options->author && *options->author) {
@@ -90,7 +101,7 @@ static gboolean embed(Report *r, GdkTexture *texture, guint width, const char *c
 {
     g_autoptr(GBytes) png = gdk_texture_save_to_png_bytes(texture);
     if (!png || !g_bytes_get_size(png) || g_bytes_get_size(png) > r->png_left ||
-        r->html->len + 4 * ((g_bytes_get_size(png) + 2) / 3) + 6 * len + 128 > MAX_HTML)
+        r->html->len + r->css->len + 4 * ((g_bytes_get_size(png) + 2) / 3) + 6 * len + 128 > MAX_HTML)
         return FALSE;
     r->png_left -= g_bytes_get_size(png);
     g_autofree char *base64 = g_base64_encode(g_bytes_get_data(png, NULL), g_bytes_get_size(png));
@@ -104,7 +115,8 @@ static gboolean embed(Report *r, GdkTexture *texture, guint width, const char *c
 
 static gboolean active(Report *r)
 {
-    return r->pdf ? ioc_pdf_ok(r->pdf) : r->html->len <= MAX_HTML && !g_cancellable_is_cancelled(r->media.cancel);
+    return r->pdf ? ioc_pdf_ok(r->pdf) :
+           r->html->len + r->css->len <= MAX_HTML && !g_cancellable_is_cancelled(r->media.cancel);
 }
 
 static void notice(Report *r, const char *text)
@@ -145,9 +157,21 @@ static gboolean formula(Report *r, const GString *tex, gboolean display)
     if ((!r->pdf && !r->png_left) || !ioc_report_math(&r->media, tex, display, r->pdf ? r->pdf->width : 0, &figure))
         return FALSE;
     g_autoptr(GdkTexture) texture = figure.texture;
-    if (!r->pdf)
-        return embed(r, texture, figure.width, display ? "math display" : "math", tex->str, tex->len);
-    ioc_pdf_figure(r->pdf, &figure, NULL, NULL);
+    if (r->pdf) {
+        ioc_pdf_figure(r->pdf, &figure, NULL, NULL);
+        return TRUE;
+    }
+    if (display)
+        return embed(r, texture, figure.width, "math display", tex->str, tex->len);
+
+    /* One rule per successful inline image, bounded by the formula attempt limit. */
+    guint id = r->media.formulas;
+    char classes[24];
+    g_snprintf(classes, sizeof classes, "math m%u", id);
+    if (!embed(r, texture, figure.width, classes, tex->str, tex->len))
+        return FALSE;
+    g_string_append_printf(r->css, ".m%u{--d:%u;--w:%u;--h:%u}", id,
+                           (guint)(figure.height - figure.baseline), (guint)figure.width, (guint)figure.height);
     return TRUE;
 }
 
@@ -319,11 +343,12 @@ static void markdown(Report *r, const GString *source, yyjson_val *attachments)
     };
     g_autoptr(GString) content = g_string_new(NULL);
     Markdown md = { .report = r, .attachments = attachments, .content = content, .row.source = source };
-    gsize start = r->html->len;
+    gsize start = r->html->len, css_start = r->css->len;
     if (source->len > MAX_MARKDOWN || md_parse(source->str, source->len, &parser, &md)) {
         if (g_cancellable_is_cancelled(r->media.cancel))
             return;
         g_string_truncate(r->html, start);
+        g_string_truncate(r->css, css_start);
         g_string_append(r->html, "<p class=\"notice\">Markdown shown as text</p><pre><code>");
         escape(r->html, source->str, source->len);
         g_string_append(r->html, "</code></pre>");
@@ -570,11 +595,13 @@ GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *o
     Report r = { .png_left = 32 * 1024 * 1024 };
     ioc_report_media_init(&r.media, cancel);
     g_autoptr(GString) html = NULL;
+    g_autoptr(GString) css = NULL;
     g_autoptr(IocPdf) pdf = NULL;
     if (options->format == IOC_REPORT_PDF) {
         r.pdf = pdf = ioc_pdf_new(options, title, &r.media);
     } else {
         r.html = html = g_string_new(NULL);
+        r.css = css = g_string_new(style);
         begin_report(html, options, title, count);
     }
     gboolean visible = FALSE;
@@ -590,10 +617,12 @@ GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *o
         return NULL;
     g_string_append(html, "</main>\n<footer>Static report · Committed outputs only. Long outputs may be shortened."
                           "</footer></body></html>\n");
-    if (html->len > MAX_HTML) {
+    g_autofree char *head = report_head(css);
+    if (html->len + strlen(head) > MAX_HTML) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "The HTML report exceeds the 64 MiB limit.");
         return NULL;
     }
+    g_string_prepend(html, head);
     return g_string_free_to_bytes(g_steal_pointer(&html));
 }
 

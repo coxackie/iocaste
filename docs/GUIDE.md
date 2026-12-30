@@ -69,7 +69,7 @@ The stripe marks selected cells. The input prompt **[5]** means execution 5 in t
 
 ## Notebook view
 
-**Zoom** with **−** and **+** beside the outline in the header bar, or press **Ctrl+−** and **Ctrl++**. You can also hold **Ctrl** and scroll in either side margin outside the cells. Click the percentage or press **Ctrl+0** to return to 100%. Zoom ranges from 50% to 200% and works in Reading Mode. Text reflows, and the toolbars stay the same size. Over a [3D plot](OUTPUTS.md#interactive-3d-previews), **Ctrl+scroll** zooms the plot instead.
+**Zoom** with **−** and **+** beside the outline in the header bar, or press **Ctrl+−** and **Ctrl++**. You can also hold **Ctrl** and scroll in either side margin outside the cells. Click the percentage or press **Ctrl+0** to return to 100%. Zoom ranges from 50% to 200% and works in Reading Mode. Text reflows, and the toolbars stay the same size. Use **Shift+scroll** to read a [wide equation](OUTPUTS.md#mathematics) without moving the rest of the page sideways. Over a [3D plot](OUTPUTS.md#interactive-3d-previews), **Ctrl+scroll** zooms the plot instead.
 
 **Show Cell Numbers** in the main menu puts each cell’s position in the margin, matching **Ctrl+G**. Click a number to select its cell, or Shift+click to extend a selection. Folded cells still count. Reading Mode hides the numbers until you return to editing. **Code Line Numbers** numbers the lines inside each code cell separately.
 

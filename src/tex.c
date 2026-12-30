@@ -1,6 +1,7 @@
 #include "tex.h"
 #include "render-dir.h"
 
+#include <math.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -130,9 +131,15 @@ static gboolean position(GtkOverlay *overlay, GtkWidget *picture, GdkRectangle *
     guint start = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(picture), "tex-offset"));
     PangoRectangle pos;
     pango_layout_index_to_pos(gtk_label_get_layout(label), start, &pos);
-    gtk_label_get_layout_offsets(label, &rect->x, &rect->y);
-    rect->x += PANGO_PIXELS(MIN(pos.x, pos.x + pos.width));
-    rect->y += PANGO_PIXELS(pos.y);
+    /* Layout offsets start inside the label's CSS padding, not at the overlay. */
+    int x, y;
+    gtk_label_get_layout_offsets(label, &x, &y);
+    graphene_point_t point = GRAPHENE_POINT_INIT(x + MIN(pos.x, pos.x + pos.width) / (float)PANGO_SCALE,
+                                                 y + pos.y / (float)PANGO_SCALE);
+    if (!gtk_widget_compute_point(GTK_WIDGET(label), GTK_WIDGET(overlay), &point, &point))
+        return FALSE;
+    rect->x = lroundf(point.x);
+    rect->y = lroundf(point.y);
     rect->width = PANGO_PIXELS(ABS(pos.width));
     rect->height = PANGO_PIXELS(pos.height);
     return TRUE;
@@ -213,7 +220,10 @@ static gboolean context_key(GtkWidget *picture, GVariant *args, gpointer data)
 {
     (void)args;
     (void)data;
-    math_menu(picture, gtk_widget_get_width(picture) / 2, gtk_widget_get_height(picture) / 2);
+    GtkWidget *view = gtk_widget_get_parent(picture);
+    graphene_point_t center = GRAPHENE_POINT_INIT(gtk_widget_get_width(view) / 2, gtk_widget_get_height(view) / 2);
+    if (gtk_widget_compute_point(view, picture, &center, &center))
+        math_menu(picture, center.x, center.y);
     return TRUE;
 }
 
@@ -246,6 +256,33 @@ static void install_copy(GtkWidget *picture, const char *plain)
     gtk_widget_add_controller(picture, keys);
 }
 
+/* AUTOMATIC can take the bar's height out of the equation on the first
+ * frame. Keep the viewport scrollable, but show the bar only when GTK
+ * also reserves its space (unless the desktop uses overlay scrollbars). */
+static GtkPolicyType equation_policy(GtkAdjustment *pan)
+{
+    return gtk_adjustment_get_upper(pan) > gtk_adjustment_get_page_size(pan) ? GTK_POLICY_ALWAYS : GTK_POLICY_EXTERNAL;
+}
+
+static gboolean equation_scrollbar(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+{
+    (void)clock;
+    (void)data;
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(widget);
+    GtkAdjustment *pan = gtk_scrolled_window_get_hadjustment(scroll);
+    gtk_scrolled_window_set_policy(scroll, equation_policy(pan), GTK_POLICY_NEVER);
+    return G_SOURCE_REMOVE;
+}
+
+static void equation_width(GtkAdjustment *pan, GtkScrolledWindow *scroll)
+{
+    /* Changing policy inside allocation would invalidate the current layout. */
+    GtkPolicyType policy;
+    gtk_scrolled_window_get_policy(scroll, &policy, NULL);
+    if (policy != equation_policy(pan))
+        gtk_widget_add_tick_callback(GTK_WIDGET(scroll), equation_scrollbar, NULL, NULL);
+}
+
 void ioc_tex_show(GtkWidget *slot, GdkTexture *texture, const char *tex, char *plain, guint start, IocTexSize size)
 {
     GtkWidget *picture = gtk_picture_new_for_paintable(GDK_PAINTABLE(texture));
@@ -258,7 +295,17 @@ void ioc_tex_show(GtkWidget *slot, GdkTexture *texture, const char *tex, char *p
         g_free(plain);
         adw_clamp_set_maximum_size(ADW_CLAMP(slot), size.width);
         adw_clamp_set_tightening_threshold(ADW_CLAMP(slot), size.width);
-        adw_clamp_set_child(ADW_CLAMP(slot), picture);
+        /* The texture is supersampled. Keep the logical box at every zoom
+         * level and pan only the equation when its column is narrower. */
+        gtk_widget_set_size_request(picture, size.width, size.height);
+        gtk_widget_set_halign(picture, GTK_ALIGN_CENTER);
+        GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(gtk_scrolled_window_new());
+        gtk_scrolled_window_set_policy(scroll, GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+        gtk_scrolled_window_set_child(scroll, picture);
+        g_signal_connect_object(gtk_scrolled_window_get_hadjustment(scroll), "changed",
+                                G_CALLBACK(equation_width), scroll, 0);
+        gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(gtk_scrolled_window_get_child(scroll)), FALSE);
+        adw_clamp_set_child(ADW_CLAMP(slot), GTK_WIDGET(scroll));
         return;
     }
     /* Shape only the opening dollar as a box. The rest takes no space,

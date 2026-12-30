@@ -28,6 +28,10 @@ static GtkWidget *ready(GtkWidget *box)
     WAIT_UNTIL(!ioc_result_pending(slot));
     GtkWidget *child = adw_clamp_get_child(ADW_CLAMP(slot));
     g_assert_nonnull(child);
+    if (GTK_IS_SCROLLED_WINDOW(child)) {
+        GtkWidget *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(child));
+        child = gtk_viewport_get_child(GTK_VIEWPORT(view));
+    }
     WAIT_UNTIL(gtk_widget_get_mapped(child) && gtk_widget_get_width(child) > 0);
     return child;
 }
@@ -85,7 +89,14 @@ static GtkWidget *popup(GtkWidget *picture, gboolean keyboard, int count)
     WAIT_UNTIL(gtk_widget_get_mapped(menu));
     GdkRectangle rect;
     g_assert_true(gtk_popover_get_pointing_to(GTK_POPOVER(menu), &rect));
-    g_assert_cmpint(rect.x, ==, keyboard ? gtk_widget_get_width(picture) / 2 : 3);
+    if (keyboard) {
+        GtkWidget *view = gtk_widget_get_parent(picture);
+        graphene_point_t point;
+        g_assert_true(gtk_widget_compute_point(picture, view, &GRAPHENE_POINT_INIT(rect.x, rect.y), &point));
+        g_assert_cmpfloat_with_epsilon(point.x, gtk_widget_get_width(view) / 2., 1.);
+    } else {
+        g_assert_cmpint(rect.x, ==, 3);
+    }
     GMenuModel *model = gtk_popover_menu_get_menu_model(GTK_POPOVER_MENU(menu));
     g_assert_cmpint(g_menu_model_get_n_items(model), ==, count);
     return menu;
@@ -119,6 +130,28 @@ static void exact(void)
     copy_item(popup(picture, TRUE, 2), 1, "Copy Plain Text", "<b>π</b> &amp;\r\n\033[31mred\033[0m  ");
     shortcut(picture, "<Control>c");
     check_clipboard(picture, tex);
+    gtk_window_destroy(window);
+}
+
+static void wide(void)
+{
+    GtkWindow *window = open_window();
+    g_autoptr(IocOutput) out = ioc_output_new();
+    const char *tex = "a_1+b_1+c_1+d_1+e_1+f_1+g_1+h_1+i_1+j_1+k_1+l_1+m_1+"
+                      "n_1+o_1+p_1+q_1+r_1+s_1+t_1+u_1+v_1+w_1+x_1+y_1+z_1";
+    g_autofree char *data = g_strdup_printf("\"text/latex\":\"%s\",\"text/plain\":\"sum\"", tex);
+    GtkWidget *picture = ready(show(window, out, "display_data", data));
+    GtkWidget *view = gtk_widget_get_parent(picture);
+    GtkAdjustment *pan = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+    double end = gtk_adjustment_get_upper(pan) - gtk_adjustment_get_page_size(pan);
+    g_assert_cmpfloat(end, >, 0);
+    gtk_adjustment_set_value(pan, end);
+    graphene_point_t origin;
+    WAIT_UNTIL(gtk_widget_compute_point(picture, view, &GRAPHENE_POINT_INIT(0, 0), &origin) && origin.x < 0);
+    copy_item(popup(picture, TRUE, 2), 1, "Copy Plain Text", "sum");
+    shortcut(picture, "<Control>c");
+    check_clipboard(picture, tex);
+    g_assert_cmpfloat(gtk_adjustment_get_value(pan), ==, end);
     gtk_window_destroy(window);
 }
 
@@ -192,6 +225,7 @@ int main(int argc, char **argv)
     adw_init();
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/math-copy/exact", exact);
+    g_test_add_func("/math-copy/wide", wide);
     g_test_add_func("/math-copy/alternatives", alternatives);
     g_test_add_func("/math-copy/replacements", replacements);
     return g_test_run();

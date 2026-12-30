@@ -22,6 +22,21 @@ static void check_html(const char *html)
     g_assert_null(strstr(html, "src=\"data:image/svg"));
     g_assert_null(strstr(html, "<iframe"));
     g_assert_null(strstr(html, " href="));
+
+    const char *css = strstr(html, "<style>");
+    g_assert_nonnull(css);
+    css += strlen("<style>");
+    const char *end = strstr(css, "</style>");
+    g_assert_nonnull(end);
+    g_assert_null(strstr(end, "<style>"));
+    g_autoptr(GChecksum) checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, (const guchar *)css, end - css);
+    guchar digest[32];
+    gsize len = sizeof digest;
+    g_checksum_get_digest(checksum, digest, &len);
+    g_autofree char *hash = g_base64_encode(digest, len);
+    g_autofree char *policy = g_strdup_printf("style-src 'sha256-%s'\">", hash);
+    g_assert_nonnull(g_strstr_len(html, css - html, policy));
 }
 
 static char *render(const IocNotebook *book, gboolean include_code)
@@ -124,11 +139,13 @@ static void markdown_overflow(void)
 {
     g_autoptr(IocNotebook) book = ioc_notebook_new();
     const char *records = "[{\"output_type\":\"display_data\",\"data\":{\"text/markdown\":"
-                          "\"| item | n |\\n|---|---|\\n| a|b | 27 |\"}}]";
+                          "\"$x$\\n\\n| item | n |\\n|---|---|\\n| a|b | 27 |\"}}]";
     g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 0), NULL, records, NULL));
     g_autofree char *html = render(book, FALSE);
     g_assert_nonnull(strstr(html, "| a|b | 27 |"));
     g_assert_null(strstr(html, "<table>"));
+    g_assert_null(strstr(html, "<img"));
+    g_assert_null(strstr(html, ".m1{"));
 }
 
 static void outputs(void)
@@ -315,9 +332,11 @@ static void limits(void)
     g_assert_null(strstr(html, "<h1>"));
     g_assert_nonnull(strstr(html, "Markdown shown as text"));
     g_assert_nonnull(strstr(html, "&lt;script&gt;deep"));
-    g_assert_nonnull(strstr(html, "zMIDz"));
-    g_assert_nonnull(strstr(html, "output truncated"));
-    g_assert_null(strstr(html, "END"));
+    const char *body = strstr(html, "<body>");
+    g_assert_nonnull(body);
+    g_assert_nonnull(strstr(body, "zMIDz"));
+    g_assert_nonnull(strstr(body, "output truncated"));
+    g_assert_null(strstr(body, "END"));
     g_assert_nonnull(strstr(html, "No static representation: text/html"));
     g_assert_null(strstr(html, "1.250000e-12"));
     g_assert_null(strstr(html, "<td>0.0</td>"));
@@ -341,15 +360,52 @@ static void math(void)
     g_assert_nonnull(strstr(html, "$$x+1$$"));
     g_assert_nonnull(strstr(html, "$y^2$"));
     g_assert_nonnull(strstr(html, "<code>$\\badcommand{&lt;script&gt;}$</code>"));
-    if (!strstr(html, "<img class=\"math\"") && !g_getenv("IOC_REPORT_REQUIRE_MEDIA")) {
+    if (!strstr(html, "alt=\"$x^2$\"") && !g_getenv("IOC_REPORT_REQUIRE_MEDIA")) {
         g_assert_nonnull(strstr(html, "<code>$x^2$</code>"));
         g_assert_nonnull(strstr(html, "square"));
         g_test_message("Sandboxed math unavailable; checked readable TeX");
         return;
     }
-    g_assert_nonnull(strstr(html, "<img class=\"math\""));
+    g_assert_nonnull(strstr(html, "alt=\"$x^2$\" src=\"data:image/png;base64,iVBOR"));
     g_assert_nonnull(strstr(html, "<img class=\"math display\""));
     g_assert_nonnull(strstr(html, "alt=\"$y^2$\" src=\"data:image/png;base64,iVBOR"));
+}
+
+static void math_baseline(void)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    IocCell *cell = ioc_notebook_insert(book, 0, "markdown");
+    g_assert_true(ioc_cell_set_source(cell, "H $x^2$ H $x_{ij}$ H $\\frac{x}{y}$ H\n\n"
+        "$$a+b$$ $\\badcommand{</style>}$", -1, NULL));
+    g_autofree char *html = render(book, FALSE);
+    g_assert_null(strstr(html, " style="));
+    g_assert_nonnull(strstr(html, "<code>$\\badcommand{&lt;/style&gt;}$</code>"));
+    if (!strstr(html, "<img") && !g_getenv("IOC_REPORT_REQUIRE_MEDIA")) {
+        g_assert_nonnull(strstr(html, "<code>$x_{ij}$</code>"));
+        g_test_skip("Sandboxed math unavailable");
+        return;
+    }
+    const char *css = strstr(html, "<style>");
+    const char *end = strstr(css, "</style>");
+    g_assert_null(g_strstr_len(css, end - css, "badcommand"));
+    g_assert_nonnull(g_strstr_len(css, end - css, "vertical-align:calc(-1 * var(--d) * var(--unit))"));
+    const char *samples[] = { "$x^2$", "$x_{ij}$", "$\\frac{x}{y}$" };
+    IocReportMedia media;
+    ioc_report_media_init(&media, NULL);
+    for (guint i = 0; i < G_N_ELEMENTS(samples); i++) {
+        g_autoptr(GString) tex = g_string_new(samples[i]);
+        IocFigure figure;
+        g_assert_true(ioc_report_math(&media, tex, FALSE, 0, &figure));
+        g_object_unref(figure.texture);
+        g_autofree char *image = g_strdup_printf("<img class=\"math m%u\" width=\"%u\" alt=\"%s\"",
+                                                 i + 1, (guint)figure.width, tex->str);
+        g_assert_nonnull(strstr(end, image));
+        g_autofree char *rule = g_strdup_printf(".m%u{--d:%u;--w:%u;--h:%u}", i + 1,
+            (guint)(figure.height - figure.baseline), (guint)figure.width, (guint)figure.height);
+        g_assert_nonnull(g_strstr_len(css, end - css, rule));
+    }
+    g_assert_nonnull(strstr(end, "<img class=\"math display\""));
+    g_assert_null(g_strstr_len(css, end - css, ".m4{"));
 }
 
 static void raster(void)
@@ -371,7 +427,7 @@ static void raster(void)
         g_test_message("Sandboxed raster unavailable; checked image fallbacks");
         return;
     }
-    g_assert_nonnull(strstr(html, "width=\"36\" alt=\"A red &quot;plot&quot;\" src=\"data:image/png;base64,iVBOR"));
+    g_assert_nonnull(strstr(html, "<img class=\"plot\" width=\"36\" alt=\"A red &quot;plot&quot;\" src=\"data:image/png;base64,iVBOR"));
     const char *p = strstr(plots, "before");
     g_assert_nonnull(p);
     const char *alts[] = { "red", "green", "blue" };
@@ -984,6 +1040,7 @@ int main(int argc, char **argv)
     g_test_add_func("/report/resource-rejected", resource_rejected);
     g_test_add_func("/report/limits", limits);
     g_test_add_func("/report/math", math);
+    g_test_add_func("/report/math-baseline", math_baseline);
     g_test_add_func("/report/raster", raster);
     g_test_add_func("/report/svg", svg);
     g_test_add_func("/report/sparse-indices", sparse_indices);

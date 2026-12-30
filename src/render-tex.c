@@ -21,9 +21,9 @@ static gboolean append_math(const char *s, GString *out)
         "frac tfrac sqrt binom boxed displaystyle textstyle mathrm mathit mathbf mathcal mathbb mathsf mathtt "
         "left right big Big bigg Bigg langle rangle lceil rceil lfloor rfloor vert Vert "
         "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh coth exp log ln lim min max det sup inf "
-        "int iint iiint oint sum prod partial nabla infty cdot times div pm mp circ prime "
+        "int iint iiint oint sum prod partial nabla infty hbar aleph cdot times otimes div pm mp circ prime dagger "
         "ne neq lt gt le leq ge geq approx sim equiv propto in notin subset subseteq cup cap emptyset forall exists "
-        "setminus wedge vee veebar neg Leftrightarrow "
+        "setminus triangle wedge vee veebar neg Leftrightarrow "
         "to mapsto rightarrow leftarrow Rightarrow Leftarrow iff implies dots ldots cdots vdots ddots "
         "hat widehat bar vec tilde dot ddot overline underline quad qquad thinspace substack limsup liminf ";
     static const char environments[] = " matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix aligned gathered cases split array ";

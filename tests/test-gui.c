@@ -1273,10 +1273,21 @@ static void clear_all(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+static GtkWidget *display_child(GtkWidget *slot)
+{
+    GtkWidget *child = adw_clamp_get_child(ADW_CLAMP(slot));
+    if (GTK_IS_SCROLLED_WINDOW(child)) {
+        GtkWidget *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(child));
+        if (GTK_IS_VIEWPORT(view))
+            return gtk_viewport_get_child(GTK_VIEWPORT(view));
+    }
+    return child;
+}
+
 static GtkWidget *image_child(IocWindow *window, guint index, guint position)
 {
     GtkWidget *slot = output_at(window, index, position);
-    return ADW_IS_CLAMP(slot) ? adw_clamp_get_child(ADW_CLAMP(slot)) : NULL;
+    return ADW_IS_CLAMP(slot) ? display_child(slot) : NULL;
 }
 
 static GdkTexture *texture_at(IocWindow *window, guint index, guint position)
@@ -2061,7 +2072,7 @@ static GdkTexture *check_display_math(GtkWidget *widget, const char *command)
 {
     g_assert_true(ADW_IS_CLAMP(widget));
     WAIT_UNTIL(adw_clamp_get_child(ADW_CLAMP(widget)));
-    GtkWidget *pic = adw_clamp_get_child(ADW_CLAMP(widget));
+    GtkWidget *pic = display_child(widget);
     g_assert_true(GTK_IS_PICTURE(pic));
     const char *tex = gtk_picture_get_alternative_text(GTK_PICTURE(pic));
     g_assert_true(g_str_has_prefix(tex, "$$") && g_str_has_suffix(tex, "$$"));
@@ -2079,8 +2090,20 @@ static GtkLabel *check_inline_math(GtkWidget *widget, guint count)
     for (GtkWidget *pic = gtk_widget_get_next_sibling(GTK_WIDGET(label)); pic; pic = gtk_widget_get_next_sibling(pic)) {
         WAIT_UNTIL(gtk_widget_get_width(pic) > 0 && gtk_widget_get_height(pic) > 0);
         const char *tex = gtk_picture_get_alternative_text(GTK_PICTURE(pic));
-        g_assert_nonnull(strstr(gtk_label_get_text(label), tex));
+        const char *text = gtk_label_get_text(label);
+        guint start = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(pic), "tex-offset"));
+        g_assert_cmpuint(start, <, strlen(text));
+        g_assert_true(g_str_has_prefix(text + start, tex));
         g_assert_false(gtk_widget_get_can_target(pic));
+        /* Compare with the shape reserved by Pango, in label coordinates. */
+        int x, y;
+        gtk_label_get_layout_offsets(label, &x, &y);
+        PangoRectangle pos;
+        pango_layout_index_to_pos(gtk_label_get_layout(label), start, &pos);
+        graphene_point_t origin;
+        g_assert_true(gtk_widget_compute_point(pic, GTK_WIDGET(label), &GRAPHENE_POINT_INIT(0, 0), &origin));
+        g_assert_cmpfloat_with_epsilon(origin.x, x + pos.x / (double)PANGO_SCALE, .51);
+        g_assert_cmpfloat_with_epsilon(origin.y, y + pos.y / (double)PANGO_SCALE, .51);
     }
     return label;
 }
@@ -2143,7 +2166,7 @@ static void markdown_math(void)
     g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(literal)), ==, oversized);
     GtkWidget *valid = markdown_sample(window, "$$x>0$$");
     WAIT_UNTIL(adw_clamp_get_child(ADW_CLAMP(valid)));
-    g_assert_true(GTK_IS_PICTURE(adw_clamp_get_child(ADW_CLAMP(valid))));
+    g_assert_true(GTK_IS_PICTURE(display_child(valid)));
     g_assert_null(gtk_widget_get_next_sibling(gtk_overlay_get_child(GTK_OVERLAY(pending))));
     gtk_window_destroy(GTK_WINDOW(window));
 }
@@ -2216,6 +2239,95 @@ static void markdown_display_math(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+static void math_positions(void)
+{
+    IocWindow *window = open_window(NULL);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(window), "win.insert", "s", "markdown"));
+    GtkWidget *paragraph = markdown_sample(window,
+        "An ordinary paragraph with enough text for the next formula to wrap on a narrow page: $x_i$ here.\n\n"
+        "| Sample | Value |\n| --- | ---: |\n| H $H$ H | a $\\frac{a}{b}$ b |");
+    GtkWidget *grid = gtk_widget_get_next_sibling(paragraph);
+    while (grid && !GTK_IS_GRID(grid))
+        grid = gtk_widget_get_first_child(grid);
+    g_assert_true(GTK_IS_GRID(grid));
+    GtkWidget *left = gtk_grid_get_child_at(GTK_GRID(grid), 0, 1);
+    GtkWidget *right = gtk_grid_get_child_at(GTK_GRID(grid), 1, 1);
+    check_inline_math(left, 1);
+    check_inline_math(right, 1);
+    GtkLabel *label = check_inline_math(paragraph, 1);
+    int width = gtk_widget_get_width(paragraph);
+    for (int i = 0; i < 10; i++)
+        action(window, "win.zoom-in");
+    WAIT_UNTIL(gtk_widget_get_width(paragraph) < width);
+    g_assert_cmpint(pango_layout_get_line_count(gtk_label_get_layout(label)), >, 1);
+    check_inline_math(paragraph, 1);
+    check_inline_math(left, 1);
+    check_inline_math(right, 1);
+    gtk_window_destroy(GTK_WINDOW(window));
+}
+
+static void math_zoom(void)
+{
+    IocWindow *window = open_window("tests/fixtures/display-math.ipynb");
+    GtkWidget *preview = check_markdown(window, 0, TRUE);
+    GtkWidget *fraction = gtk_widget_get_next_sibling(gtk_widget_get_first_child(preview));
+    GdkTexture *small = check_display_math(fraction, "\\frac");
+    GtkWidget *boxed = gtk_widget_get_prev_sibling(gtk_widget_get_last_child(preview));
+    GdkTexture *texture = check_display_math(boxed, "\\boxed{");
+    GtkWidget *picture = display_child(boxed);
+    int width = gdk_texture_get_width(texture) / IOC_TEX_SCALE;
+    int height = gdk_texture_get_height(texture) / IOC_TEX_SCALE;
+    WAIT_UNTIL(gtk_widget_get_width(picture) == width);
+    graphene_rect_t bounds;
+    g_assert_true(gtk_widget_compute_bounds(picture, boxed, &bounds));
+    g_assert_cmpfloat_with_epsilon(2 * bounds.origin.x + width, gtk_widget_get_width(boxed), 1.1);
+    g_assert_cmpint(gtk_widget_get_width(display_child(fraction)), ==, gdk_texture_get_width(small) / IOC_TEX_SCALE);
+    g_assert_cmpint(gtk_widget_get_height(display_child(fraction)), ==, gdk_texture_get_height(small) / IOC_TEX_SCALE);
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(adw_clamp_get_child(ADW_CLAMP(boxed)));
+    gtk_scrolled_window_set_overlay_scrolling(scroll, FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 480, 700);
+    for (int i = 0; i < 10; i++)
+        action(window, "win.zoom-in");
+    WAIT_UNTIL(gtk_widget_get_width(boxed) < width && gtk_widget_compute_bounds(picture, window->scroll, &bounds)
+               && bounds.size.width > 1.9 * gtk_widget_get_width(picture));
+    g_test_message("Zoomed box: %.0f × %.0f px in %d logical px", bounds.size.width, bounds.size.height,
+                   gtk_widget_get_width(boxed));
+    g_assert_cmpfloat_with_epsilon(bounds.size.width, width * 2, .1);
+    g_assert_cmpfloat_with_epsilon(bounds.size.height, height * 2, .1);
+    GtkWidget *view = gtk_widget_get_parent(picture);
+    g_assert_true(GTK_IS_VIEWPORT(view));
+    /* A non-overlay bar must not crop the equation, even on first allocation. */
+    g_assert_cmpint(gtk_widget_get_height(view), >=, height);
+    WAIT_UNTIL(gtk_widget_get_mapped(gtk_scrolled_window_get_hscrollbar(scroll)));
+    g_assert_cmpint(gtk_widget_get_height(view), >=, height);
+    GtkAdjustment *pan = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(view));
+    g_assert_cmpfloat(gtk_adjustment_get_value(pan), ==, 0.);
+    g_assert_cmpfloat(gtk_adjustment_get_upper(pan), ==, width);
+    gtk_adjustment_set_value(pan, width);
+    WAIT_UNTIL(gtk_widget_compute_bounds(picture, view, &bounds) && bounds.origin.x < 0);
+    g_assert_cmpfloat_with_epsilon(bounds.origin.x + bounds.size.width, gtk_widget_get_width(view), .1);
+    GtkAdjustment *page = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(window->scroll));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(page), ==, gtk_adjustment_get_page_size(page));
+    action(window, "win.zoom-reset");
+    gtk_window_set_default_size(GTK_WINDOW(window), 920, 700);
+    WAIT_UNTIL(gtk_widget_get_width(boxed) > width && gtk_widget_get_height(boxed) == height);
+    g_assert_cmpfloat(gtk_adjustment_get_value(pan), ==, 0.);
+    g_assert_false(ioc_notebook_is_dirty(window->book));
+    gtk_window_destroy(GTK_WINDOW(window));
+}
+
+static void check_math_ink(GBytes *image, IocTexSize size, guint scale)
+{
+    g_assert_true(ioc_tex_size_valid(size));
+    guint width = size.width * scale, height = size.height * scale;
+    g_assert_cmpuint(g_bytes_get_size(image), ==, 4 * width * height);
+    const guint32 *argb = g_bytes_get_data(image, NULL);
+    guint ink = 0;
+    for (guint i = 0; i < width * height; i++)
+        ink += (argb[i] >> 24) != 0;
+    g_assert_cmpuint(ink, >, 0);
+}
+
 static GBytes *math_ink(const char *source, gboolean display, IocTexSize *box)
 {
     g_autoptr(GString) text = g_string_new(source);
@@ -2223,14 +2335,7 @@ static GBytes *math_ink(const char *source, gboolean display, IocTexSize *box)
     GBytes *image = ioc_tex_render(text, display, 20, &size, NULL);
     if (!image)
         g_error("No rendering for %s", source);
-    g_assert_true(ioc_tex_size_valid(size));
-    guint width = size.width * IOC_TEX_SCALE, height = size.height * IOC_TEX_SCALE;
-    g_assert_cmpuint(g_bytes_get_size(image), ==, 4 * width * height);
-    const guint32 *argb = g_bytes_get_data(image, NULL);
-    guint ink = 0;
-    for (guint i = 0; i < width * height; i++)
-        ink += (argb[i] >> 24) != 0;
-    g_assert_cmpuint(ink, >, 0);
+    check_math_ink(image, size, IOC_TEX_SCALE);
     if (box)
         *box = size;
     return image;
@@ -2257,6 +2362,22 @@ static void math_notation(void)
     for (guint i = 0; i < G_N_ELEMENTS(formulas); i++) {
         g_autoptr(GBytes) rendered = math_ink(formulas[i], TRUE, NULL);
     }
+    /* SymPy 1.14 text/latex, including the display wrappers. */
+    const char *sympy[] = {
+        "$\\displaystyle A^{\\dagger}$", "$\\displaystyle A \\otimes B$",
+        "$\\displaystyle \\hbar$", "$\\displaystyle \\aleph$",
+        "$\\displaystyle \\left[0, 1\\right] \\triangle \\left\\{x\\right\\}$"
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(sympy); i++) {
+        g_autoptr(GBytes) screen = math_ink(sympy[i], TRUE, NULL);
+        g_autoptr(GString) tex = g_string_new(sympy[i]);
+        IocTexSize size;
+        guint scale;
+        g_autoptr(GBytes) print = ioc_tex_render_print(tex, TRUE, G_MAXSIZE, &size, &scale, NULL);
+        g_assert_nonnull(print);
+        g_assert_cmpuint(scale, ==, 2 * IOC_TEX_SCALE);
+        check_math_ink(print, size, scale);
+    }
     g_autoptr(GBytes) mod = math_ink("$\\displaystyle x \\bmod 3$", TRUE, NULL);
     g_autoptr(GBytes) literal = math_ink("$\\displaystyle x \\operatorname{bmod} 3$", TRUE, NULL);
     g_assert_false(g_bytes_equal(mod, literal));
@@ -2269,6 +2390,8 @@ static void math_notation(void)
     g_autoptr(GBytes) expanded = math_ink("s^{{\\displaystyle\\frac{x}{{\\displaystyle\\frac{y}{z}}}}}+1", FALSE, NULL);
     g_assert_true(g_bytes_equal(scoped, expanded));
     const char *blocked[] = {
+        "$\\displaystyle \\left\\{x\\; \\middle|\\; x \\in \\mathbb{R} \\wedge x > 0 \\right\\}$",
+        "$\\displaystyle A \\otimesx B$",
         "\\text{<a>}", "\\operatorname{\\href{url}{x}}", "\\text{{nested}}", "\\text{x&y}",
         "\\begin{array}{c|c}1&2\\end{array}", "\\begin{array}{cc}a&b\\\\c\\end{array}",
         "\\begin{aligned}a&=b\\\\[2pt]c&=d\\end{aligned}", "\\begin{matrix}a\\end{split}",
@@ -2282,7 +2405,9 @@ static void math_notation(void)
     for (guint i = 0; i < G_N_ELEMENTS(blocked); i++) {
         g_autoptr(GString) tex = g_string_new(blocked[i]);
         IocTexSize size;
+        guint scale;
         g_assert_null(ioc_tex_render(tex, TRUE, 20, &size, NULL));
+        g_assert_null(ioc_tex_render_print(tex, TRUE, G_MAXSIZE, &size, &scale, NULL));
     }
 }
 
@@ -2300,7 +2425,7 @@ static void math_fallbacks(void)
         "{\"output_type\":\"display_data\",\"data\":{\"text/latex\":\"x\\u0000y\",\"text/plain\":\"nul\"}},"
         "{\"output_type\":\"display_data\",\"data\":{\"text/latex\":\"\\\\href{file}{x}\",\"text/plain\":\"link\"}},"
         "{\"output_type\":\"display_data\",\"data\":{\"text/latex\":\"\\\\frac{1}{2}\"}},"
-        "{\"output_type\":\"display_data\",\"data\":{\"text/latex\":\"\\\\(x\\\\)\"}}]", sample_svg, long_tex);
+        "{\"output_type\":\"display_data\",\"data\":{\"text/latex\":\"\\\\(x\\\\)\",\"text/csv\":\"name\\nx\\n\"}}]", sample_svg, long_tex);
     g_assert_true(ioc_cell_set_execution(cell, NULL, outputs, NULL));
     ioc_results_show(g_ptr_array_index(window->rows, 0), cell, NULL);
     for (guint i = 0; i < 9; i++)
@@ -2311,7 +2436,14 @@ static void math_fallbacks(void)
     for (guint i = 0; i < G_N_ELEMENTS(expected); i++)
         g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(image_child(window, 0, i + 2))), ==, expected[i]);
     g_assert_nonnull(texture_at(window, 0, 7));
-    g_assert_nonnull(texture_at(window, 0, 8));
+    /* A scrolled equation is not a text fallback with a View Table button. */
+    GdkTexture *small = texture_at(window, 0, 8);
+    g_assert_nonnull(small);
+    GtkWidget *picture = image_child(window, 0, 8);
+    WAIT_UNTIL(gtk_widget_get_width(picture) > 0);
+
+    g_assert_cmpint(gtk_widget_get_width(picture), ==, gdk_texture_get_width(small) / IOC_TEX_SCALE);
+    g_assert_cmpint(gtk_widget_get_height(picture), ==, gdk_texture_get_height(small) / IOC_TEX_SCALE);
     g_assert_null(output_at(window, 0, 9));
     g_autofree char *same = ioc_cell_outputs_json(cell);
     g_assert_cmpstr(same, ==, outputs);
@@ -6840,6 +6972,8 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/markdown-safety", markdown_safety);
     g_test_add_func("/gui/markdown-math", markdown_math);
     g_test_add_func("/gui/markdown-display-math", markdown_display_math);
+    g_test_add_func("/gui/math-positions", math_positions);
+    g_test_add_func("/gui/math-zoom", math_zoom);
     g_test_add_func("/gui/math-fallbacks", math_fallbacks);
     g_test_add_func("/gui/math-notation", math_notation);
     g_test_add_func("/gui/math-producers", m9_producers);
