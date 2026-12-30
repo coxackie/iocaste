@@ -29,7 +29,7 @@ static gboolean append_math(const char *s, GString *out)
     static const char environments[] = " matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix aligned gathered cases split array ";
     struct { const char *name; guint depth, columns, column; } env[16] = {0};
     enum { NONE, NUMERATOR, DENOMINATOR, LOWER, UPPER } argument[33] = {0};
-    guint depth = 0, separators = 0, level = 0;
+    guint depth = 0, font_depth = 0, separators = 0, level = 0;
     const char *copy = s;
     /* Quoted strings in document-style LaTeX alternatives are not math. */
     if (*s == '\'' && g_str_has_suffix(s, "'"))
@@ -130,6 +130,8 @@ static gboolean append_math(const char *s, GString *out)
                 }
             } else if (!strstr(commands, word)) {
                 return FALSE;
+            } else if (!font_depth && g_str_has_prefix(word, " math") && s[strspn(s, " \t\r\n")] == '{') {
+                font_depth = depth + 1;
             }
         } else if (ch == '{') {
             if (++depth > 32)
@@ -137,6 +139,8 @@ static gboolean append_math(const char *s, GString *out)
         } else if (ch == '}') {
             if (!depth)
                 return FALSE;
+            if (depth == font_depth)
+                font_depth = 0;
             depth--;
             if (argument[depth] == NUMERATOR) {
                 argument[depth] = DENOMINATOR;
@@ -159,6 +163,12 @@ static gboolean append_math(const char *s, GString *out)
                 env[level].column++;
             if (++separators > 128)
                 return FALSE;
+        } else if (!font_depth && g_ascii_isalpha(ch) && g_ascii_isalpha(*s)) {
+            /* itex treats gt^2 as one upright identifier with a script.
+             * Separate TeX variables, but keep explicit font runs intact. */
+            g_string_append_len(out, copy, s - copy);
+            g_string_append_c(out, ' ');
+            copy = s;
         } else if (!g_ascii_isalnum(ch) && !strchr(" \r\n\t+-*/=.,;:!?()[]<>|_^'", ch)) {
             return FALSE;
         }

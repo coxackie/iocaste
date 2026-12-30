@@ -5,6 +5,7 @@
 - Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Scroll an equation sideways without moving the notebook.
 - Align inline formulas with surrounding text in Markdown tables and exported HTML reports.
 - Render `\dagger`, `\otimes`, `\hbar`, `\aleph` and `\triangle` in Markdown and kernel output.
+- Render adjacent variables in math italics. In `gt^2`, only `t` is squared, just as in `g t^2`.
 
 ## 0.1.1 — Beta (2026-12-30)
 

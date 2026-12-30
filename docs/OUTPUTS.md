@@ -47,6 +47,8 @@ display(Math(r"\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}"))
 
 Live and saved `text/latex` results accept bare math or an expression enclosed in `$…$`, `$$…$$`, `\(…\)` or `\[…\]`. See the math notebook (`tests/fixtures/math.ipynb`). The notebook keeps the original MIME bundle, not a screenshot of the formula. The same rules apply to every kernel. A matrix printed as plain text stays text; a mathematical `pmatrix` can render. LaTeX documents, prose with embedded formulas, lists and `tabular` are not math displays.
 
+**Variables and names.** `gt^2` and `g t^2` both mean *g* times *t* squared. Use `\sin x` for a function, `\operatorname{rank}(A)` for a named operator and `\mathrm{kg}` for an upright unit.
+
 **Wide equations.** Display equations follow the notebook zoom. If an equation is wider than its cell, scroll sideways over it with a touchpad, **Shift+scroll** or the horizontal scrollbar. Scrolling vertically still moves the notebook.
 
 **Copying a formula.** Right-click a rendered result, or focus it and press **Menu** or **Shift+F10**. **Copy LaTeX** (also **Ctrl+C** with the picture focused) copies the supplied `text/latex`, including delimiters and whitespace. **Copy Plain Text** is present only for a valid `text/plain` alternative up to 64 KiB. It copies that exact value, which might be a multiline expression, an object description or text containing terminal escapes, not necessarily executable code. Markdown displays offer LaTeX only; select inline math as part of the surrounding text. Copying never runs code or edits the notebook.

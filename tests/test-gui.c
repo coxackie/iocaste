@@ -2341,6 +2341,40 @@ static GBytes *math_ink(const char *source, gboolean display, IocTexSize *box)
     return image;
 }
 
+static void math_variables(void)
+{
+    const char *pairs[][2] = {
+        { "$$s(t) = \\frac{1}{2}gt^2.$$", "$$s(t) = \\frac{1}{2} g t^2.$$" },
+        { "abc+mv^2+xy_i+x^ab", "a b c+m v^2+x y_i+x^a b" },
+        { "\\dfrac{AB}{x_{ij}}+\\sin(x)\\,dx", "\\dfrac{A B}{x_{i j}}+\\sin(x)\\,d x" },
+        { "\\mathrm{kg}gt+\\text{mass}xy", "\\mathrm{kg}g t+\\text{mass}x y" },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(pairs); i++) {
+        g_autoptr(GBytes) compact = math_ink(pairs[i][0], i == 0, NULL);
+        g_autoptr(GBytes) spaced = math_ink(pairs[i][1], i == 0, NULL);
+        g_assert_true(g_bytes_equal(compact, spaced));
+    }
+    g_autoptr(GString) tex = g_string_new(pairs[0][0]);
+    IocTexSize size;
+    guint scale;
+    g_autoptr(GBytes) compact = ioc_tex_render_print(tex, TRUE, G_MAXSIZE, &size, &scale, NULL);
+    g_string_assign(tex, pairs[0][1]);
+    g_autoptr(GBytes) spaced = ioc_tex_render_print(tex, TRUE, G_MAXSIZE, &size, &scale, NULL);
+    g_assert_nonnull(compact);
+    g_assert_nonnull(spaced);
+    g_assert_true(g_bytes_equal(compact, spaced));
+
+    g_autoptr(GBytes) variables = math_ink("gt", FALSE, NULL);
+    g_autoptr(GBytes) units = math_ink("\\mathrm{gt}", FALSE, NULL);
+    g_assert_false(g_bytes_equal(variables, units));
+    g_autoptr(GBytes) letters = math_ink("code", FALSE, NULL);
+    g_autoptr(GBytes) typewriter = math_ink("\\mathtt {code}", FALSE, NULL);
+    g_assert_false(g_bytes_equal(letters, typewriter));
+    g_autoptr(GBytes) product = math_ink("sin", FALSE, NULL);
+    g_autoptr(GBytes) function = math_ink("\\sin", FALSE, NULL);
+    g_assert_false(g_bytes_equal(product, function));
+}
+
 static void math_notation(void)
 {
     const char *symbols[] = { "\\infty", "\\cdot", "\\prime", "\\approx", "\\rightarrow", "\\vdots" };
@@ -6976,6 +7010,7 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/math-zoom", math_zoom);
     g_test_add_func("/gui/math-fallbacks", math_fallbacks);
     g_test_add_func("/gui/math-notation", math_notation);
+    g_test_add_func("/gui/math-variables", math_variables);
     g_test_add_func("/gui/math-producers", m9_producers);
     g_test_add_func("/gui/markdown-limits", markdown_limits);
     g_test_add_func("/gui/markdown-preview", markdown_preview);
