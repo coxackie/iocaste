@@ -100,6 +100,8 @@ gboolean ioc_cell_editable(const IocCell *cell);
 gboolean ioc_cell_deletable(const IocCell *cell);
 gboolean ioc_cell_outputs_hidden(const IocCell *cell);
 gboolean ioc_cell_source_hidden(const IocCell *cell);
+/* Borrowed standard slideshow marker, "-" if absent, NULL if ambiguous or malformed. */
+const char *ioc_cell_slide_type(const IocCell *cell);
 /* Borrowed until the next source edit. Unknown cell types have no editable
  * source. Use the length, not strlen: JSON strings can contain U+0000. */
 const GString *ioc_cell_source(const IocCell *cell);

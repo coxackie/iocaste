@@ -6,15 +6,11 @@
 typedef struct {
     GtkWidget parent;
     double wheel;
+    guint percent;
 } IocPage;
 typedef GtkWidgetClass IocPageClass;
 G_DEFINE_FINAL_TYPE(IocPage, ioc_page, GTK_TYPE_WIDGET)
 
-static guint zoom(GtkWidget *page)
-{
-    GtkRoot *root = gtk_widget_get_root(page);
-    return root ? IOC_WINDOW(root)->zoom : 100;
-}
 
 static GtkSizeRequestMode request_mode(GtkWidget *page)
 {
@@ -32,7 +28,7 @@ static void measure(GtkWidget *page, GtkOrientation direction, int for_size, int
 {
     (void)min_baseline;
     (void)nat_baseline;
-    guint percent = zoom(page);
+    guint percent = ((IocPage *)page)->percent;
     gtk_widget_measure(gtk_widget_get_first_child(page), direction, logical(for_size, percent),
                        minimum, natural, NULL, NULL);
     *minimum = MIN(((gint64)*minimum * percent + 99) / 100, G_MAXINT);
@@ -42,7 +38,7 @@ static void measure(GtkWidget *page, GtkOrientation direction, int for_size, int
 static void allocate(GtkWidget *page, int width, int height, int baseline)
 {
     (void)baseline;
-    guint percent = zoom(page);
+    guint percent = ((IocPage *)page)->percent;
     float factor = percent / 100.f;
     gtk_widget_allocate(gtk_widget_get_first_child(page), logical(width, percent), logical(height, percent), -1,
                         percent == 100 ? NULL : gsk_transform_scale(NULL, factor, factor));
@@ -67,7 +63,7 @@ static void ioc_page_class_init(IocPageClass *klass)
 
 static void ioc_page_init(IocPage *page)
 {
-    (void)page;
+    page->percent = 100;
 }
 
 static void reset_wheel(IocPage *page)
@@ -96,10 +92,21 @@ static gboolean margin_scroll(GtkEventControllerScroll *scroll, double dx, doubl
     return TRUE;
 }
 
-GtkWidget *ioc_page_new(GtkWidget *clamp)
+void ioc_page_set_zoom(GtkWidget *page, guint percent)
+{
+    g_return_if_fail(percent > 0);
+    if (((IocPage *)page)->percent != percent) {
+        ((IocPage *)page)->percent = percent;
+        gtk_widget_queue_resize(page);
+    }
+}
+
+GtkWidget *ioc_page_new(GtkWidget *clamp, gboolean margin_zoom)
 {
     GtkWidget *page = g_object_new(ioc_page_get_type(), NULL);
     gtk_widget_set_parent(clamp, page);
+    if (!margin_zoom)
+        return page;
     /* Only the empty margins target the clamp itself. Leave the column,
      * including gaps, plots and live controls, to its own wheel handlers. */
     GtkEventController *wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);

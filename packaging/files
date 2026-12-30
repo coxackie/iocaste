@@ -91,6 +91,7 @@ src/report.c
 src/report.h
 src/results.c
 src/results.h
+src/slides.c
 src/storage.c
 src/storage.h
 src/structure.c
@@ -179,6 +180,7 @@ tests/test-report.c
 tests/test-residency.c
 tests/test-rich-access.c
 tests/test-run.c
+tests/test-slides.c
 tests/test-structure.c
 tests/test-table-actions.c
 tests/test-table-html.c

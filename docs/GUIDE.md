@@ -2,7 +2,7 @@
 
 [Iocaste](../README.md) · [Installation](INSTALL.md) · [Markdown, math and results](OUTPUTS.md) · [Development](DEVELOPMENT.md)
 
-- **Read and edit:** [Shortcuts](#keyboard-shortcuts) · [Reading Mode](#reading-without-editing) · [Find and navigate](#finding-and-navigating) · [Edit cells](#editing-cells) · [Save and recover](#saving-and-recovery)
+- **Read and edit:** [Shortcuts](#keyboard-shortcuts) · [Reading Mode](#reading-without-editing) · [Present](#present-by-headings) · [Find and navigate](#finding-and-navigating) · [Edit cells](#editing-cells) · [Save and recover](#saving-and-recovery)
 - **Run code:** [Choose a kernel](#running-code) · [Code assistance](#code-assistance) · [Live controls](OUTPUTS.md#live-controls) · [Export a report](OUTPUTS.md#export-a-report)
 
 ## Quick start
@@ -47,6 +47,7 @@ Use **Save As** to experiment without modifying a fixture. Open accepts multiple
 | Search keyboard shortcuts | Ctrl+? or F10 → Keyboard Shortcuts |
 | New / Open / Save / Save As / Close | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+W |
 | Enter / exit Reading Mode | Ctrl+Shift+R |
+| Present from the start / current cell | F5 / Shift+F5 |
 | Zoom notebook in / out / reset | Ctrl++ (or Ctrl+=) / Ctrl+− / Ctrl+0 |
 | Find / Replace in notebook | Ctrl+F / Ctrl+H |
 | Next / previous match while search is open | F3 / Shift+F3 |
@@ -82,6 +83,16 @@ Choose **Reading Mode** from the main menu or press **Ctrl+Shift+R**. Markdown r
 Reading Mode belongs to one window. It does not start a kernel, change notebook metadata or erase undo history. It disables source edits, replacement, structural changes, clearing, new executions, kernel selection, assistance and live widget input. Local playback, 3D camera controls and export still work. **It is not a sandbox or a frozen snapshot:** already submitted work can finish and change results. Interrupt and Shut Down remain available for a running kernel. Save still writes the notebook, including any changes made before entering the mode.
 
 **Keyboard:** Alt+Up/Down moves by visible cell. From an editor, Ctrl+Tab moves on without indenting. F6 moves between the notebook and toolbar. After dismissing a header or toolbar popover, press Escape or F6 to return to the selected cell. Use Tab to reach selectable output, playback and plot controls, and Shift+F10 or Menu for available context menus.
+
+## Present by headings
+
+Try **F5** on [Free fall, frame by frame](report.ipynb). The title and two sections become three fullscreen slides. **Shift+F5** starts on the slide containing the active cell. Both are in **F10 → Present by Headings**. Press **Escape** to return to the notebook.
+
+- **Space**, **Page Down** or **Right** goes forward. **Shift+Space**, **Page Up** or **Left** goes back. **Up** and **Down** scroll within a tall slide and stop at its edges. **Home** and **End** jump to the first and last slides. Use the arrows at the bottom when a focused control needs the keyboard. **B** or **W** blanks the screen to black or white; press the key again or click to resume.
+- **Auto** sets one zoom level for the whole presentation based on the window width. Short slides stay centered; long ones scroll. Use **−** and **+** or **Ctrl+−** and **Ctrl++** to adjust all slides (50–400%). Click the percentage or press **Ctrl+0** to return to Auto. Presenting never changes the notebook zoom.
+- **H1–2** starts a slide at each level 1 or 2 Markdown heading. Choose **H1** for fewer breaks or include deeper headings for more. The first visible content starts a slide even without a heading. Each cell stays together. The current slide stays on screen while the next one prepares its images and equations.
+- Presenting takes a read-only snapshot, including unsaved edits and committed results. It does not run code, write slide markers, reconnect widgets or follow later updates. It shows Markdown, raw text and results instead of the code that produced them. Code without results can appear as source. Images, math and small Data Resource or CSV tables can appear directly. Other results use saved alternatives or a notice, not live controls or an interactive 3D view.
+- **Review your deck before projecting.** Editor folds and temporary visibility choices are not slide exclusions. The viewer respects saved hidden sources and outputs and omits cells marked `notes` or `skip` in `metadata.slideshow.slide_type`. Skipping a heading does not skip its section. Explicit slide breaks, fragments or unrecognized markers stop presentation rather than silently changing the order. Structural edits such as splitting notes can leave unmarked text. Notes are ordinary file contents, not confidential, and these exclusions do not apply to ordinary report export.
 
 ## Finding and navigating
 

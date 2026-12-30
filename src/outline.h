@@ -19,6 +19,8 @@ void ioc_outline_free(IocWindow *self);
  * owns that card, its fold and its section run. Earlier entries are navigation
  * only. A section ends before the cell containing its closing heading. */
 gboolean ioc_outline_section(IocWindow *self, guint index, guint *first, guint *end);
+/* Shallowest heading in this cell (1–6), or zero. Requires a valid cell index. */
+guint ioc_outline_heading_level(IocWindow *self, guint index);
 
 /* Open only folds hiding index. A folded heading stays folded on navigation
  * to the heading itself. Does not build a row or change the selection. */

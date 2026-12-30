@@ -708,6 +708,19 @@ static yyjson_val *cell_metadata(const IocCell *cell)
     return yyjson_obj_get(cell->base, "metadata");
 }
 
+const char *ioc_cell_slide_type(const IocCell *cell)
+{
+    yyjson_val *meta = cell_metadata(cell);
+    yyjson_val *slides = yyjson_obj_get(meta, "slideshow");
+    if (!slides)
+        return "-";
+    /* Never let an ambiguous marker turn an excluded cell into audience content. */
+    if (!yyjson_is_obj(slides) || !unique_fields(meta) || !unique_fields(slides))
+        return NULL;
+    yyjson_val *role = yyjson_obj_get(slides, "slide_type");
+    return role ? c_string(role) : "-";
+}
+
 guint64 ioc_cell_revision(const IocCell *cell)
 {
     return cell->revision;

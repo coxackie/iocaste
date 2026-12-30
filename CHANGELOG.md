@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [Present by Headings](docs/GUIDE.md#present-by-headings) opens a fullscreen, read-only snapshot. Press **F5** from the start or **Shift+F5** from the active cell. Slides wait for images and equations before switching. Presentation zoom adapts to the screen width and stays consistent across slides. Use **Up/Down** to scroll and **Left/Right** to change slides. No kernel or slide authoring required.
 - Require an explicit command choice before clearing results or executing code from Search Commands. Show which cells the clear actions affect.
 - Preserve your place and selection when closing Find without navigating. Continue from the same match after using the output reader. Back and Reading Mode now account for scrolling and tall cells.
 

@@ -38,7 +38,7 @@ TABLE := $(BUILD)/table.o $(BUILD)/table-html.o $(BUILD)/html.o
 TABLE_TESTS := $(BUILD)/test-table $(BUILD)/test-table-html $(BUILD)/test-table-actions
 GUI := $(BUILD)/html-view.o $(BUILD)/table-view.o $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/page.o $(BUILD)/commands.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
        $(BUILD)/control.o $(BUILD)/range-control.o $(BUILD)/widgets.o $(BUILD)/table-actions.o \
-       $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/report.o $(BUILD)/report-ui.o \
+       $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/slides.o $(BUILD)/report.o $(BUILD)/report-ui.o \
        $(BUILD)/report-media.o $(BUILD)/report-static.o $(BUILD)/pdf.o $(BUILD)/pdf-markdown.o $(BUILD)/pdf-table.o \
        $(BUILD)/find.o $(BUILD)/outline.o $(BUILD)/structure.o $(BUILD)/recovery.o $(BUILD)/draft.o $(BUILD)/displays.o \
        $(BUILD)/image.o $(BUILD)/animation.o $(BUILD)/viewer.o $(BUILD)/plot-export.o $(BUILD)/guides.o $(BUILD)/results.o $(BUILD)/markdown.o $(BUILD)/tex.o
@@ -56,7 +56,7 @@ GUI_TEST := $(BUILD)/test-gui
 COPY_TEST := $(BUILD)/test-math-copy
 RUN_TEST := $(BUILD)/test-run
 GUI_TESTS := $(COPY_TEST) $(GUI_TEST) $(BUILD)/test-find $(BUILD)/test-outline $(BUILD)/test-structure $(BUILD)/test-cell-menu $(RUN_TEST) \
-             $(BUILD)/test-reading $(BUILD)/test-rich-access $(BUILD)/test-residency $(BUILD)/test-workflow \
+             $(BUILD)/test-reading $(BUILD)/test-slides $(BUILD)/test-rich-access $(BUILD)/test-residency $(BUILD)/test-workflow \
              $(BUILD)/test-navigation $(BUILD)/test-progress $(BUILD)/test-interaction $(BUILD)/test-presentation $(BUILD)/test-report $(BUILD)/test-tex \
              $(BUILD)/test-table-view
 LIVE_TESTS := $(GUI_TEST)
@@ -179,7 +179,7 @@ $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-structure $(BUIL
 $(GUI_TESTS) $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-table-live $(BUILD)/m10-lifetime: | $(BUILD)/broadway
 $(BUILD)/w5-run: | $(BUILD)/test-w5-recovery
 $(BUILD)/n8-desktop: | $(BUILD)/n8-checks $(APP)
-$(BUILD)/n8-wayland: | $(addprefix $(BUILD)/test-,reading rich-access residency navigation find presentation)
+$(BUILD)/n8-wayland: | $(addprefix $(BUILD)/test-,reading rich-access residency navigation find presentation slides)
 $(BUILD)/benchmark $(BUILD)/portal $(BUILD)/m10-gtk: | $(GUI_TEST)
 
 check-roundtrip: $(BUILD)/roundtrip $(CLI)

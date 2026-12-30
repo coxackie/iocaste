@@ -14,6 +14,8 @@ static const struct { const char *action, *title; } commands[] = {
     { "find-next", "Next Match" },
     { "find-previous", "Previous Match" },
     { "reading", "Toggle Reading Mode" },
+    { "present", "Present from Start" },
+    { "present-here", "Present from Current Cell" },
     { "cell-numbers", "Toggle Cell Numbers" },
     { "line-numbers", "Toggle Code Line Numbers" },
     { "zoom-in", "Zoom In" },

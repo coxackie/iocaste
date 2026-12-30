@@ -44,7 +44,13 @@ typedef struct {
 } Source;
 
 typedef struct {
+    GWeakRef subtree;
+    void (*ready)(GtkWidget *);
+} Batch;
+
+typedef struct {
     GtkWidget *slot;  /* Weak, GTK thread only. The queue or the current callback owns the job. */
+    Batch *batch;
     char *fallback;
     char *plain;
     GArray *spans;
@@ -61,8 +67,7 @@ typedef struct {
     GBytes *png;
 } Job;
 
-static GQueue pending = G_QUEUE_INIT;
-static guint active;
+static GQueue pending = G_QUEUE_INIT, active = G_QUEUE_INIT;
 static gsize buffered;
 /* A texture's last reference may be dropped off the GTK thread. */
 static gint retained, non_evictable, waiting_for_pixels;
@@ -510,6 +515,35 @@ static void restored(GtkWidget *slot, GdkPaintable *image)
     }
 }
 
+static void batch_done(gpointer data)
+{
+    Batch *batch = data;
+    g_autoptr(GtkWidget) root = g_weak_ref_get(&batch->subtree);
+    g_weak_ref_clear(&batch->subtree);
+    if (root)
+        batch->ready(root);
+}
+
+void ioc_image_when_ready(GtkWidget *subtree, void (*ready)(GtkWidget *))
+{
+    Batch *batch = g_rc_box_new(Batch);
+    g_weak_ref_init(&batch->subtree, subtree);
+    batch->ready = ready;
+    /* A paragraph can have several jobs on one overlay. Count the jobs,
+     * including MIME retries, not slots or unrelated work in other windows. */
+    GList *lists[] = { active.head, pending.head };
+    for (guint i = 0; i < G_N_ELEMENTS(lists); i++) {
+        for (GList *l = lists[i]; l; l = l->next) {
+            Job *job = l->data;
+            if (job->slot && gtk_widget_is_ancestor(job->slot, subtree)) {
+                g_assert(!job->batch);
+                job->batch = g_rc_box_acquire(batch);
+            }
+        }
+    }
+    g_rc_box_release_full(batch, batch_done);
+}
+
 static void job_free(Job *job)
 {
     buffered -= job->cost;
@@ -522,6 +556,8 @@ static void job_free(Job *job)
     g_free(job->fallback);
     g_free(job->plain);
     g_clear_pointer(&job->spans, g_array_unref);
+    if (job->batch)
+        g_rc_box_release_full(job->batch, batch_done);
     g_free(job);
 }
 
@@ -562,7 +598,7 @@ static void complete(Job *job, GdkPaintable *image)
 {
     g_clear_handle_id(&job->timeout, g_source_remove);
     g_clear_object(&job->cancel);
-    active--;
+    g_queue_remove(&active, job);
     if (job->kind == RESTORE_PNG)
         restoring_pixels -= job->frame_bytes;
     if (job->slot && !image && ++job->current < job->count) {
@@ -770,9 +806,9 @@ static void bytes_ready(GObject *object, GAsyncResult *result, gpointer data)
 
 static void dispatch(void)
 {
-    while (active < MAX_DECODERS && !g_queue_is_empty(&pending)) {
-        Job *job = g_queue_pop_head(&pending);
-        active++;
+    while (active.length < MAX_DECODERS && !g_queue_is_empty(&pending)) {
+        g_queue_push_tail_link(&active, g_queue_pop_head_link(&pending));
+        Job *job = g_queue_peek_tail(&active);
         job->cancel = g_cancellable_new();
         if (job->kind == RESTORE_PNG) {
             load_image(job, job->png);
@@ -830,7 +866,7 @@ static void enqueue(Job *job, GtkWidget *slot, const char *fallback, gboolean de
  * instead of building a backlog for positions scrolled past. */
 static void restore_nearby(void)
 {
-    if (!evicted || active == MAX_DECODERS || pending.length)
+    if (!evicted || active.length == MAX_DECODERS || pending.length)
         return;
     for (GList *l = saved.head; l; l = l->next) {
         Saved *item = l->data;
@@ -855,7 +891,7 @@ static void restore_nearby(void)
         job->png = g_bytes_ref(item->png);
         job->sources[job->count++] = (Source){ .format = PNG };
         enqueue(job, item->slot, NULL, FALSE);
-        if (active == MAX_DECODERS)
+        if (active.length == MAX_DECODERS)
             break;
     }
 }

@@ -205,6 +205,19 @@ gboolean ioc_outline_section(IocWindow *self, guint index, guint *first, guint *
     return TRUE;
 }
 
+guint ioc_outline_heading_level(IocWindow *self, guint index)
+{
+    index_book(self);
+    Page *page = &g_array_index(self->outline->pages, Page, index);
+    guint level = 0;
+    for (guint j = 0; page->headings && j < page->headings->len; j++) {
+        Heading *heading = g_ptr_array_index(page->headings, j);
+        if (!level || heading->level < level)
+            level = heading->level;
+    }
+    return level;
+}
+
 static gboolean foldable(Heading *heading)
 {
     return heading && heading->end > heading->first + 1;

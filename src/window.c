@@ -24,6 +24,8 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.go-cell", "<Control>g", "Go to Cell by Number", "Add a cell to the selection or remove a selected cell by number." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
+    { "win.present", "F5", "Present from Start", "Use headings as slide breaks. Escape ends the presentation." },
+    { "win.present-here", "<Shift>F5", "Present from Current Cell", NULL },
     { "win.zoom-in", "<Control>plus", "Zoom In", "Or Ctrl+=. Ctrl+scroll in either side margin zooms the notebook." },
     { "win.zoom-out", "<Control>minus", "Zoom Out", NULL },
     { "win.zoom-reset", "<Control>0", "Reset Zoom", NULL },
@@ -161,6 +163,9 @@ void ioc_window_setup(GtkApplication *app)
         ".markdown-quote { border-left: 3px solid alpha(currentColor, 0.25); padding-left: 12px; }"
         ".markdown-table-cell { padding: 5px 8px; border-bottom: 1px solid alpha(currentColor, 0.15); }"
         ".markdown-table-cell.heading { background: alpha(currentColor, 0.055); }"
+        ".slide-content { padding: 24px 32px; }"
+        ".slide-black, .slide-white { border-radius: 0; outline: none; box-shadow: none; transition: none; }"
+        ".slide-black { background: black; } .slide-white { background: white; }"
         ".cell-toolbar { padding: 2px 10px 6px; }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -206,7 +211,7 @@ static void zoom(GSimpleAction *action, GVariant *parameter, gpointer data)
     ioc_editor_anchor_page(self);
     self->zoom = percent;
     ioc_quick_bar_layout(self);
-    gtk_widget_queue_resize(self->page);
+    ioc_page_set_zoom(self->page, percent);
     zoom_actions(self, TRUE);
     char label[16];
     g_snprintf(label, sizeof label, "%u%%", percent);
@@ -236,6 +241,8 @@ void ioc_window_update(IocWindow *self)
     ioc_window_enable(self, "export-html", can_export);
     ioc_window_enable(self, "export-html-no-code", can_export);
     ioc_window_enable(self, "reading", ready);
+    ioc_window_enable(self, "present", ready && self->rows->len);
+    ioc_window_enable(self, "present-here", ready && card);
     ioc_window_enable(self, "shortcuts", ready);
     ioc_window_enable(self, "about", ready);
     ioc_window_enable(self, "toggle-source", ready && self->reading && self->rows->len);
@@ -662,6 +669,10 @@ static GtkWidget *header(IocWindow *self)
     g_menu_append(search, "Show Cell Numbers", "win.cell-numbers");
     g_menu_append(search, "Code _Line Numbers", "win.line-numbers");
     g_menu_append(search, "Reading _Mode", "win.reading");
+    g_autoptr(GMenu) slides = g_menu_new();
+    g_menu_append(slides, "From _Start", "win.present");
+    g_menu_append(slides, "From _Current Cell", "win.present-here");
+    g_menu_append_submenu(search, "_Present by Headings", G_MENU_MODEL(slides));
 
     g_menu_append_section(menu, NULL, G_MENU_MODEL(search));
     ioc_assist_setup(self, menu);
@@ -955,7 +966,7 @@ static GtkWidget *notebook_area(IocWindow *self)
     adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 1160);
     adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 1000);
     adw_clamp_set_child(ADW_CLAMP(clamp), column);
-    self->page = ioc_page_new(clamp);
+    self->page = ioc_page_new(clamp, TRUE);
     GtkWidget *viewport = gtk_viewport_new(NULL, NULL);
     gtk_scrollable_set_vscroll_policy(GTK_SCROLLABLE(viewport), GTK_SCROLL_NATURAL);
     gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(viewport), TRUE);
@@ -975,6 +986,14 @@ static void dialog_changed(IocWindow *self, GParamSpec *property, gpointer data)
     (void)data;
     if (self->rows)
         ioc_window_update(self);
+}
+
+static void present(GSimpleAction *action, GVariant *parameter, gpointer data)
+{
+    (void)parameter;
+    IocWindow *self = data;
+    ioc_editor_flush(self);
+    ioc_slides_present(self, g_str_equal(g_action_get_name(G_ACTION(action)), "present-here") ? self->selected : 0);
 }
 
 static void reading_changed(GSimpleAction *action, GVariant *state, gpointer data)
@@ -1103,6 +1122,7 @@ static void ioc_window_init(IocWindow *self)
         { .name = "shortcuts", .activate = shortcuts },
         { .name = "about", .activate = about },
         { .name = "reading", .state = "false", .change_state = reading_changed },
+        { .name = "present", .activate = present }, { .name = "present-here", .activate = present },
         { .name = "toggle-source", .activate = toggle_source },
         { .name = "toggle-outputs", .activate = toggle_outputs },
         { .name = "go-cell", .activate = go_cell },

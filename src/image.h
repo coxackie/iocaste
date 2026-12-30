@@ -20,3 +20,8 @@ GtkWidget *ioc_image_selected(const IocBlock *block, const char *mime);
 GBytes *ioc_image_bytes(yyjson_val *data, const char *mime);
 GtkWidget *ioc_display_math(const char *tex);
 void ioc_inline_math(GtkOverlay *overlay, guint start, guint len);
+
+/* Once per detached subtree, after construction. Calls ready on the GTK
+ * thread (possibly immediately) after its submitted images and math finish.
+ * Releasing the subtree cancels notification without retaining any widgets. */
+void ioc_image_when_ready(GtkWidget *subtree, void (*ready)(GtkWidget *));
