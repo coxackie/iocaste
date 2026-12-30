@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The purple notebook icon now shows Jupiter and its moon Iocaste. The symbolic version shows the moon and its orbit.
 - Rotate up to 16 opaque meshes and surfaces together in a [3D preview](docs/OUTPUTS.md#interactive-3d-previews). View lines and circular markers on their own or with solids, and compare face, vertex and surface colors offline.
 - Scroll past 3D plots without zooming. Zoom with **Ctrl+scroll** or scroll after clicking or dragging a plot. A hand cursor shows when zoom is active.
 - Preview [definite integrals with stacked bounds](docs/OUTPUTS.md#mathematics), logical conditions, set differences, modulo and hyperbolic cotangents in formulas from SymPy or any other kernel.
