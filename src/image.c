@@ -71,21 +71,8 @@ static void restore_nearby(void);
 
 static GString *payload(yyjson_val *value, gsize limit)
 {
-    if (yyjson_is_str(value)) {
-        gsize len = yyjson_get_len(value);
-        return len && len <= limit ? g_string_new_len(yyjson_get_str(value), len) : NULL;
-    }
-    if (!yyjson_is_arr(value) || yyjson_arr_size(value) > limit)
-        return NULL;
-    g_autoptr(GString) text = g_string_new(NULL);
-    size_t i, n;
-    yyjson_val *part;
-    yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit - text->len)
-            return NULL;
-        g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
-    }
-    return text->len ? g_steal_pointer(&text) : NULL;
+    g_autoptr(GString) text = join_payload(value, limit, limit);
+    return text && text->len ? g_steal_pointer(&text) : NULL;
 }
 
 static guint hint(yyjson_val *size, const char *key)
@@ -110,8 +97,7 @@ static guint32 read_be32(const guint8 *p)
  * image. Chunk names inside arbitrary compressed bytes must not count. */
 static gboolean check_png(Source *source, const guint8 *bytes, gsize len)
 {
-    if (len < 33 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) ||
-        read_be32(bytes + 8) != 13 || memcmp(bytes + 12, "IHDR", 4))
+    if (len < 33 || read_be32(bytes + 8) != 13 || memcmp(bytes + 12, "IHDR", 4))
         return FALSE;
     guint depth = bytes[24], declared = 0, controls = 0;
     gboolean idat = FALSE, previous = FALSE, over = FALSE;
@@ -153,12 +139,12 @@ static gboolean check_png(Source *source, const guint8 *bytes, gsize len)
     return FALSE;
 }
 
-static gboolean validate(Source *source, GString *text)
+gboolean ioc_image_decode_payload(GString *text, const char *type)
 {
     char *s = text->str;
     if (memchr(s, 0, text->len))
         return FALSE;
-    if (source->format == SVG) {
+    if (g_str_equal(type, mime[SVG])) {
         if (g_str_has_prefix(s, "\xef\xbb\xbf"))
             s += 3;
         return s[strspn(s, " \t\r\n")] == '<';
@@ -185,11 +171,20 @@ static gboolean validate(Source *source, GString *text)
 
     g_base64_decode_inplace(s, &len);
     g_string_truncate(text, len);
-    if (source->format == PNG || source->format == APNG)
-        return check_png(source, (const guint8 *)s, len);
-    if (source->format == GIF)
+    if (g_str_equal(type, mime[PNG]) || g_str_equal(type, mime[APNG]))
+        return len >= 8 && !memcmp(s, "\x89PNG\r\n\x1a\n", 8);
+    if (g_str_equal(type, mime[GIF]))
         return len >= 6 && (!memcmp(s, "GIF87a", 6) || !memcmp(s, "GIF89a", 6));
-    return len >= 3 && !memcmp(s, "\xff\xd8\xff", 3);
+    return g_str_equal(type, mime[JPEG]) && len >= 3 && !memcmp(s, "\xff\xd8\xff", 3);
+}
+
+static gboolean validate(Source *source, GString *text)
+{
+    if (!ioc_image_decode_payload(text, mime[source->format]))
+        return FALSE;
+    if (source->format == PNG || source->format == APNG)
+        return check_png(source, (const guint8 *)text->str, text->len);
+    return TRUE;
 }
 
 GBytes *ioc_image_bytes(yyjson_val *data, const char *type)

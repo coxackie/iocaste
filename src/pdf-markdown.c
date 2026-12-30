@@ -1,5 +1,6 @@
 #include "pdf.h"
 #include "html.h"
+#include "markdown.h"
 #include "report-markdown.h"
 #include "report-static.h"
 #include "tex-format.h"
@@ -192,26 +193,6 @@ static int leave_span(MD_SPANTYPE kind, void *detail, void *data)
     return 0;
 }
 
-/* Match the notebook preview. Unknown references stay searchable as written. */
-static gunichar entity(const char *text, MD_SIZE len)
-{
-    static const struct { const char *name; gunichar ch; } names[] = {
-        { "&lt;", '<' }, { "&gt;", '>' }, { "&amp;", '&' }, { "&quot;", '"' },
-        { "&apos;", '\'' }, { "&nbsp;", 0xa0 }, { "&copy;", 0xa9 }
-    };
-    for (guint i = 0; i < G_N_ELEMENTS(names); i++)
-        if (len == strlen(names[i].name) && !memcmp(text, names[i].name, len))
-            return names[i].ch;
-    if (len > 3 && text[1] == '#') {
-        gboolean hex = text[2] == 'x' || text[2] == 'X';
-        g_autofree char *number = g_strndup(text, len - 1);
-        guint64 n = g_ascii_strtoull(number + (hex ? 3 : 2), NULL, hex ? 16 : 10);
-        if (n <= 0x10ffff && g_unichar_validate(n) && !g_unichar_iscntrl(n))
-            return n;
-    }
-    return 0;
-}
-
 static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *data)
 {
     Markdown *md = data;
@@ -222,7 +203,7 @@ static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *dat
         run = append_run(md);
     md->marker = FALSE;
     ioc_report_row_mark(&md->row, text, len, FALSE);
-    gunichar ch = kind == MD_TEXT_ENTITY ? entity(text, len) : 0;
+    gunichar ch = kind == MD_TEXT_ENTITY ? ioc_markdown_entity(text, len) : 0;
     if (ch)
         g_string_append_unichar(run->text, ch);
     else if (kind == MD_TEXT_BR || kind == MD_TEXT_SOFTBR)

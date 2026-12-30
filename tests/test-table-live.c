@@ -3,20 +3,13 @@
 #include "control.h"
 #include "table.h"
 #include "widgets.h"
+#include "gui-wait.h"
 
 #include <string.h>
 
 enum { FRAME = 1, SCHEMA = 3, CSV = 5, WIDGET = 7 };
 
-#define WAIT(condition) G_STMT_START { \
-    gint64 deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND; \
-    while (!(condition)) { \
-        if (g_get_monotonic_time() >= deadline) \
-            g_error("Timed out waiting for %s", #condition); \
-        if (!g_main_context_iteration(NULL, FALSE)) \
-            g_usleep(500); \
-    } \
-} G_STMT_END
+#define WAIT(condition) GUI_WAIT(condition, 30, #condition)
 
 static AdwDialog *dialog(IocWindow *w)
 {

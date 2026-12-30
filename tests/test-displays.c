@@ -268,6 +268,41 @@ static void same_execution(Session *s, gconstpointer data)
     check_text(cell, 0, "done");
 }
 
+static void rebase_identity(Session *s, gconstpointer data)
+{
+    (void)data;
+    const char ab[] = "{" ID ",\"data\":{\"text/plain\":\"pair\"},\"metadata\":{\"a\":1,\"b\":2}}";
+    const char ba[] = "{" ID ",\"data\":{\"text/plain\":\"pair\"},\"metadata\":{\"b\":2,\"a\":1}}";
+    IocCell *cell = ioc_notebook_cell(s->book, 0);
+    publish(s, 0);
+    g_autofree char *original = ioc_cell_outputs_json(cell);
+    /* A revision change alone is not proof that the registered output differs. */
+    g_assert_true(ioc_cell_set_execution(cell, NULL, "[]", NULL));
+    g_assert_true(ioc_cell_set_execution(cell, NULL, original, NULL));
+    update(s, 1, ab);
+    check_text(cell, 0, "pair");
+    g_autoptr(IocNotebook) cut = ioc_notebook_snapshot(s->book);
+    update(s, 1, final);
+    update(s, 1, ba);
+    g_autofree char *registered = ioc_cell_outputs_json(cell);
+    g_assert_nonnull(strstr(registered, "\"b\":2,\"a\":1"));
+
+    /* The older save installs equal values with different compact bytes. */
+    g_autofree char *dir = g_dir_make_tmp("iocaste-displays-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "book.ipynb", NULL);
+    guint64 revision = ioc_notebook_revision(s->book);
+    g_assert_true(ioc_notebook_save_as(cut, path, NULL));
+    g_assert_true(ioc_notebook_rebase(s->book, cut));
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+    g_autofree char *saved = ioc_cell_outputs_json(cell);
+    g_assert_nonnull(strstr(saved, "\"a\":1,\"b\":2"));
+    update(s, 1, final);
+    check_text(cell, 0, "pair");
+    g_assert_cmpuint(ioc_notebook_revision(s->book), ==, revision);
+    g_assert_false(ioc_notebook_is_dirty(s->book));
+}
+
 static void limits(Session *s, gconstpointer data)
 {
     (void)data;
@@ -307,6 +342,7 @@ int main(int argc, char **argv)
     g_test_add("/displays/retired", Session, NULL, setup, retired, teardown);
     g_test_add("/displays/detached", Session, NULL, setup, detached, teardown);
     g_test_add("/displays/same-execution", Session, NULL, setup, same_execution, teardown);
+    g_test_add("/displays/rebase-identity", Session, NULL, setup, rebase_identity, teardown);
     g_test_add("/displays/limits", Session, NULL, setup, limits, teardown);
     return g_test_run();
 }

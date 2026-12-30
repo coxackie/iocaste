@@ -142,6 +142,7 @@ tests/fixtures/tables-python.ipynb
 tests/fixtures/tables.ipynb
 tests/fixtures/three-results.ipynb
 tests/fixtures/wave-6.ipynb
+tests/gui-wait.h
 tests/install.py
 tests/json-probe.c
 tests/m10-gtk.py

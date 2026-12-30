@@ -1,21 +1,14 @@
 #include "presentation.h"
 #include "image.h"
 #include "results.h"
+#include "gui-wait.h"
 
 #include <dlfcn.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
 
-#define WAIT(condition) G_STMT_START { \
-    gint64 deadline = g_get_monotonic_time() + 8 * G_TIME_SPAN_SECOND; \
-    while (!(condition)) { \
-        if (g_get_monotonic_time() >= deadline) \
-            g_error("Timed out waiting for %s", #condition); \
-        if (!g_main_context_iteration(NULL, FALSE)) \
-            g_usleep(500); \
-    } \
-} G_STMT_END
+#define WAIT(condition) GUI_WAIT(condition, 8, #condition)
 
 static GtkApplication *app;
 
@@ -587,6 +580,24 @@ static void tables(void)
     gtk_window_destroy(GTK_WINDOW(w));
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void table_search(void)
+{
+    IocWindow *w = open_book("[{\"output_type\":\"display_data\",\"data\":{\"" IOC_TABLE_MIME "\":{"
+        "\"schema\":{\"fields\":[{\"name\":\"value\",\"type\":\"string\"}]},\"data\":[{\"value\":\"needle\"}]}}}]");
+    options(w, 1);
+    table_grid(w);
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    ioc_presentation_search(w, 0, "needle");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), GTK_TYPE_COLUMN_VIEW, NULL));
+    check_match(w, "1 of 1", "needle");
+    select_format(GTK_DROP_DOWN(control(w, GTK_TYPE_DROP_DOWN, NULL)), "Table");
+    table_grid(w);
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void table_size(void)
@@ -1850,6 +1861,7 @@ int main(int argc, char **argv)
     g_test_add_func("/presentation/error-targets", error_targets);
     g_test_add_func("/presentation/switching", switching);
     g_test_add_func("/presentation/tables", tables);
+    g_test_add_func("/presentation/table-search", table_search);
     g_test_add_func("/presentation/producers", producers);
     g_test_add_func("/presentation/html", html);
     g_test_add_func("/presentation/html-fallback", html_fallback);

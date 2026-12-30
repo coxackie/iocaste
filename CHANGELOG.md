@@ -20,6 +20,7 @@
 - If draft removal fails on close, offer to retry, keep the notebook open or explicitly leave the draft for recovery.
 - Protect the opened notebook from PDF replacement even if a link to it is redirected.
 - Wrap long output by character to avoid stalls on streams without word breaks.
+- Speed up updates to earlier cells with large outputs. Desktop builds and offline display tests now require Nettle ≥ 3.10.
 - Search commands with **Ctrl+Shift+P**. Add or remove individual cells with **Ctrl+G**, run a selection again after editing it, or restart and run through the active cell.
 - Select a named section in the outline to see its runnable count, fold it or run it without jumping there first.
 - Limit Find and Replace to code or Markdown, search only saved output previews and search longer text in the output reader.

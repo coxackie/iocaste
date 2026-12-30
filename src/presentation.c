@@ -374,8 +374,10 @@ static gboolean search_key(GtkEventControllerKey *keys, guint key, guint code, G
     return FALSE;
 }
 
-static void show_format(AdwDialog *dialog, yyjson_val *output)
+static void show_format(AdwDialog *dialog, yyjson_val *output, IocTable *initial)
 {
+    /* A search can select a literal alternative instead of the proposed grid. */
+    g_autoptr(IocTable) table = initial;
     Options *o = g_object_get_data(G_OBJECT(dialog), "output-options");
     guint index = gtk_drop_down_get_selected(o->format);
     const Format *format = index < G_N_ELEMENTS(o->choices) ? o->choices[index] : NULL;
@@ -392,10 +394,11 @@ static void show_format(AdwDialog *dialog, yyjson_val *output)
         if (format == &rich) {
             o->preview = ioc_html_view_new(o->html);
         } else {
-            IocTable *table = format == &tables[IOC_TABLE_HTML] ? ioc_html_table(o->html) :
-                              ioc_table_parse(ioc_table_data(output), format - tables);
+            if (!table)
+                table = format == &tables[IOC_TABLE_HTML] ? ioc_html_table(o->html) :
+                        ioc_table_parse(ioc_table_data(output), format - tables);
             if (table)
-                o->preview = ioc_table_view_new(table);
+                o->preview = ioc_table_view_new(g_steal_pointer(&table));
         }
         if (o->preview)
             gtk_box_insert_child_after(GTK_BOX(gtk_widget_get_parent(o->scroll)), o->preview, o->scroll);
@@ -461,7 +464,7 @@ static void format_changed(GtkDropDown *drop, GParamSpec *spec, AdwDialog *dialo
     IocWindow *window = owner(dialog);
     if (window && !o->changing) {
         IocCell *cell = ioc_notebook_cell(window->book, o->index);
-        show_format(dialog, yyjson_arr_get(ioc_cell_outputs(cell), ordinal(o)));
+        show_format(dialog, yyjson_arr_get(ioc_cell_outputs(cell), ordinal(o)), NULL);
     }
 }
 
@@ -499,6 +502,7 @@ static void show_output(AdwDialog *dialog, IocCell *cell, gboolean prefer_table,
     gtk_label_set_text(o->kind, ioc_cell_output_count(cell) > 1 ? caption : kind);
     g_autoptr(GtkStringList) list = gtk_string_list_new(NULL);
     guint n = 0, selected = 0;
+    IocTable *initial = NULL;
     g_clear_pointer(&o->html, g_ptr_array_unref);
     if (stream || error) {
         o->choices[n++] = &formats[0];
@@ -515,6 +519,8 @@ static void show_output(AdwDialog *dialog, IocCell *cell, gboolean prefer_table,
             gtk_string_list_append(list, formats[i].name);
             o->choices[n++] = &formats[i];
         }
+        if (!n || (!choice && n == 1 && g_str_equal(o->choices[0]->mime, IOC_TABLE_MIME)))
+            prefer_table = TRUE;
         yyjson_val *bundle = ioc_table_data(output);
         o->html = ioc_html_parse(ioc_table_value(bundle, IOC_TABLE_HTML));
         for (guint i = 0; i < G_N_ELEMENTS(tables); i++) {
@@ -526,9 +532,10 @@ static void show_output(AdwDialog *dialog, IocCell *cell, gboolean prefer_table,
                 }
                 continue;
             }
-            if (prefer_table || (!choice && n == 1 && g_str_equal(o->choices[0]->mime, IOC_TABLE_MIME)))
+            if (prefer_table && !initial) {
                 selected = n;
-            prefer_table = FALSE;
+                initial = g_steal_pointer(&table);
+            }
             gtk_string_list_append(list, tables[i].name);
             o->choices[n++] = &tables[i];
         }
@@ -540,7 +547,7 @@ static void show_output(AdwDialog *dialog, IocCell *cell, gboolean prefer_table,
     gtk_drop_down_set_selected(o->format, n ? selected : GTK_INVALID_LIST_POSITION);
     gtk_widget_set_visible(GTK_WIDGET(o->format), n > 1);
     o->changing = FALSE;
-    show_format(dialog, output);
+    show_format(dialog, output, initial);
 }
 
 static void output_changed(GtkSpinButton *spin, AdwDialog *dialog)

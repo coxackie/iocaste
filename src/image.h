@@ -5,6 +5,9 @@
 
 typedef enum { IOC_IMAGE_ATTACHMENT, IOC_IMAGE_RESULT, IOC_IMAGE_ALTERNATIVE } IocImageMode;
 
+/* Validate SVG text or decode canonical base64 in place and check the raster signature. */
+G_GNUC_INTERNAL gboolean ioc_image_decode_payload(GString *text, const char *type);
+
 /* GTK thread. Borrows all inputs; returns a floating slot, or NULL if the
  * bundle has no supported key. Removing the slot cancels pending work. */
 GtkWidget *ioc_image_new(yyjson_val *data, yyjson_val *metadata, const char *fallback, IocImageMode mode);

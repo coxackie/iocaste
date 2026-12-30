@@ -161,15 +161,19 @@ static Kind kind_of(const char *name, gsize len)
     return UNKNOWN;
 }
 
-static gboolean multiline(yyjson_val *value)
+/* Validate the whole nbformat string array before using any part of it. */
+static gboolean fits_text(yyjson_val *value, gsize limit)
 {
+    if (yyjson_is_str(value))
+        return yyjson_get_len(value) <= limit;
     if (!yyjson_is_arr(value))
-        return yyjson_is_str(value);
+        return FALSE;
     size_t i, n;
     yyjson_val *part;
     yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part))
+        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit)
             return FALSE;
+        limit -= yyjson_get_len(part);
     }
     return TRUE;
 }
@@ -328,7 +332,7 @@ gboolean ioc_output_push(IocOutput *out, const char *type, const char *content_j
     if (kind == STREAM) {
         name = yyjson_obj_get(obj, "name");
         text = yyjson_obj_get(obj, "text");
-        if ((name && !yyjson_is_str(name)) || !multiline(text))
+        if ((name && !yyjson_is_str(name)) || !fits_text(text, G_MAXSIZE))
             goto invalid;
     } else if (kind == DISPLAY || kind == RESULT || kind == UPDATE) {
         yyjson_val *metadata = yyjson_obj_get(obj, "metadata");
@@ -341,7 +345,7 @@ gboolean ioc_output_push(IocOutput *out, const char *type, const char *content_j
         }
     } else if (kind == ERROR_OUTPUT || kind == REPLY) {
         yyjson_val *trace = yyjson_obj_get(obj, "traceback");
-        if (trace && !multiline(trace))
+        if (trace && !fits_text(trace, G_MAXSIZE))
             goto invalid;
     }
     if (kind == INPUT || kind == RESULT || kind == REPLY) {
@@ -834,23 +838,6 @@ static IocBlock *flush(Preview *p, yyjson_val *data, yyjson_val *metadata, guint
     g_string_truncate(p->text, 0);
     p->stream_ordinal = G_MAXUINT;
     return block;
-}
-
-/* Validate the whole nbformat string array before using any part of it. */
-static gboolean fits_text(yyjson_val *value, gsize limit)
-{
-    if (yyjson_is_str(value))
-        return yyjson_get_len(value) <= limit;
-    if (!yyjson_is_arr(value))
-        return FALSE;
-    size_t i, n;
-    yyjson_val *part;
-    yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit)
-            return FALSE;
-        limit -= yyjson_get_len(part);
-    }
-    return TRUE;
 }
 
 char *ioc_output_copy_plain(yyjson_val *data)

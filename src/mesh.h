@@ -56,6 +56,7 @@ typedef struct {
     guint n_segments;
     IocMarker *markers;
     guint n_markers;
+    float max_diameter;  /* Logical pixels, zero without markers. */
 } IocMesh;
 
 /* Cheap trace-count/type filter before snapshotting for the worker. */

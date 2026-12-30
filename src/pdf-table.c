@@ -42,13 +42,10 @@ static PangoAttrList *attributes(const Grid *grid, guint r, guint c)
     PangoAttrList *attrs = grid->attrs ? pango_attr_list_copy(grid->attrs->pdata[r * table->columns + c]) :
                                         pango_attr_list_new();
     pango_attr_list_insert(attrs, pango_attr_insert_hyphens_new(FALSE));
-    if (!r || (!c && table->row_headers))
-        pango_attr_list_insert(attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
     if (!r)
-        return attrs;
-    if (ioc_table_cell(table, r - 1, c)->type == IOC_TABLE_NULL)
+        pango_attr_list_insert(attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+    else if (ioc_table_cell(table, r - 1, c)->type == IOC_TABLE_NULL)
         pango_attr_list_insert(attrs, pango_attr_style_new(PANGO_STYLE_ITALIC));
-
     return attrs;
 }
 
@@ -199,25 +196,6 @@ static void record(IocPdf *pdf, const Grid *grid, guint r, gboolean keyed)
     }
 }
 
-static void introduction(IocPdf *pdf, const IocTable *table, double first)
-{
-    gboolean supplied = table->kind == IOC_TABLE_RESOURCE || table->kind == IOC_TABLE_CSV;
-    if (!supplied && !table->caption)
-        return;
-    /* Keep ordinary one-line notes with the first row. Longer notes still
-     * use the full text paginator, never a fixed-height caption box. */
-    double space = first + NOTE_SPACE * (supplied + (table->caption != NULL));
-    if (!ioc_pdf_fit(pdf, MIN(space, pdf->bottom - pdf->top)))
-        return;
-    if (supplied) {
-        g_autofree char *note = g_strdup_printf("%u %s supplied · Data may be partial or rounded",
-                                               table->rows, table->rows == 1 ? "row" : "rows");
-        ioc_pdf_text(pdf, note, IOC_PDF_NOTE, 0, 0, NULL);
-    }
-    if (table->caption && ioc_pdf_ok(pdf))
-        ioc_pdf_text(pdf, table->caption, IOC_PDF_LABEL, 0, 0, NULL);
-}
-
 void ioc_pdf_styled_table(IocPdf *pdf, const IocTable *table, const GPtrArray *attrs, const PangoAlignment *align)
 {
     if (!ioc_pdf_ok(pdf))
@@ -238,11 +216,15 @@ void ioc_pdf_styled_table(IocPdf *pdf, const IocTable *table, const GPtrArray *a
         g_auto(Row) row = { 0 };
         gboolean fits = grid_ok && (!r || layout_row(pdf, &grid, r, sample, &row)) &&
                         header.height + row.height <= page;
-        double keep = row.height;
-        if (r == table->rows && table->footer && header.height + keep + NOTE_SPACE <= page)
-            keep += NOTE_SPACE;
-        if (r == first)
-            introduction(pdf, table, fits ? header.height + keep : NOTE_SPACE);
+        if (r == first && table->kind == IOC_TABLE_RESOURCE) {
+            /* Keep the notice with the first grid row or the start of a record. */
+            double keep = fits ? header.height + row.height : NOTE_SPACE;
+            if (!ioc_pdf_fit(pdf, MIN(page, NOTE_SPACE + keep)))
+                return;
+            g_autofree char *note = g_strdup_printf("%u %s supplied · Data may be partial or rounded",
+                                                   table->rows, table->rows == 1 ? "row" : "rows");
+            ioc_pdf_text(pdf, note, IOC_PDF_NOTE, 0, 0, NULL);
+        }
         if (!fits) {
             if (!r || (keyed && !legend)) {
                 record(pdf, &grid, 0, TRUE);
@@ -253,8 +235,8 @@ void ioc_pdf_styled_table(IocPdf *pdf, const IocTable *table, const GPtrArray *a
             need_header = TRUE;
             continue;
         }
-        need_header |= keep > pdf->bottom - pdf->y;
-        if (!ioc_pdf_fit(pdf, keep + (need_header ? header.height : 0)))
+        need_header |= row.height > pdf->bottom - pdf->y;
+        if (!ioc_pdf_fit(pdf, row.height + (need_header ? header.height : 0)))
             return;
         if (need_header)
             draw_row(pdf, &grid, &header, TRUE);
@@ -264,8 +246,6 @@ void ioc_pdf_styled_table(IocPdf *pdf, const IocTable *table, const GPtrArray *a
     }
     if (!need_header && ioc_pdf_ok(pdf))
         pdf->y = MIN(pdf->bottom, pdf->y + 7);
-    if (table->footer && ioc_pdf_ok(pdf))
-        ioc_pdf_text(pdf, table->footer, IOC_PDF_NOTE, 0, 0, NULL);
 }
 
 void ioc_pdf_table(IocPdf *pdf, const IocTable *table)

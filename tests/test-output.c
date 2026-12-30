@@ -128,6 +128,7 @@ static void streams(void)
     g_autoptr(IocOutput) out = ioc_output_new();
     push(out, "stream", "{\"name\":\"stdout\",\"text\":\"a\\u0000\\u001b[3\"}");
     check_preview(out, "a␀");
+    push(out, "stream", "{\"text\":[]}");
     push(out, "status", "{}");
     push(out, "stream", "{\"name\":\"stdout\",\"text\":[\"1mβ\\u001b[0m\","
                         "\"\\u001b]8;;url\\u001b\\\\c\\u001b]8;;\\u0007\"]}");
@@ -1040,6 +1041,7 @@ static void invalid(void)
     g_assert_false(ioc_output_push(out, "display_data", "{", &error));
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
     g_assert_false(ioc_output_push(out, "stream", "{\"text\":[\"partial\",1]}", NULL));
+    g_assert_false(ioc_output_push(out, "error", "{\"traceback\":[\"partial\",null]}", NULL));
     g_assert_false(ioc_output_push(out, "execute_input", "{\"execution_count\":18446744073709551616}", NULL));
     check_preview(out, "kept");
     g_autofree char *saved = saved_preview("not JSON");

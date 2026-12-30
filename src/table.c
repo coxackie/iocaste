@@ -1,4 +1,5 @@
 #include "table.h"
+#include "nbjson.h"
 
 #include <string.h>
 
@@ -293,23 +294,8 @@ static gboolean split_csv(IocTable *table, char *p)
 
 static IocTable *csv(yyjson_val *value)
 {
-    g_autoptr(GString) text = g_string_new(NULL);
-    if (yyjson_is_str(value)) {
-        if (yyjson_get_len(value) > IOC_TABLE_MAX_BYTES)
-            return NULL;
-        g_string_append_len(text, yyjson_get_str(value), yyjson_get_len(value));
-    } else {
-        if (!yyjson_is_arr(value) || yyjson_arr_size(value) > MAX_PARTS)
-            return NULL;
-        size_t i, n;
-        yyjson_val *part;
-        yyjson_arr_foreach(value, i, n, part) {
-            if (!yyjson_is_str(part) || yyjson_get_len(part) > IOC_TABLE_MAX_BYTES - text->len)
-                return NULL;
-            g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
-        }
-    }
-    if (!valid_text(text->str, text->len, FALSE) || g_str_has_prefix(text->str, "\xef\xbb\xbf"))
+    g_autoptr(GString) text = join_payload(value, IOC_TABLE_MAX_BYTES, MAX_PARTS);
+    if (!text || !valid_text(text->str, text->len, FALSE) || g_str_has_prefix(text->str, "\xef\xbb\xbf"))
         return NULL;
     g_autoptr(IocTable) table = g_new0(IocTable, 1);
     table->kind = IOC_TABLE_CSV;

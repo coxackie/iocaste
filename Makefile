@@ -27,7 +27,8 @@ endif
 MODEL := $(BUILD)/notebook.o $(BUILD)/storage.o
 CYLLENE := 'cyllene >= 0.1.0'
 HTML := 'gumbo >= 0.14.1'
-GUI_PACKAGES := 'gio-2.0 >= 2.80' 'gtk4 >= 4.16' 'libadwaita-1 >= 1.8' gtksourceview-5 epoxy 'yyjson >= 0.13.0' $(CYLLENE) 'glycin-2 >= 2.0.1' glycin-gtk4-2 md4c $(HTML) 'cairo-pdf >= 1.16' pangocairo
+NETTLE := 'nettle >= 3.10'
+GUI_PACKAGES := 'gio-2.0 >= 2.80' 'gtk4 >= 4.16' 'libadwaita-1 >= 1.8' gtksourceview-5 epoxy 'yyjson >= 0.13.0' $(CYLLENE) 'glycin-2 >= 2.0.1' glycin-gtk4-2 md4c $(HTML) $(NETTLE) 'cairo-pdf >= 1.16' pangocairo
 GUI_API := -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_80 -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_80 \
            -DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_4_16 -DGDK_VERSION_MAX_ALLOWED=GDK_VERSION_4_16 \
            -DADW_VERSION_MIN_REQUIRED=ADW_VERSION_1_8 -DADW_VERSION_MAX_ALLOWED=ADW_VERSION_1_8
@@ -167,6 +168,8 @@ $(CLI): $(BUILD)/cli.o $(MODEL)
 $(TEST): $(BUILD)/test-notebook.o $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/displays.o: private CPPFLAGS += $(shell pkg-config --cflags $(NETTLE))
+$(DISPLAY_TEST): private LDLIBS += $(shell pkg-config --libs $(NETTLE))
 $(BUILD)/html.o: private CPPFLAGS += $(shell pkg-config --cflags $(HTML))
 $(OUTPUT_TEST) $(DISPLAY_TEST) $(TABLE_TESTS): private LDLIBS += $(shell pkg-config --libs $(HTML))
 

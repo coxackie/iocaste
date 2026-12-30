@@ -1,6 +1,8 @@
 #include "displays.h"
 #include "nbjson.h"
 
+#include <nettle/sha2.h>
+#include <nettle/version.h>
 #include <string.h>
 
 #define MAX_TARGETS 4096u
@@ -15,10 +17,10 @@ typedef struct {
 typedef struct {
     GWeakRef card;
     GArray *slots;
-    char *digest;
+    guint8 digest[SHA256_DIGEST_SIZE];
     gsize bytes;
     guint64 count;
-    gboolean counted, present;
+    gboolean counted, present, valid;
 } Registration;
 
 struct IocDisplays {
@@ -35,7 +37,6 @@ static void registration_free(gpointer data)
     for (guint i = 0; i < reg->slots->len; i++)
         g_bytes_unref(g_array_index(reg->slots, Slot, i).key);
     g_array_unref(reg->slots);
-    g_free(reg->digest);
     g_free(reg);
 }
 
@@ -105,17 +106,27 @@ IocOutput *ioc_displays_begin(IocDisplays *d, GPtrArray *rows, GObject *card)
 
 /* Saving replaces yyjson pointers, while an equal execution may retain the
  * previous key order. Fingerprint the accepted model, not the submitted bytes. */
-static void witness(Registration *reg, IocCell *cell, const char *submitted)
+static gboolean fingerprint(const IocCell *cell, guint8 *digest, gsize *bytes)
 {
-    g_clear_pointer(&reg->digest, g_free);
+    g_autofree char *json = ioc_cell_outputs_json(cell);
+    if (!json)
+        return FALSE;
+    *bytes = strlen(json);
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, *bytes, (const guint8 *)json);
+#if NETTLE_VERSION_MAJOR >= 4
+    sha256_digest(&ctx, digest);
+#else
+    sha256_digest(&ctx, SHA256_DIGEST_SIZE, digest);
+#endif
+    return TRUE;
+}
+
+static void witness(Registration *reg, const IocCell *cell, const char *submitted)
+{
     reg->bytes = strlen(submitted);
-    if (reg->bytes > REWRITE_LIMIT)
-        return;
-    g_autofree char *current = ioc_cell_outputs_json(cell);
-    if (current) {
-        reg->bytes = strlen(current);
-        reg->digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, current, reg->bytes);
-    }
+    reg->valid = reg->bytes <= REWRITE_LIMIT && fingerprint(cell, reg->digest, &reg->bytes);
 }
 
 static void remember(IocDisplays *d, GObject *card, IocCell *cell, IocOutput *out, const char *json)
@@ -241,13 +252,13 @@ static void apply(IocDisplays *d, IocNotebook *book, GPtrArray *rows, IocOutput 
         GObject *card = g_ptr_array_index(rows, i);
         Registration *reg = lookup(d, card);
         IocCell *cell = ioc_notebook_cell(book, i);
-        g_autofree char *current = ioc_cell_outputs_json(cell);
-        g_autofree char *digest = current ? g_compute_checksum_for_string(G_CHECKSUM_SHA256, current, -1) : NULL;
-        if (!reg || !digest || g_strcmp0(reg->digest, digest)) {
+        guint8 digest[SHA256_DIGEST_SIZE];
+        gsize bytes;
+        if (!reg || !reg->valid || !fingerprint(cell, digest, &bytes) ||
+            bytes != reg->bytes || memcmp(reg->digest, digest, sizeof digest)) {
             ioc_displays_forget(d, card);
             continue;
         }
-        g_clear_pointer(&current, g_free);
         g_autoptr(GArray) ordinals = g_array_new(FALSE, FALSE, sizeof(guint));
         g_autofree char *json = replace(reg, out, ioc_cell_outputs(cell), ordinals);
         if (!json || !ioc_cell_set_execution(cell, reg->counted ? &reg->count : NULL, json, NULL))

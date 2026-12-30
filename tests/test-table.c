@@ -199,7 +199,7 @@ static void csv_parts(void)
     cell(trailing, 0, 2, IOC_TABLE_TEXT, "");
     const char *bad[] = { "null", "[]", "\"\"", "[\"\",\"\"]", "[\"x\",1]", "\"\\ufeffa,b\"", "\"a\\rb\"", "\"a\\r\"",
         "\"a,b\\nc\"", "\"a\\nb,\"", "\"a\\\"b\"", "\"\\\"a\"", "\"\\\"x\\\" z\"", "\"\\\"a\\\"\\\"\"",
-        "\"\\u001b[31m\"", "\"a\\u0000b\"", "\"\\u007f\"", "\"\\u009b\"" };
+        "\"\\u001b[31m\"", "\"a\\u0000b\"", "[\"a\",\"\\u0000b\"]", "\"\\u007f\"", "\"\\u009b\"" };
     for (guint i = 0; i < G_N_ELEMENTS(bad); i++)
         g_assert_null(csv(bad[i]));
 }

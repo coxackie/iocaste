@@ -356,9 +356,7 @@ static int leave_span(MD_SPANTYPE kind, void *detail, void *data)
     return 0;
 }
 
-/* md4c reports the spelling, not a decoded character. Leave unrecognized
- * names literal rather than forwarding them to the markup parser. */
-static gunichar entity(const char *text, MD_SIZE len)
+gunichar ioc_markdown_entity(const char *text, gsize len)
 {
     static const struct { const char *name; gunichar ch; } names[] = {
         { "&lt;", '<' }, { "&gt;", '>' }, { "&amp;", '&' }, { "&quot;", '"' },
@@ -400,7 +398,7 @@ static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *dat
         text = kind == MD_TEXT_BR ? "\n" : " ";
         len = 1;
     } else if (kind == MD_TEXT_ENTITY) {
-        gunichar decoded = entity(text, len);
+        gunichar decoded = ioc_markdown_entity(text, len);
         if (decoded) {
             len = g_unichar_to_utf8(decoded, utf8);
             text = utf8;

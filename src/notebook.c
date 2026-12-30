@@ -158,22 +158,6 @@ static gboolean known_kind(const char *kind)
     return g_str_equal(kind, "code") || g_str_equal(kind, "markdown") || g_str_equal(kind, "raw");
 }
 
-static GString *read_source(yyjson_val *value)
-{
-    if (yyjson_is_str(value))
-        return g_string_new_len(yyjson_get_str(value), yyjson_get_len(value));
-    if (!yyjson_is_arr(value))
-        return NULL;
-    g_autoptr(GString) text = g_string_new(NULL);
-    size_t i, n;
-    yyjson_val *part;
-    yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part))
-            return NULL;
-        g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
-    }
-    return g_steal_pointer(&text);
-}
 
 static Execution saved_execution(yyjson_val *base)
 {
@@ -200,7 +184,7 @@ static const char *load_cell(IocCell *cell, yyjson_val *base, GHashTable *ids)
     cell->base = base;
     cell->kind = g_strdup(kind);
     if (known_kind(kind)) {
-        cell->source = read_source(yyjson_obj_get(base, "source"));
+        cell->source = join_payload(yyjson_obj_get(base, "source"), G_MAXSIZE, G_MAXSIZE);
         if (!cell->source)
             return "expected a source string or array of strings";
     }

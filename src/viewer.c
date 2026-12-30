@@ -30,7 +30,6 @@ typedef struct {
     Pipeline gl, lines, markers;
     IocCamera camera, start;
     IocView view;
-    float max_diameter;
     gboolean pan, wheel_zoom, adjusted, failed, export_pending;
     GdkDevice *keyboard;
     gulong watch, modifiers;
@@ -134,7 +133,6 @@ typedef struct {
     GtkWidget *panel; /* Weak, used only on the GTK thread. */
     char *json;
     gsize len, pool, staging;
-    float max_diameter;
 } Job;
 
 static GQueue pending = G_QUEUE_INIT;
@@ -654,7 +652,7 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
         return TRUE;
     IocSegment guides[IOC_MAX_GUIDES];
     guint n = ioc_guides_prepare(&viewer->view, &viewer->mesh->scene, &viewer->camera, GTK_WIDGET(area), guides);
-    fit_markers(&viewer->view, &viewer->camera, viewer->max_diameter);
+    fit_markers(&viewer->view, &viewer->camera, viewer->mesh->max_diameter);
     if (!draw_scene(viewer, viewport, guides, n))
         fail(area, viewer);
     return TRUE;
@@ -879,11 +877,10 @@ static void describe_plot(GtkWidget *area, const IocMesh *mesh)
                                    GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "Shift+F10 Menu", -1);
 }
 
-static void install(GtkWidget *panel, IocMesh *mesh, float max_diameter)
+static void install(GtkWidget *panel, IocMesh *mesh)
 {
     Viewer *viewer = g_new0(Viewer, 1);
     viewer->camera = home_camera(&mesh->scene);
-    viewer->max_diameter = max_diameter;
     viewer->mesh = mesh;
     reserved += cost(mesh);
     viewers++;
@@ -962,16 +959,6 @@ static void decode(GTask *task, gpointer source, gpointer data, GCancellable *ca
     if (pool && yyjson_alc_pool_init(&alc, pool, job->pool))
         doc = yyjson_read_opts(job->json, job->len, YYJSON_READ_INSITU, &alc, NULL);
     IocMesh *mesh = doc ? ioc_mesh_decode(yyjson_doc_get_root(doc)) : NULL;
-    if (mesh) {
-        for (guint i = 0; i < mesh->n_markers; i++) {
-            float d = mesh->markers[i].diameter;
-            if (!(d > 0 && d <= 64)) {
-                g_clear_pointer(&mesh, ioc_mesh_free);
-                break;
-            }
-            job->max_diameter = MAX(job->max_diameter, d);
-        }
-    }
     g_task_return_pointer(task, mesh, (GDestroyNotify)ioc_mesh_free);
 }
 
@@ -1008,7 +995,7 @@ static void ready(GObject *source, GAsyncResult *result, gpointer data)
     reserved -= job->staging;
     GtkWidget *original = job->panel ? gtk_widget_get_first_child(job->panel) : NULL;
     if (original && mesh && viewers < MAX_VIEWERS && cost(mesh) <= MAX_GEOMETRY - reserved)
-        install(job->panel, mesh, job->max_diameter);
+        install(job->panel, mesh);
     else {
         ioc_mesh_free(mesh);
         if (original)

@@ -111,6 +111,7 @@ static IocMesh *decode(const char *json)
         }
         g_assert_cmpmem(a->segments, a->n_segments * sizeof *a->segments,
                         b->segments, b->n_segments * sizeof *b->segments);
+        g_assert_cmpfloat(a->max_diameter, ==, b->max_diameter);
         g_assert_cmpmem(a->markers, a->n_markers * sizeof *a->markers,
                         b->markers, b->n_markers * sizeof *b->markers);
         g_assert_cmpmem(a->vertices, a->n_vertices * sizeof *a->vertices,
@@ -441,6 +442,7 @@ static void scatter(void)
     g_assert_nonnull(path);
     g_assert_cmpuint(path->n_indices, ==, 0);
     g_assert_cmpuint(path->n_markers, ==, 0);
+    g_assert_cmpfloat(path->max_diameter, ==, 0);
     g_assert_cmpuint(path->n_segments, ==, 2);
     g_assert_cmpfloat_with_epsilon(path->segments[1].end[1], 1 / sqrt(5), 1e-6);
 
@@ -459,6 +461,7 @@ static void scatter(void)
         g_assert_cmpfloat(one->scene.axes[j].high, ==, position[j]);
     }
     g_assert_cmpfloat(m->diameter, ==, 64);
+    g_assert_cmpfloat(one->max_diameter, ==, 64);
     g_assert_cmpfloat_with_epsilon(m->rgb[1], 154./255, 1e-6);
     g_assert_cmpfloat(m->edge_width, ==, 1.5);
     g_assert_cmpfloat_with_epsilon(m->edge_rgb[2], 128./255, 1e-6);
@@ -531,14 +534,15 @@ static void overlays(void)
     g_assert_cmpmem(grid->draws->stops, grid->draws->n_stops * sizeof *grid->draws->stops, gradient, sizeof gradient);
 
     g_autoptr(IocMesh) repeated = decode(OVERLAY(BOTH ",\"x\":[0,0,1,null,null,1,0],"
-        "\"y\":[0,0,0,0,0,0,0],\"z\":[0,0,0,0,0,0,0],\"marker\":{\"size\":[1,2,3,4,5,6,7]}"));
+        "\"y\":[0,0,0,0,0,0,0],\"z\":[0,0,0,0,0,0,0],\"marker\":{\"size\":[1,32.5,3,64,5,6,7]}"));
     g_assert_nonnull(repeated);
     g_assert_cmpuint(repeated->n_segments, ==, 2);
     g_assert_cmpuint(repeated->n_markers, ==, 5);
     const IocMarker *m = repeated->markers;
     g_assert_cmpmem(m[0].center, sizeof m->center, m[1].center, sizeof m->center);
-    g_assert_cmpfloat(m[1].diameter, ==, 2);
+    g_assert_cmpfloat(m[1].diameter, ==, 32.5);
     g_assert_cmpfloat(m[3].diameter, ==, 6);
+    g_assert_cmpfloat(repeated->max_diameter, ==, 32.5);
 }
 
 static void collapsed_paths(void)
@@ -649,6 +653,7 @@ static void marker_area(void)
         "\"line\":{\"width\":1.1754943508222875e-38}}"));
     g_assert_nonnull(tiny);
     g_assert_cmpfloat(tiny->markers[0].diameter, ==, 0x1p-63f);
+    g_assert_cmpfloat(tiny->max_diameter, ==, 0x1p-63f);
     g_assert_cmpfloat(tiny->markers[0].edge_width, ==, G_MINFLOAT);
 
     /* 4094 repeated 64px markers leave two 64px squares in the 16 Mi-pixel budget. */
@@ -661,6 +666,7 @@ static void marker_area(void)
     g_autoptr(IocMesh) mesh = decode(at);
     g_assert_nonnull(mesh);
     g_assert_cmpuint(mesh->n_markers, ==, 4096);
+    g_assert_cmpfloat(mesh->max_diameter, ==, 64);
     g_assert_cmpuint(mesh->n_segments, ==, 1);
     g_autofree char *border = g_strconcat(prefix, "16.5}}}]}", NULL);
     g_autofree char *extra = g_strconcat(prefix, "16}}},{" MARKERS ",\"x\":[0],\"y\":[0],\"z\":[0],\"marker\":{\"size\":1}}]}", NULL);

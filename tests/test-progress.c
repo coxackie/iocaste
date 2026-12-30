@@ -1,21 +1,14 @@
 /* python3 -B tests/broadway.py [--live python3] build/w6-a/test-progress */
 #include "window.h"
 #include "quick-bar.h"
+#include "gui-wait.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
 
 static GtkApplication *app;
 
-#define WAIT(condition) G_STMT_START { \
-    gint64 deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND; \
-    while (!(condition)) { \
-        if (g_get_monotonic_time() >= deadline) \
-            g_error("Timed out waiting for %s", #condition); \
-        if (!g_main_context_iteration(NULL, FALSE)) \
-            g_usleep(500); \
-    } \
-} G_STMT_END
+#define WAIT(condition) GUI_WAIT(condition, 30, #condition)
 
 static gboolean enabled(IocWindow *w, const char *name)
 {

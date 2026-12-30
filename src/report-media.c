@@ -1,4 +1,6 @@
 #include "report-media.h"
+#include "image.h"
+#include "nbjson.h"
 #include "tex.h"
 
 #include <glycin.h>
@@ -22,24 +24,10 @@ static gboolean admit(const IocReportMedia *media, guint attempts)
            g_get_monotonic_time() < media->deadline;
 }
 
-/* Accept nbformat's two multiline spellings, but never a partial value. */
 GString *ioc_report_payload(yyjson_val *value, gsize limit)
 {
-    if (yyjson_is_str(value)) {
-        gsize len = yyjson_get_len(value);
-        return len && len <= limit ? g_string_new_len(yyjson_get_str(value), len) : NULL;
-    }
-    if (!yyjson_is_arr(value) || yyjson_arr_size(value) > 65536)
-        return NULL;
-    g_autoptr(GString) text = g_string_new(NULL);
-    size_t i, n;
-    yyjson_val *part;
-    yyjson_arr_foreach(value, i, n, part) {
-        if (!yyjson_is_str(part) || yyjson_get_len(part) > limit - text->len)
-            return NULL;
-        g_string_append_len(text, yyjson_get_str(part), yyjson_get_len(part));
-    }
-    return text->len ? g_steal_pointer(&text) : NULL;
+    g_autoptr(GString) text = join_payload(value, limit, 65536);
+    return text && text->len ? g_steal_pointer(&text) : NULL;
 }
 
 yyjson_val *ioc_report_attachment(yyjson_val *attachments, const char *src, gsize len)
@@ -83,39 +71,11 @@ gboolean ioc_report_math(IocReportMedia *media, const GString *tex, gboolean dis
 static GBytes *image_bytes(yyjson_val *value, const char *mime)
 {
     g_autoptr(GString) text = ioc_report_payload(value, MAX_ENCODED);
-    if (!text || memchr(text->str, 0, text->len))
+    if (!text || !ioc_image_decode_payload(text, mime))
         return NULL;
-    /* Unlike raster alternatives, nbformat stores SVG as XML text. */
-    if (g_str_equal(mime, "image/svg+xml")) {
-        const char *s = text->str;
-        if (g_str_has_prefix(s, "\xef\xbb\xbf"))
-            s += 3;
-        if (s[strspn(s, " \t\r\n")] != '<')
-            return NULL;
-        return g_string_free_to_bytes(g_steal_pointer(&text));
-    }
-    gsize n = 0;
-    for (gsize j = 0; j < text->len; j++)
-        if (!g_ascii_isspace(text->str[j]))
-            text->str[n++] = text->str[j];
-    if (!n || n % 4)
+    if (text->len < 8 && !g_str_equal(mime, "image/svg+xml"))
         return NULL;
-    text->str[n] = 0;
-    gsize len;
-    g_autofree guchar *raw = g_base64_decode(text->str, &len);
-    if (len < 8)
-        return NULL;
-    /* GLib ignores non-alphabet characters. Require canonical padding
-     * and a matching raster signature before even invoking the loader. */
-    gboolean png = g_str_equal(mime, "image/png") && !memcmp(raw, "\x89PNG\r\n\x1a\n", 8);
-    gboolean gif = g_str_equal(mime, "image/gif") && (!memcmp(raw, "GIF87a", 6) || !memcmp(raw, "GIF89a", 6));
-    gboolean jpeg = g_str_equal(mime, "image/jpeg") && !memcmp(raw, "\xff\xd8\xff", 3);
-    if (!png && !gif && !jpeg)
-        return NULL;
-    g_autofree char *canonical = g_base64_encode(raw, len);
-    if (!g_str_equal(canonical, text->str))
-        return NULL;
-    return g_bytes_new_take(g_steal_pointer(&raw), len);
+    return g_string_free_to_bytes(g_steal_pointer(&text));
 }
 
 static gboolean timed_out(gpointer data)

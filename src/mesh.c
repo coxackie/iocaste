@@ -852,6 +852,9 @@ static gboolean pack_scatter(IocMesh *mesh, const Geometry *g, const GArray *pat
     mesh->markers = g_renew(IocMarker, mesh->markers, mesh->n_markers);
     for (guint i = 0; i < mesh->n_markers; i++) {
         IocMarker *m = &mesh->markers[i];
+        if (!(m->diameter > 0 && m->diameter <= 64))
+            return FALSE;
+        mesh->max_diameter = MAX(mesh->max_diameter, m->diameter);
         /* Charge a whole logical-pixel square with a full border on both sides.
          * Repeated samples draw repeatedly; coordinate gaps have been removed. */
         guint side = ceil(m->diameter + 2. * m->edge_width);

@@ -171,6 +171,9 @@ static void unsupported(void)
         "{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"PHN2Zz48L3N2Zz4=\",\"text/plain\":\"fake PNG\"}},"
         "{\"output_type\":\"display_data\",\"data\":{\"image/png\":[\"iVBORw0KGgo=\",true],\"text/plain\":\"bad array\"}},"
         "{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"iVBORw0KGgo=\\u0000\",\"text/plain\":\"bad NUL\"}},"
+        /* Same bytes as raster()'s valid PNG, but nonzero Base64 padding bits. */
+        "{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"iVBORw0KGgoAAAANSUhEUgAAACQAAAASCAIAAAC8Qet/"
+        "AAAAIElEQVR42mP4z8BAN8QwatmoZaOWjVo2atmoZaOWkYYAkw6FlzoWT0EAAAAASUVORK5CYIJ=\",\"text/plain\":\"bad padding\"}},"
         /* A valid 8193 × 1 PNG must still fail the side limit. */
         "{\"output_type\":\"display_data\",\"data\":{\"image/png\":\"iVBORw0KGgoAAAANSUhEUgAAIAEAAAABAQAAAACx8nbz"
         "AAAAEklEQVR4nGNgGAWjYBQwjFgAAAQCAAGBoWAYAAAAAElFTkSuQmCC\",\"text/plain\":\"too wide\"}},"
@@ -186,6 +189,7 @@ static void unsupported(void)
     g_assert_nonnull(strstr(html, "fake PNG"));
     g_assert_nonnull(strstr(html, "bad array"));
     g_assert_nonnull(strstr(html, "bad NUL"));
+    g_assert_nonnull(strstr(html, "bad padding"));
     g_assert_nonnull(strstr(html, "too wide"));
     g_assert_nonnull(strstr(html, "invalid JPEG"));
 }
@@ -532,9 +536,10 @@ static void pdf_heading(void)
     /* A short heading fits by itself, but not with the next indivisible item. */
     pdf->y = pdf->bottom - 120;
     {
-        g_autoptr(GString) heading = g_string_new("## **Measurements**");
+        g_autoptr(GString) heading = g_string_new("## **A &amp; B** &#60; &#x3b2; &bogus; &#9; &#xD800; `&amp;`");
         ioc_pdf_markdown(pdf, heading, NULL);
     }
+    g_assert_cmpstr(pdf->heading, ==, "A & B < β &bogus; &#9; &#xD800; &amp;");
     g_assert_true(ioc_pdf_fit(pdf, 200));
     g_assert_cmpuint(pdf->page, ==, 2);
     g_assert_cmpfloat(pdf->y, >, pdf->top);

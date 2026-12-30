@@ -1,19 +1,12 @@
 /* Offline: python3 -B tests/broadway.py build/test-cell-menu */
 #include "cell-menu.h"
+#include "gui-wait.h"
 
 #include <string.h>
 
 static GtkApplication *app;
 
-#define WAIT_UNTIL(condition) G_STMT_START { \
-    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND; \
-    while (!(condition)) { \
-        if (g_get_monotonic_time() >= deadline) \
-            g_error("Timed out waiting for %s", #condition); \
-        if (!g_main_context_iteration(NULL, FALSE)) \
-            g_usleep(500); \
-    } \
-} G_STMT_END
+#define WAIT_UNTIL(condition) GUI_WAIT(condition, 5, #condition)
 
 static const char sample[] =
     "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
