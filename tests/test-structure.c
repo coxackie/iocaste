@@ -108,8 +108,18 @@ static void order(IocWindow *w, const char *ids)
             g_assert_cmpstr(id, ==, expected);
         }
         GtkWidget *card = g_ptr_array_index(w->rows, i);
-        if (i)
-            g_assert_true(gtk_widget_get_prev_sibling(card) == g_ptr_array_index(w->rows, i - 1));
+        GtkWidget *row = gtk_widget_get_parent(card);
+        g_assert_true(gtk_widget_get_parent(row) == GTK_WIDGET(w->column));
+        g_assert_true(gtk_widget_get_last_child(row) == card);
+        GtkWidget *previous = i ? gtk_widget_get_parent(g_ptr_array_index(w->rows, i - 1)) : NULL;
+        g_assert_true(gtk_widget_get_prev_sibling(row) == previous);
+        GtkWidget *number = gtk_widget_get_prev_sibling(card);
+        if (w->cell_numbers && !w->reading) {
+            char expected[16];
+            g_snprintf(expected, sizeof expected, "%u", i + 1);
+            g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(number)), ==, expected);
+        } else
+            g_assert_null(number);
         g_assert_false(ioc_execution_pending(w, card));
         GtkTextBuffer *text = buffer(w, i);
         GtkTextIter start, end;
@@ -328,30 +338,91 @@ static void markdown_redo(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
-static void click_timeout(void *data)
+static void input_timeout(void *data)
 {
-    (void)data;
-    g_error("No Broadway acknowledgement for click");
+    g_error("No Broadway acknowledgement for %s", (const char *)data);
+}
+
+static void send_input(IocWindow *w, GSubprocess *driver, GMainLoop *loop, const char *event,
+                       double x, double y, GdkModifierType state)
+{
+    double dx, dy;
+    gtk_native_get_surface_transform(GTK_NATIVE(w), &dx, &dy);
+    GOutputStream *stream = g_subprocess_get_stdin_pipe(driver);
+    g_assert_true(g_output_stream_printf(stream, NULL, NULL, NULL, "%s %d %d %u\n",
+                                         event, (int)(dx + x), (int)(dy + y), state));
+    guint timeout = g_timeout_add_once(5000, input_timeout, (gpointer)event);
+    g_main_loop_run(loop);
+    g_source_remove(timeout);
 }
 
 static void click_at(IocWindow *w, GSubprocess *driver, GMainLoop *loop, GtkWidget *target, GdkModifierType state)
 {
     graphene_rect_t bounds;
     g_assert_true(gtk_widget_compute_bounds(target, GTK_WIDGET(w), &bounds));
-    double dx, dy;
-    gtk_native_get_surface_transform(GTK_NATIVE(w), &dx, &dy);
-    int x = dx + bounds.origin.x + MIN(24, bounds.size.width / 2);
-    int y = dy + bounds.origin.y + bounds.size.height / 2;
-    GOutputStream *stream = g_subprocess_get_stdin_pipe(driver);
-    g_assert_true(g_output_stream_printf(stream, NULL, NULL, NULL, "click %d %d %u\n", x, y, state));
-    guint timeout = g_timeout_add_once(5000, click_timeout, NULL);
-    g_main_loop_run(loop);
-    g_source_remove(timeout);
+    send_input(w, driver, loop, "click", bounds.origin.x + MIN(24, bounds.size.width / 2),
+               bounds.origin.y + bounds.size.height / 2, state);
+}
+
+static void pointer_zoom(IocWindow *w, GSubprocess *driver, GMainLoop *loop)
+{
+    graphene_rect_t view, card;
+    g_assert_true(gtk_widget_compute_bounds(w->scroll, GTK_WIDGET(w), &view));
+    g_assert_true(gtk_widget_compute_bounds(g_ptr_array_index(w->rows, 1), GTK_WIDGET(w), &card));
+    double x = card.origin.x + card.size.width / 2, y = card.origin.y + card.size.height / 2;
+    double left = view.origin.x + 24, right = view.origin.x + view.size.width - 24;
+    g_assert_cmpfloat(left, <, card.origin.x);
+    g_assert_cmpfloat(right, >, card.origin.x + card.size.width);
+    g_assert_cmpfloat(y, >, view.origin.y);
+    g_assert_cmpfloat(y, <, view.origin.y + view.size.height);
+
+    /* Scroll down before sending an upward event so we do not start the
+     * scroller's kinetic overshoot at the top of the notebook. */
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    double before = gtk_adjustment_get_value(adj);
+    g_assert_cmpfloat(gtk_adjustment_get_upper(adj) - gtk_adjustment_get_page_size(adj), >, before);
+    send_input(w, driver, loop, "down", left, y, 0);
+    WAIT_UNTIL(gtk_adjustment_get_value(adj) > before);
+    g_assert_cmpuint(w->zoom, ==, 100);
+    send_input(w, driver, loop, "up", x, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, ==, 100);
+    g_assert_true(enabled(w, "zoom-in"));
+    send_input(w, driver, loop, "up", left, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, >, 100);
+    g_assert_true(enabled(w, "zoom-out"));
+    g_assert_true(enabled(w, "zoom-reset"));
+    send_input(w, driver, loop, "down", right, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, ==, 100);
+
+    send_input(w, driver, loop, "=", x, y, GDK_CONTROL_MASK);
+    guint first = w->zoom;
+    g_assert_cmpuint(first, >, 100);
+    send_input(w, driver, loop, "+", x, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, >, first);
+    /* The input-only driver doesn't acknowledge frames. Flush the layout
+     * before targeting the scaled fourth editor. */
+    GtkWidget *window = GTK_WIDGET(w);
+    gtk_widget_allocate(window, gtk_widget_get_width(window), gtk_widget_get_height(window), -1, NULL);
+    click_at(w, driver, loop, ioc_editor_input(w, 3), 0);
+    selection(w, 3, 4);
+    g_assert_true(w->hover_card == g_ptr_array_index(w->rows, 3));
+    send_input(w, driver, loop, "-", x, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, ==, first);
+    send_input(w, driver, loop, "0", x, y, GDK_CONTROL_MASK);
+    g_assert_cmpuint(w->zoom, ==, 100);
 }
 
 static void pointer_selection(void)
 {
     IocWindow *w = open_book(sample);
+    g_autoptr(GVariant) numbers = g_action_group_get_action_state(G_ACTION_GROUP(w), "cell-numbers");
+    action(w, "cell-numbers");
+    g_autoptr(GVariant) toggled = g_action_group_get_action_state(G_ACTION_GROUP(w), "cell-numbers");
+    g_assert_cmpint(g_variant_get_boolean(toggled), !=, g_variant_get_boolean(numbers));
+
+    /* Leave space on both sides of the clamp and below the five sample cards. */
+    gtk_widget_set_size_request(GTK_WIDGET(w), 1500, -1);
+    gtk_widget_set_margin_bottom(g_ptr_array_index(w->rows, 4), 800);
     gtk_test_widget_wait_for_draw(GTK_WIDGET(w));
 
     g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
@@ -367,6 +438,8 @@ static void pointer_selection(void)
     GtkWidget *out = g_object_get_data(G_OBJECT(card), "output-rail");
     GtkWidget *preview = g_object_get_data(G_OBJECT(g_ptr_array_index(w->rows, 0)), "markdown-preview");
 
+    click_at(w, driver, loop, gtk_widget_get_prev_sibling(card), 0);
+    selection(w, 2, 3);
     click_at(w, driver, loop, ioc_editor_input(w, 1), 0);
     selection(w, 1, 2);
     click_at(w, driver, loop, rail, GDK_SHIFT_MASK);
@@ -405,6 +478,7 @@ static void pointer_selection(void)
     click_at(w, driver, loop, ioc_editor_input(w, 1), GDK_SHIFT_MASK);
     selection(w, 1, 2);
     g_assert_true(gtk_text_buffer_get_has_selection(buffer(w, 1)));
+    pointer_zoom(w, driver, loop);
     g_assert_false(ioc_notebook_is_dirty(w->book));
     g_assert_true(g_output_stream_close(g_subprocess_get_stdin_pipe(driver), NULL, NULL));
     g_assert_true(g_subprocess_wait_check(driver, NULL, NULL));
@@ -414,6 +488,8 @@ static void pointer_selection(void)
 static void moves(void)
 {
     IocWindow *w = open_book(sample);
+    action(w, "cell-numbers");
+    order(w, "abcde");
     Row heading = row(w, 0), middle = row(w, 2), tail = row(w, 4);
     ioc_editor_select_range(w, 3, 1);
     selection(w, 1, 4);
@@ -448,6 +524,7 @@ static void moves(void)
 static void delete_edit(void)
 {
     IocWindow *w = open_book(sample);
+    action(w, "cell-numbers");
     Row heading = row(w, 0), following = row(w, 3);
     ioc_editor_focus(w, 1);
     action(w, "delete");

@@ -36,7 +36,7 @@ GUI_FLAGS = $(GUI_API) $(shell pkg-config --cflags $(GUI_PACKAGES))
 GUI_LIBS = $(shell pkg-config --libs $(GUI_PACKAGES)) -lm
 TABLE := $(BUILD)/table.o $(BUILD)/table-html.o $(BUILD)/html.o
 TABLE_TESTS := $(BUILD)/test-table $(BUILD)/test-table-html $(BUILD)/test-table-actions
-GUI := $(BUILD)/html-view.o $(BUILD)/table-view.o $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/commands.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
+GUI := $(BUILD)/html-view.o $(BUILD)/table-view.o $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/page.o $(BUILD)/commands.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
        $(BUILD)/control.o $(BUILD)/range-control.o $(BUILD)/widgets.o $(BUILD)/table-actions.o \
        $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/report.o $(BUILD)/report-ui.o \
        $(BUILD)/report-media.o $(BUILD)/report-static.o $(BUILD)/pdf.o $(BUILD)/pdf-markdown.o $(BUILD)/pdf-table.o \

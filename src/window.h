@@ -20,8 +20,8 @@ typedef enum { IOC_OFF, IOC_STARTING, IOC_IDLE, IOC_BUSY, IOC_INTERRUPTING, IOC_
 typedef enum { IOC_NO_CLOSE, IOC_CLOSE_CLEAN, IOC_CLOSE_DISCARD, IOC_CLOSE_SAVE } IocClose;
 typedef enum { IOC_BACKING_OK, IOC_BACKING_CHANGED, IOC_BACKING_UNVERIFIED } IocBacking;
 
-/* Internal to the desktop. The column owns the cards; rows indexes the
- * constructed prefix of book, including while more cards are being added. */
+/* The column owns one horizontal box per row: optional number, then card.
+ * rows indexes the cards in the constructed prefix, including during load. */
 struct _IocWindow {
     AdwApplicationWindow parent_instance;
     IocNotebook *book;
@@ -34,7 +34,10 @@ struct _IocWindow {
     GtkWidget *insert_group, *exit_reading, *interrupt, *kernel_button;
     GtkMenuButton *cell_menu;
     GMenu *edit_actions, *read_actions;
-    gboolean reading;
+    gboolean reading, cell_numbers;
+    guint zoom;
+    GtkWidget *page;
+    GtkButton *zoom_reset;
     guint scroll_tick;
     struct IocScroll *scroll_target;
     GtkBox *markdown_slot;
@@ -107,6 +110,9 @@ GtkWidget *ioc_editor_input(IocWindow *self, guint index);
 void ioc_editor_advance(IocWindow *self);
 void ioc_editor_preview(IocWindow *self);
 void ioc_editor_reading(IocWindow *self, gboolean reading);
+void ioc_editor_cell_numbers(IocWindow *self, gboolean enabled);
+void ioc_editor_anchor_page(IocWindow *self);
+GtkWidget *ioc_page_new(GtkWidget *clamp);
 void ioc_editor_toggle_source(IocWindow *self);
 void ioc_editor_highlight(IocWindow *self, const CylleneKernelInfo *info);
 void ioc_editor_status(GtkWidget *card, const char *status);

@@ -37,8 +37,13 @@ with socket.socket(socket.AF_UNIX) as client:
             send(3, *pos, state, 1)
             send(4, *pos, state | 256, 1)
         elif action in ('up', 'down'):
-            send(2, *pos, 0)
-            send(6, *pos, 0, int(action == 'down'))  # BROADWAY_EVENT_SCROLL
+            state = int(args[0]) if args else 0
+            send(2, *pos, state)
+            send(6, *pos, state, int(action == 'down'))  # BROADWAY_EVENT_SCROLL
+        elif len(action) == 1:
+            send(7, ord(action), int(args[0]))
+            send(8, ord(action), int(args[0]))
+            continue
         elif action == 'move':
             send(2, *pos, 256)  # GDK_BUTTON1_MASK
         elif action == 'press':

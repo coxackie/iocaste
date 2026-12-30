@@ -167,6 +167,9 @@ static void local(void)
     IocWindow *one = open_book();
     IocWindow *two = open_book();
     activate(one, "reading");
+    activate(one, "zoom-in");
+    g_assert_cmpuint(one->zoom, ==, 110);
+    g_assert_cmpuint(two->zoom, ==, 100);
     check_mode(two, FALSE);
     IocNotebook *empty = ioc_notebook_new();
     g_assert_true(ioc_notebook_remove(empty, 0));
@@ -179,6 +182,100 @@ static void local(void)
     g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(one), "insert"));
     gtk_window_destroy(GTK_WINDOW(two));
     gtk_window_destroy(GTK_WINDOW(one));
+}
+
+static void numbering(void)
+{
+    IocWindow *w = open_book();
+    g_assert_false(w->cell_numbers);
+    g_assert_null(gtk_widget_get_prev_sibling(g_ptr_array_index(w->rows, 0)));
+    activate(w, "cell-numbers");
+    g_assert_cmpuint(w->rows->len, ==, 1);
+    WAIT_UNTIL(!w->build_source);
+    GtkWidget *input = ioc_editor_input(w, 1);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(part(w, 1, "input-rail"))), ==, "[7]");
+    for (guint i = 0; i < w->rows->len; i++) {
+        GtkWidget *num = gtk_widget_get_prev_sibling(g_ptr_array_index(w->rows, i));
+        char expected[16];
+        g_snprintf(expected, sizeof expected, "%u", i + 1);
+        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(num)), ==, expected);
+    }
+    activate(w, "fold-section");
+    GtkWidget *card = g_ptr_array_index(w->rows, 1);
+    g_assert_false(gtk_widget_is_visible(gtk_widget_get_prev_sibling(card)));
+    activate(w, "reading");
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "cell-numbers"));
+    g_assert_null(gtk_widget_get_prev_sibling(card));
+    activate(w, "reading");
+    activate(w, "unfold-all");
+    g_assert_true(gtk_widget_is_visible(gtk_widget_get_prev_sibling(card)));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(gtk_widget_get_prev_sibling(card))), ==, "2");
+    activate(w, "cell-numbers");
+    g_assert_null(gtk_widget_get_prev_sibling(card));
+    g_assert_true(input == ioc_editor_input(w, 1));
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void scale(IocWindow *w, GtkWidget *widget, double expected)
+{
+    /* Compare the same span in local and viewport coordinates. Widget
+     * bounds include CSS padding, unlike gtk_widget_get_height(). */
+    graphene_point_t top, bottom;
+    g_test_message("%s at %.0f%%", G_OBJECT_TYPE_NAME(widget), expected * 100);
+    WAIT_UNTIL(gtk_widget_get_height(widget) > 0 &&
+               gtk_widget_compute_point(widget, w->scroll, &GRAPHENE_POINT_INIT(0, 0), &top) &&
+               gtk_widget_compute_point(widget, w->scroll, &GRAPHENE_POINT_INIT(0, 20), &bottom) &&
+               ABS(bottom.y - top.y - 20 * expected) < .1);
+}
+
+static void zoom(void)
+{
+    IocWindow *w = open_book();
+    WAIT_UNTIL(!w->build_source);
+    GtkWidget *input = ioc_editor_input(w, 1);
+    GtkWidget *output = part(w, 1, "output");
+    GtkWidget *heading = part(w, 0, "markdown-preview");
+    scale(w, heading, 1.);
+    int toolbar = gtk_widget_get_height(w->toolbar);
+    GtkWidget *reset = GTK_WIDGET(w->zoom_reset);
+    g_assert_nonnull(gtk_widget_get_ancestor(reset, ADW_TYPE_HEADER_BAR));
+    g_assert_true(gtk_widget_get_mapped(reset));
+    int width = gtk_widget_get_width(reset);
+    g_assert_cmpuint(w->zoom, ==, 100);
+    g_signal_emit_by_name(gtk_widget_get_next_sibling(reset), "clicked");
+    g_assert_cmpuint(w->zoom, ==, 110);
+    for (int i = 1; i < 10; i++)
+        activate(w, "zoom-in");
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "zoom-in"));
+    g_assert_cmpstr(gtk_button_get_label(w->zoom_reset), ==, "200%");
+    scale(w, heading, 2.);
+    scale(w, input, 2.);
+    scale(w, output, 2.);
+    g_assert_cmpint(gtk_widget_get_height(w->toolbar), ==, toolbar);
+    g_assert_cmpint(gtk_widget_get_width(reset), ==, width);
+    activate(w, "reading");
+    scale(w, output, 2.);
+    g_signal_emit_by_name(gtk_widget_get_prev_sibling(reset), "clicked");
+    g_assert_cmpuint(w->zoom, ==, 190);
+    for (int i = 1; i < 15; i++)
+        activate(w, "zoom-out");
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "zoom-out"));
+    scale(w, heading, .5);
+    scale(w, output, .5);
+    g_assert_true(gtk_widget_get_mapped(reset));
+    g_assert_cmpint(gtk_widget_get_width(reset), ==, width);
+    g_assert_cmpstr(gtk_button_get_label(w->zoom_reset), ==, "50%");
+    g_signal_emit_by_name(w->zoom_reset, "clicked");
+    activate(w, "reading");
+    scale(w, input, 1.);
+    g_assert_cmpuint(w->zoom, ==, 100);
+    g_assert_true(input == ioc_editor_input(w, 1));
+    g_assert_true(output == part(w, 1, "output"));
+    g_assert_false(ioc_window_needs_save(w));
+    g_autofree char *same = ioc_notebook_serialize(w->book, NULL);
+    g_assert_cmpstr(same, ==, json);
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void jump(void)
@@ -211,6 +308,14 @@ static void jump(void)
     g_assert_true(gtk_widget_compute_bounds(middle, w->scroll, &r));
     gtk_adjustment_set_value(adj, gtk_adjustment_get_value(adj) + r.origin.y - 5);
     WAIT_UNTIL(gtk_widget_compute_bounds(middle, w->scroll, &r) && r.origin.y == 5);
+    for (int i = 0; i < 5; i++)
+        activate(w, "zoom-in");
+    WAIT_UNTIL(!w->scroll_tick);
+    scale(w, middle, 1.5);
+    g_assert_true(gtk_widget_compute_bounds(middle, w->scroll, &r));
+    g_assert_cmpfloat_with_epsilon(r.origin.y, 5, 1);
+    activate(w, "zoom-reset");
+    WAIT_UNTIL(!w->scroll_tick);
     for (int i = 0; i < 2; i++) {
         activate(w, "reading");
         WAIT_UNTIL(!w->scroll_tick);
@@ -224,6 +329,10 @@ static void jump(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    /* GTK 4.24's Broadway renderer can send a stale BROADWAY_NODE_REUSE
+     * after a scale change. Exercise the same allocations with Cairo. */
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        g_setenv("GSK_RENDERER", "cairo", TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
@@ -233,6 +342,8 @@ int main(int argc, char **argv)
     g_test_add_func("/reading/guards", guards);
     g_test_add_func("/reading/editing", editing);
     g_test_add_func("/reading/local", local);
+    g_test_add_func("/reading/numbering", numbering);
+    g_test_add_func("/reading/zoom", zoom);
     g_test_add_func("/reading/jump", jump);
     return g_test_run();
 }

@@ -65,6 +65,7 @@ src/outline.c
 src/outline.h
 src/output.c
 src/output.h
+src/page.c
 src/pdf-markdown.c
 src/pdf-table.c
 src/pdf.c

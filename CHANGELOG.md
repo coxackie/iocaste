@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [Zoom the notebook](docs/GUIDE.md#notebook-view) from the header bar, with **Ctrl++** or **Ctrl+−**, or with **Ctrl+scroll** in the side margins. Click the percentage or press **Ctrl+0** to reset. Turn on **Show Cell Numbers** to see and select cells by position, independently of execution counts.
 - The purple notebook icon now shows Jupiter and its moon Iocaste. The symbolic version shows the moon and its orbit.
 - Rotate up to 16 opaque meshes and surfaces together in a [3D preview](docs/OUTPUTS.md#interactive-3d-previews). View lines and circular markers on their own or with solids, and compare face, vertex and surface colors offline.
 - Scroll past 3D plots without zooming. Zoom with **Ctrl+scroll** or scroll after clicking or dragging a plot. A hand cursor shows when zoom is active.

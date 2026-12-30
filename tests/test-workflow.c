@@ -231,7 +231,8 @@ static void group(yyjson_val *cells, guint shift)
         if (!yyjson_equals(yyjson_arr_get(actual, 81 + i), expected))
             g_error("Expected intact cell %u at %u after %s", original, 82 + i, trace->str);
         check_source(82 + i, yyjson_get_str(yyjson_obj_get(expected, "source")));
-        g_assert_true(gtk_widget_get_prev_sibling(card(82 + i)) == card(81 + i));
+        GtkWidget *row = gtk_widget_get_parent(card(82 + i));
+        g_assert_true(gtk_widget_get_prev_sibling(row) == gtk_widget_get_parent(card(81 + i)));
     }
 }
 

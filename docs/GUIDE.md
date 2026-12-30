@@ -47,6 +47,7 @@ Use **Save As** to experiment without modifying a fixture. Open accepts multiple
 | Search keyboard shortcuts | Ctrl+? or F10 → Keyboard Shortcuts |
 | New / Open / Save / Save As / Close | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+W |
 | Enter / exit Reading Mode | Ctrl+Shift+R |
+| Zoom notebook in / out / reset | Ctrl++ (or Ctrl+=) / Ctrl+− / Ctrl+0 |
 | Find / Replace in notebook | Ctrl+F / Ctrl+H |
 | Next / previous match while search is open | F3 / Shift+F3 |
 | Search the notebook outline | Ctrl+Shift+O |
@@ -66,6 +67,14 @@ Use **Save As** to experiment without modifying a fixture. Open accepts multiple
 
 The stripe marks selected cells. The input prompt **[5]** means execution 5 in the kernel session, not cell 5 in the file. **↳** marks the output area; hover over it for the number of output records. The count is also included in the cell’s accessible description. The title shows a dot while changes are unsaved.
 
+## Notebook view
+
+**Zoom** with **−** and **+** beside the outline in the header bar, or press **Ctrl+−** and **Ctrl++**. You can also hold **Ctrl** and scroll in either side margin outside the cells. Click the percentage or press **Ctrl+0** to return to 100%. Zoom ranges from 50% to 200% and works in Reading Mode. Text reflows, and the toolbars stay the same size. Over a [3D plot](OUTPUTS.md#interactive-3d-previews), **Ctrl+scroll** zooms the plot instead.
+
+**Show Cell Numbers** in the main menu puts each cell’s position in the margin, matching **Ctrl+G**. Click a number to select its cell, or Shift+click to extend a selection. Folded cells still count. Reading Mode hides the numbers until you return to editing. **Code Line Numbers** numbers the lines inside each code cell separately.
+
+These settings apply to the current window only. They don’t change the saved notebook or its HTML and PDF reports.
+
 ## Reading without editing
 
 Choose **Reading Mode** from the main menu or press **Ctrl+Shift+R**. Markdown renders as prose. Code with visible results folds to **Show Source**; source-only cells stay readable. Open the cell-position menu to **Show or Hide Cell Source**, including Markdown. Find can reveal a matching source read-only. Navigate, select and copy as usual. The floating toolbar and inline Run buttons disappear, spacing tightens and **Ctrl+F10** offers only reading actions. Use **Exit Reading Mode** or repeat the shortcut to return to editing at your current place. The previous Markdown edit/preview choices and hidden rows return; section folds remain as you left them.
@@ -78,7 +87,7 @@ Reading Mode belongs to one window. It does not start a kernel, change notebook 
 
 **Ctrl+Shift+P** opens Search Commands. Try `failed`, `section`, `split` or `output`. Type to filter, use the arrow keys to choose, then press Enter to run the command. Unavailable commands are dimmed. Escape cancels. Searching alone never runs code.
 
-**Ctrl+G** takes a cell number, starting at 1 and counting every cell, even folded Markdown and raw cells. **Alt+Left** returns to a previous cell (up to 32 distinct locations). **F10 → Navigate** also offers **Last Edit**, **Running or Queued Cell** and **Last Failed Cell**. These follow cards across moves and forget deleted cards. During loading, a distant jump or **Select All Cells** can wait for more editors. Editing or a newer jump cancels the pending request. **Select All Cells** never selects just the loaded part. Whole-range structural operations can still take time. **Code Line Numbers** in the main menu applies to this window, not the saved file.
+**Ctrl+G** takes a cell number, starting at 1 and counting every cell, even folded Markdown and raw cells. **Alt+Left** returns to a previous cell (up to 32 distinct locations). **F10 → Navigate** also offers **Last Edit**, **Running or Queued Cell** and **Last Failed Cell**. These follow cards across moves and forget deleted cards. During loading, a distant jump or **Select All Cells** can wait for more editors. Editing or a newer jump cancels the pending request. **Select All Cells** never selects just the loaded part. Whole-range structural operations can still take time.
 
 Select cells **before** turning on **Selection** in Find or Replace. The search keeps those exact cells as you visit matches, skipping gaps even when searching outputs. If the structure changes, **Selection changed** disables replacement; turn the option off and back on to capture a new selection. Turn it off to search the entire notebook.
 

@@ -515,6 +515,8 @@ static void scroll(void)
     append(book, "code", source);
     ioc_editor_reset(w, book);
     ioc_editor_stop(w);
+    for (int i = 0; i < 5; i++)
+        action(w, "win.zoom-in");
     Search s = search(w);
     gtk_editable_set_text(s.query, "target");
     action(w, "win.find-next");
@@ -528,7 +530,7 @@ static void scroll(void)
     gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
     graphene_point_t p;
     WAIT(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p) &&
-         p.y >= 0 && p.y + r.height <= gtk_widget_get_height(w->scroll));
+         p.y >= 0 && p.y + 1.5 * r.height <= gtk_widget_get_height(w->scroll) - 11);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -616,6 +618,36 @@ static void edit_scroll(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void scaled_edit_scroll(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs a compositor frame clock");
+        return;
+    }
+    IocWindow *w = open_book(ioc_notebook_new());
+    for (int i = 0; i < 5; i++)
+        action(w, "win.zoom-in");
+    g_assert_cmpuint(w->zoom, ==, 150);
+    settle(w);
+    focused(w, 0);
+    g_autofree char *lines = g_strnfill(150, '\n');
+    gtk_text_buffer_insert_at_cursor(buffer(w, 0), lines, -1);
+    settle(w);
+
+    /* Check both edges through the actual transform, including the reveal margin. */
+    GtkWidget *view = ioc_editor_input(w, 0);
+    GdkRectangle r;
+    gtk_text_view_get_cursor_locations(GTK_TEXT_VIEW(view), NULL, &r, NULL);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
+    graphene_point_t top, bottom;
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &top));
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y + r.height), &bottom));
+    g_assert_cmpfloat_with_epsilon(bottom.y - top.y, 1.5 * r.height, 1);
+    g_assert_cmpfloat(top.y, >=, 0);
+    g_assert_cmpfloat(bottom.y, <=, gtk_widget_get_height(w->scroll) - 11);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -636,5 +668,6 @@ int main(int argc, char **argv)
     g_test_add_func("/navigation/line-numbers", line_numbers);
     g_test_add_func("/navigation/scroll", scroll);
     g_test_add_func("/navigation/edit-scroll", edit_scroll);
+    g_test_add_func("/navigation/scaled-edit-scroll", scaled_edit_scroll);
     return g_test_run();
 }

@@ -494,7 +494,8 @@ static gboolean reveal(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
     if (gtk_widget_compute_point(target, self->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &point)) {
         GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scroll));
         double y = gtk_adjustment_get_value(adj) + point.y;
-        gtk_adjustment_clamp_page(adj, y - 12, y + r.height + 12);
+        /* compute_point already transformed the origin, not the local height. */
+        gtk_adjustment_clamp_page(adj, y - 12, y + r.height * (self->zoom / 100.) + 12);
     }
     return G_SOURCE_REMOVE;
 }

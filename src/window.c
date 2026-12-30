@@ -24,6 +24,9 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.go-cell", "<Control>g", "Go to Cell by Number", "Add a cell to the selection or remove a selected cell by number." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
+    { "win.zoom-in", "<Control>plus", "Zoom In", "Or Ctrl+=. Ctrl+scroll in either side margin zooms the notebook." },
+    { "win.zoom-out", "<Control>minus", "Zoom Out", NULL },
+    { "win.zoom-reset", "<Control>0", "Reset Zoom", NULL },
     { "win.previous", "<Alt>Up", "Previous Cell", NULL },
     { "win.next", "<Alt>Down", "Next Cell", NULL },
     { NULL, "F6", "Switch Between Notebook and Toolbar", NULL },
@@ -110,7 +113,14 @@ void ioc_window_setup(GtkApplication *app)
     for (guint i = 0; i < G_N_ELEMENTS(keys); i++) {
         if (!keys[i].action)
             continue;
-        const char *accels[] = { keys[i].key, NULL };
+        const char *accels[] = { keys[i].key, NULL, NULL, NULL };
+        if (g_str_equal(keys[i].action, "win.zoom-in")) {
+            accels[1] = "<Control>equal";
+            accels[2] = "<Control>KP_Add";
+        } else if (g_str_equal(keys[i].action, "win.zoom-out"))
+            accels[1] = "<Control>KP_Subtract";
+        else if (g_str_equal(keys[i].action, "win.zoom-reset"))
+            accels[1] = "<Control>KP_0";
         gtk_application_set_accels_for_action(app, keys[i].action, accels);
     }
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
@@ -136,6 +146,7 @@ void ioc_window_setup(GtkApplication *app)
         "                            color: alpha(currentColor, 0.82); }"
         ".notebook-cell .output-rail { min-width: 64px; }"
         ".notebook-title .subtitle { opacity: 0.82; }"
+        "button.zoom-reset { min-width: 3em; padding: 0 4px; font-variant-numeric: tabular-nums; }"
         ".notebook-cell .cell-state { padding: 6px 12px; }"
         ".notebook-cell .result-row { border-top: 1px solid var(--border-color); }"
         ".notebook-cell .output, .notebook-cell .read-only { padding: 9px 12px; }"
@@ -176,6 +187,33 @@ static void begin_close(IocWindow *self, IocClose decision);
 
 static void update_toolbar(IocWindow *self);
 
+static void zoom_actions(IocWindow *self, gboolean ready)
+{
+    ioc_window_enable(self, "zoom-in", ready && self->zoom < 200);
+    ioc_window_enable(self, "zoom-out", ready && self->zoom > 50);
+    ioc_window_enable(self, "zoom-reset", ready);
+}
+
+static void zoom(GSimpleAction *action, GVariant *parameter, gpointer data)
+{
+    (void)parameter;
+    IocWindow *self = data;
+    const char *name = g_action_get_name(G_ACTION(action));
+    guint percent = g_str_equal(name, "zoom-in") ? self->zoom + 10 :
+                    g_str_equal(name, "zoom-out") ? self->zoom - 10 : 100;
+    if (self->zoom == percent)
+        return;
+    ioc_editor_anchor_page(self);
+    self->zoom = percent;
+    ioc_quick_bar_layout(self);
+    gtk_widget_queue_resize(self->page);
+    zoom_actions(self, TRUE);
+    char label[16];
+    g_snprintf(label, sizeof label, "%u%%", percent);
+    gtk_button_set_label(self->zoom_reset, label);
+    gtk_accessible_announce(GTK_ACCESSIBLE(self->scroll), label, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
+}
+
 void ioc_window_update(IocWindow *self)
 {
     gboolean ready = !self->busy && !self->picker && !self->closing &&
@@ -191,6 +229,8 @@ void ioc_window_update(IocWindow *self)
     ioc_window_enable(self, "go-back", ready && self->back.length);
     ioc_window_enable(self, "go-edit", ready && self->last_edit && self->last_edit != card);
     ioc_window_enable(self, "line-numbers", ready);
+    ioc_window_enable(self, "cell-numbers", ready && !self->reading);
+    zoom_actions(self, ready);
     gboolean can_export = ready && self->book && !g_object_get_data(G_OBJECT(self), "ioc-report-export");
     ioc_window_enable(self, "export-report", can_export);
     ioc_window_enable(self, "export-html", can_export);
@@ -571,6 +611,23 @@ static void status_clicked(GtkGestureClick *gesture, int presses, double x, doub
         g_action_group_activate_action(G_ACTION_GROUP(self), "go-running", NULL);
 }
 
+static GtkWidget *zoom_controls(IocWindow *self)
+{
+    GtkBox *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+    GtkWidget *reset = gtk_button_new_with_label("100%");
+    self->zoom_reset = GTK_BUTTON(reset);
+    gtk_widget_set_tooltip_text(reset, "Reset Zoom (Ctrl+0)");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(reset), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Reset Zoom", -1);
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(reset), "win.zoom-reset");
+    gtk_widget_add_css_class(reset, "zoom-reset");
+    gtk_box_append(row, button("zoom-out-symbolic", "Zoom Out (Ctrl+−)", "win.zoom-out"));
+    gtk_box_append(row, reset);
+    gtk_box_append(row, button("zoom-in-symbolic", "Zoom In (Ctrl++)", "win.zoom-in"));
+    for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(row)); child; child = gtk_widget_get_next_sibling(child))
+        gtk_widget_add_css_class(child, "flat");
+    return GTK_WIDGET(row);
+}
+
 static GtkWidget *header(IocWindow *self)
 {
     AdwHeaderBar *bar = ADW_HEADER_BAR(adw_header_bar_new());
@@ -582,6 +639,7 @@ static GtkWidget *header(IocWindow *self)
     adw_header_bar_set_title_widget(bar, GTK_WIDGET(self->title));
     adw_header_bar_pack_start(bar, button("document-open-symbolic", "Open Notebook (Ctrl+O)", "win.open"));
     adw_header_bar_pack_start(bar, ioc_outline_setup(self));
+    adw_header_bar_pack_start(bar, zoom_controls(self));
 
     g_autoptr(GMenu) menu = g_menu_new();
     g_menu_append(menu, "_New Notebook", "win.new");
@@ -601,8 +659,10 @@ static GtkWidget *header(IocWindow *self)
     g_menu_append(go, "_Running or Queued Cell", "win.go-running");
     g_menu_append(go, "Last _Failed Cell", "win.go-failed");
     g_menu_append_submenu(search, "_Navigate", G_MENU_MODEL(go));
+    g_menu_append(search, "Show Cell Numbers", "win.cell-numbers");
     g_menu_append(search, "Code _Line Numbers", "win.line-numbers");
     g_menu_append(search, "Reading _Mode", "win.reading");
+
     g_menu_append_section(menu, NULL, G_MENU_MODEL(search));
     ioc_assist_setup(self, menu);
 
@@ -613,6 +673,7 @@ static GtkWidget *header(IocWindow *self)
     GtkWidget *options = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(options), "open-menu-symbolic");
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(options), G_MENU_MODEL(menu));
+
     gtk_menu_button_set_primary(GTK_MENU_BUTTON(options), TRUE);
     gtk_widget_set_tooltip_text(options, "Main Menu (F10)");
     adw_header_bar_pack_end(bar, options);
@@ -893,13 +954,15 @@ static GtkWidget *notebook_area(IocWindow *self)
     adw_clamp_set_unit(ADW_CLAMP(clamp), ADW_LENGTH_UNIT_PX);
     adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 1160);
     adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 1000);
-    adw_clamp_set_child(ADW_CLAMP(clamp), ioc_quick_bar_wrap(self));
+    adw_clamp_set_child(ADW_CLAMP(clamp), column);
+    self->page = ioc_page_new(clamp);
     GtkWidget *viewport = gtk_viewport_new(NULL, NULL);
     gtk_scrollable_set_vscroll_policy(GTK_SCROLLABLE(viewport), GTK_SCROLL_NATURAL);
     gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(viewport), TRUE);
-    gtk_viewport_set_child(GTK_VIEWPORT(viewport), clamp);
+    gtk_viewport_set_child(GTK_VIEWPORT(viewport), ioc_quick_bar_wrap(self));
     self->scroll = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    /* A zoomed control can be wider than the window even after text wraps. */
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(self->scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(self->scroll), viewport);
     self->overlay = ADW_TOAST_OVERLAY(adw_toast_overlay_new());
     adw_toast_overlay_set_child(self->overlay, self->scroll);
@@ -952,10 +1015,13 @@ static void export_report(GSimpleAction *action, GVariant *parameter, gpointer d
         ioc_report_export(data, g_str_equal(name, "export-html"));
 }
 
-static void line_numbers(GSimpleAction *action, GVariant *state, gpointer data)
+static void numbers(GSimpleAction *action, GVariant *state, gpointer data)
 {
     g_simple_action_set_state(action, state);
-    ioc_editor_line_numbers(data, g_variant_get_boolean(state));
+    if (g_str_equal(g_action_get_name(G_ACTION(action)), "cell-numbers"))
+        ioc_editor_cell_numbers(data, g_variant_get_boolean(state));
+    else
+        ioc_editor_line_numbers(data, g_variant_get_boolean(state));
 }
 
 static void go_recent(GSimpleAction *action, GVariant *parameter, gpointer data)
@@ -1041,12 +1107,17 @@ static void ioc_window_init(IocWindow *self)
         { .name = "toggle-outputs", .activate = toggle_outputs },
         { .name = "go-cell", .activate = go_cell },
         { .name = "go-back", .activate = go_recent }, { .name = "go-edit", .activate = go_recent },
-        { .name = "line-numbers", .state = "false", .change_state = line_numbers },
+        { .name = "line-numbers", .state = "false", .change_state = numbers },
+        { .name = "cell-numbers", .state = "false", .change_state = numbers },
+        { .name = "zoom-in", .activate = zoom },
+        { .name = "zoom-out", .activate = zoom },
+        { .name = "zoom-reset", .activate = zoom },
         { .name = "export-report", .activate = export_report },
         { .name = "export-html", .activate = export_report },
         { .name = "export-html-no-code", .activate = export_report },
         { .name = "drafts", .state = "false", .change_state = ioc_recovery_toggle },
     };
+    self->zoom = 100;
     self->rows = g_ptr_array_new();
     self->selection = gtk_bitset_new_empty();
     g_action_map_add_action_entries(G_ACTION_MAP(self), actions, G_N_ELEMENTS(actions), self);

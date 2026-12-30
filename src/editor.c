@@ -101,6 +101,7 @@ struct IocScroll {
     gulong resize;
     ScrollMode mode;
     double offset, value;
+    double anchor_height;
 };
 
 static void cancel_scroll(IocWindow *self)
@@ -148,15 +149,22 @@ static gboolean finish_scroll(GtkWidget *scroll, GdkFrameClock *clock, gpointer 
     IocWindow *self = data;
     struct IocScroll *pending = self->scroll_target;
     gboolean caret = pending->mode == SCROLL_CARET;
-    if (++pending->frames < (caret ? 2u : 3u))
+    gboolean anchor = pending->mode == SCROLL_PAGE;
+    /* Follow each allocation during repeated zoom, not just the last one. */
+    gboolean settling = ++pending->frames < (caret ? 2u : 3u);
+    if (settling && !anchor)
         return G_SOURCE_CONTINUE;
-    self->scroll_tick = 0;
+    if (!settling)
+        self->scroll_tick = 0;
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
     double value = gtk_adjustment_get_value(adj);
+    /* Shrinking the page can clamp the adjustment. Other moves take priority. */
+    double expected = pending->value;
+    if (anchor)
+        expected = MIN(expected, gtk_adjustment_get_upper(adj) - gtk_adjustment_get_page_size(adj));
     graphene_rect_t bounds;
     if (!pending->target || !gtk_widget_get_mapped(pending->target) ||
-        (pending->mode != SCROLL_PAGE && !gtk_widget_is_focus(pending->target)) ||
-        (pending->mode != SCROLL_PAGE && value != pending->value) ||
+        (!anchor && !gtk_widget_is_focus(pending->target)) || value != expected ||
         !gtk_widget_compute_bounds(pending->target, scroll, &bounds)) {
         cancel_scroll(self);
         return G_SOURCE_REMOVE;
@@ -172,11 +180,16 @@ static gboolean finish_scroll(GtkWidget *scroll, GdkFrameClock *clock, gpointer 
         /* Keep the editor in place when a notice appears or disappears
          * above it. Move only as far as needed for a new insertion line. */
         double page = gtk_adjustment_get_page_size(adj);
-        double line = y + r.y;
-        gtk_adjustment_set_value(adj, CLAMP(y - pending->offset, line + r.height + 12 - page, line - 12));
-    } else if (pending->mode == SCROLL_PAGE) {
-        double offset = MAX(pending->offset, 1 - bounds.size.height);
-        gtk_adjustment_set_value(adj, y - offset);
+        double scale = self->zoom / 100.;
+        double line = y + r.y * scale;
+        gtk_adjustment_set_value(adj, CLAMP(y - pending->offset, line + r.height * scale + 12 - page, line - 12));
+    } else if (anchor) {
+        /* Keep a visible gap in viewport pixels, but preserve the fraction
+         * already read inside a tall card as it scales and wraps. */
+        double offset = pending->offset;
+        if (offset < 0)
+            offset *= bounds.size.height / pending->anchor_height;
+        gtk_adjustment_set_value(adj, y - MAX(offset, 1 - bounds.size.height));
     } else {
         double page = gtk_adjustment_get_page_size(adj);
         double height = MIN(bounds.size.height, page - 24);
@@ -184,6 +197,8 @@ static gboolean finish_scroll(GtkWidget *scroll, GdkFrameClock *clock, gpointer 
     }
     if (self->scroll_target == pending) {
         pending->value = gtk_adjustment_get_value(adj);
+        if (settling)
+            return G_SOURCE_CONTINUE;
         pending->offset = y - pending->value;
     }
     return G_SOURCE_REMOVE;
@@ -937,13 +952,44 @@ static void add_markdown(GtkWidget *card, IocCell *cell, gboolean inserted)
     markdown_mode(card, cell, !inserted);
 }
 
+static void number_cell(IocWindow *self, GtkWidget *card, guint index, int digits)
+{
+    GtkBox *row = GTK_BOX(gtk_widget_get_parent(card));
+    GtkWidget *label = gtk_widget_get_prev_sibling(card);
+    if (!self->cell_numbers || self->reading) {
+        if (label)
+            gtk_box_remove(row, label);
+        return;
+    }
+    if (!label) {
+        label = gtk_label_new(NULL);
+        /* The accessible name of the card already includes its position. */
+        g_object_set(label, "accessible-role", GTK_ACCESSIBLE_ROLE_PRESENTATION, NULL);
+        gtk_widget_add_css_class(label, "dim-label");
+        gtk_widget_add_css_class(label, "caption");
+        gtk_widget_add_css_class(label, "monospace");
+        gtk_widget_set_valign(label, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(label, 10);
+        gtk_label_set_xalign(GTK_LABEL(label), 1);
+        select_on_click(label, card);
+        gtk_box_prepend(row, label);
+    }
+    char text[16];
+    g_snprintf(text, sizeof text, "%u", index + 1);
+    gtk_label_set_width_chars(GTK_LABEL(label), digits);
+    gtk_label_set_text(GTK_LABEL(label), text);
+}
+
 static void name_cells(IocWindow *self, guint first, guint end)
 {
     guint total = ioc_notebook_count(self->book);
+    char text[16];
+    int digits = g_snprintf(text, sizeof text, "%u", total);
     for (guint i = first; i < end; i++) {
         GtkWidget *card = card_at(self, i);
         GtkWidget *input = ioc_editor_input(self, i);
         GtkWidget *preview = preview_for(card);
+        number_cell(self, card, i, digits);
         const char *kind = ioc_cell_kind(ioc_notebook_cell(self->book, i));
         const char *type = g_str_equal(kind, "code") ? "Code" : g_str_equal(kind, "markdown") ? "Markdown" :
                            g_str_equal(kind, "raw") ? "Raw" : "Unknown";
@@ -966,6 +1012,13 @@ static void name_cells(IocWindow *self, guint first, guint end)
                                            "Press Enter to view Markdown source", -1);
         }
     }
+}
+
+void ioc_editor_cell_numbers(IocWindow *self, gboolean enabled)
+{
+    ioc_editor_anchor_page(self);
+    self->cell_numbers = enabled;
+    name_cells(self, 0, self->rows->len);
 }
 
 /* Only presentation flags are saved. Keep the same editors, their undo
@@ -1014,21 +1067,35 @@ static void reading_row(IocWindow *self, guint index)
     }
 }
 
-void ioc_editor_reading(IocWindow *self, gboolean reading)
+void ioc_editor_anchor_page(IocWindow *self)
 {
-    ioc_assist_dismiss(self);
-    ioc_editor_cancel_jump(self);
-    /* The user may have scrolled well past the keyboard selection. Anchor
-     * the visible page, rather than jumping back to a distant editor. */
+    if (!self->rows || pending_jump(self))
+        return;
+    /* Don't replace an explicit reveal or sample a partially reflowed page. */
+    if (self->scroll_tick) {
+        if (self->scroll_target->mode == SCROLL_PAGE)
+            self->scroll_target->frames = 0;
+        return;
+    }
+    /* The user may have scrolled well past the keyboard selection. */
     for (guint i = 0; i < self->rows->len; i++) {
         GtkWidget *card = card_at(self, i);
         graphene_rect_t bounds;
         if (gtk_widget_get_mapped(card) && gtk_widget_compute_bounds(card, self->scroll, &bounds) &&
-            bounds.origin.y + bounds.size.height > 0 && bounds.origin.y < gtk_widget_get_height(self->scroll)) {
+            bounds.size.height > 0 && bounds.origin.y + bounds.size.height > 0 &&
+            bounds.origin.y < gtk_widget_get_height(self->scroll)) {
             defer_scroll(self, card, SCROLL_PAGE, bounds.origin.y);
+            self->scroll_target->anchor_height = bounds.size.height;
             break;
         }
     }
+}
+
+void ioc_editor_reading(IocWindow *self, gboolean reading)
+{
+    ioc_assist_dismiss(self);
+    ioc_editor_cancel_jump(self);
+    ioc_editor_anchor_page(self);
     GtkViewport *view = GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
     gtk_viewport_set_scroll_to_focus(view, FALSE);
     self->reading = reading;
@@ -1078,12 +1145,16 @@ static void build_row(IocWindow *self, guint index, gboolean inserted)
     GtkEventController *focus = gtk_event_controller_focus_new();
     g_signal_connect_object(focus, "enter", G_CALLBACK(focus_enter), card, 0);
     gtk_widget_add_controller(card, focus);
-    GtkWidget *previous = index ? card_at(self, index - 1) : NULL;
+    GtkWidget *previous = index ? gtk_widget_get_parent(card_at(self, index - 1)) : NULL;
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    gtk_widget_set_hexpand(card, TRUE);
+    gtk_box_append(GTK_BOX(row), card);
+    g_object_bind_property(card, "visible", row, "visible", G_BINDING_SYNC_CREATE);
     g_ptr_array_insert(self->rows, index, card);
     if (self->reading)
         reading_row(self, index);
     name_cells(self, index, index + 1);
-    gtk_box_insert_child_after(self->column, card, previous);
+    gtk_box_insert_child_after(self->column, row, previous);
     ioc_cell_menu_attach(self, card);
 }
 
@@ -1215,7 +1286,7 @@ void ioc_editor_reset(IocWindow *self, IocNotebook *book)
     gtk_window_set_focus(GTK_WINDOW(self), NULL);
     while (self->rows->len) {
         GtkWidget *card = g_ptr_array_steal_index(self->rows, self->rows->len - 1);
-        gtk_box_remove(self->column, card);
+        gtk_box_remove(self->column, gtk_widget_get_parent(card));
     }
     ioc_notebook_free(self->book);
     self->book = book;
@@ -1254,7 +1325,7 @@ void ioc_editor_splice(IocWindow *self, guint first, guint remove, guint insert,
             self->visited = NULL;
         g_queue_remove(&self->back, card);
         ioc_execution_forget(self, card);
-        gtk_box_remove(self->column, card);
+        gtk_box_remove(self->column, gtk_widget_get_parent(card));
     }
     for (guint i = 0; i < insert; i++)
         build_row(self, first + i, edit);
@@ -1270,7 +1341,8 @@ void ioc_editor_reorder(IocWindow *self, guint from, guint to)
     clear_selection(self);
     GtkWidget *card = g_ptr_array_steal_index(self->rows, from);
     g_ptr_array_insert(self->rows, to, card);
-    gtk_box_reorder_child_after(self->column, card, to ? card_at(self, to - 1) : NULL);
+    GtkWidget *previous = to ? gtk_widget_get_parent(card_at(self, to - 1)) : NULL;
+    gtk_box_reorder_child_after(self->column, gtk_widget_get_parent(card), previous);
     name_cells(self, MIN(from, to), MAX(from, to) + 1);
 }
 

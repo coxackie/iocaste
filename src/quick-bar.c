@@ -104,7 +104,8 @@ static gboolean position(GtkOverlay *overlay, GtkWidget *bar, GdkRectangle *rect
     rect->x = bounds.origin.x + 6;
     if (gtk_widget_get_direction(bar) != GTK_TEXT_DIR_RTL)
         rect->x += bounds.size.width - rect->width - 12;
-    rect->y = bounds.origin.y + bounds.size.height + (gtk_box_get_spacing(self->column) - rect->height) / 2;
+    double gap = gtk_box_get_spacing(self->column) * (self->zoom / 100.);
+    rect->y = bounds.origin.y + bounds.size.height + (gap - rect->height) / 2;
     return TRUE;
 }
 
@@ -120,10 +121,20 @@ static void motion(GtkEventControllerMotion *controller, double x, double y, Ioc
     /* The entire gap belongs to the cell above, including the short path
      * between its bottom edge and a button. */
     GtkWidget *column = GTK_WIDGET(self->column);
-    if (hit == column || hit == parent)
-        hit = gtk_widget_pick(parent, x, y - gtk_box_get_spacing(self->column), GTK_PICK_INSENSITIVE);
+    if (hit == column || hit == gtk_widget_get_parent(column)) {
+        double gap = gtk_box_get_spacing(self->column) * (self->zoom / 100.);
+        /* At low zoom a card can be shorter than the gap. */
+        graphene_rect_t r;
+        if (self->hover_card && gtk_widget_compute_bounds(self->hover_card, parent, &r) &&
+            x >= r.origin.x && x < r.origin.x + r.size.width &&
+            y >= r.origin.y + r.size.height && y < r.origin.y + r.size.height + gap)
+            return;
+        hit = gtk_widget_pick(parent, x, y - gap, GTK_PICK_INSENSITIVE);
+    }
     while (hit && gtk_widget_get_parent(hit) != column)
         hit = gtk_widget_get_parent(hit);
+    if (hit && hit != self->empty)
+        hit = gtk_widget_get_last_child(hit);
     if (hit == self->hover_card)
         return;
     ioc_quick_bar_clear(self);
@@ -137,8 +148,8 @@ static void motion(GtkEventControllerMotion *controller, double x, double y, Ioc
 
 void ioc_quick_bar_layout(IocWindow *self)
 {
-    /* Keep the gap after the last card scrollable, too. */
-    int gap = self->reading ? 12 : 30;
+    /* The floating bar stays at toolbar scale, even after the last card. */
+    int gap = self->reading ? 12 : (30 * 100 + self->zoom - 1) / self->zoom;
     gtk_box_set_spacing(self->column, gap);
     gtk_widget_set_margin_bottom(GTK_WIDGET(self->column), self->reading ? 12 : gap + 12);
 }
@@ -146,7 +157,7 @@ void ioc_quick_bar_layout(IocWindow *self)
 GtkWidget *ioc_quick_bar_wrap(IocWindow *self)
 {
     GtkWidget *overlay = gtk_overlay_new();
-    gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(self->column));
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), self->page);
     GtkWidget *bar = self->quick_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     gtk_widget_add_css_class(bar, "card");
     gtk_widget_add_css_class(bar, "cell-quick-bar");
