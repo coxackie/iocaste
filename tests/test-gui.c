@@ -1,4 +1,5 @@
 #include "window.h"
+#include "broadway.h"
 #include "guides.h"
 #include "viewer.h"
 #include "widgets.h"
@@ -516,12 +517,12 @@ static IocWindow *draft_window(IocDraftStore *store, const char *path)
 }
 
 /* Isolate long checkpoint waits and picker teardown from other windows' late
- * frame timings on viewerless Broadway without making GTK warnings nonfatal. */
+ * frame timings on viewerless Broadway. Keep child diagnostics visible. */
 static gboolean separate_display_client(void)
 {
     if (g_test_subprocess() || g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
         return FALSE;
-    g_test_trap_subprocess(NULL, 25 * G_TIME_SPAN_SECOND, 0);
+    g_test_trap_subprocess(NULL, 25 * G_TIME_SPAN_SECOND, G_TEST_SUBPROCESS_INHERIT_STDERR);
     g_test_trap_assert_passed();
     return TRUE;
 }
@@ -557,6 +558,222 @@ static void lost_original(void)
     g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
     g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
     g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void unverifiable_original(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-unverified-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autofree char *other = g_build_filename(dir, "other.ipynb", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    IocWindow *w = open_window(path);
+    g_assert_cmpint(g_chmod(path, 0400), ==, 0);
+    action(w, "win.save");
+    respond(w, "close");
+    WAIT_UNTIL(!dialog(w));
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+    g_assert_cmpint(g_rename(path, other), ==, 0);
+    for (guint i = 0; i < 2; i++) {
+        if (i) {
+            g_assert_cmpint(g_mkdir(path, 0700), ==, 0);
+            gtk_text_buffer_insert_at_cursor(buffer(w, 0), "pending", -1);
+        } else {
+            /* Even identical bytes through a link are unverified. */
+            g_assert_cmpint(symlink(other, path), ==, 0);
+        }
+        action(w, "win.save");
+        respond(w, "close");
+        WAIT_UNTIL(!dialog(w));
+        if (i)
+            gtk_text_buffer_undo(buffer(w, 0));
+        g_assert_false(ioc_notebook_is_dirty(w->book));
+        g_assert_true(ioc_window_needs_save(w));
+        g_assert_nonnull(strstr(adw_window_title_get_title(w->title), "Original not verified"));
+        action(w, "win.close");
+        g_assert_cmpstr(adw_alert_dialog_get_response_label(ADW_ALERT_DIALOG(dialog(w)), "save"), ==, "_Save As…");
+        respond(w, "cancel");
+        WAIT_UNTIL(!dialog(w));
+        if (i)
+            g_assert_cmpint(g_rmdir(path), ==, 0);
+        else
+            g_assert_cmpint(g_unlink(path), ==, 0);
+        g_assert_cmpint(g_rename(other, path), ==, 0);
+        action(w, "win.save");
+        WAIT_UNTIL(!w->busy);
+        g_assert_null(dialog(w));
+        g_assert_false(ioc_window_needs_save(w));
+        g_assert_cmpint(g_rename(path, other), ==, 0);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_unlink(other), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void read_only_conflict(gconstpointer data)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-undo-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autofree char *copy = g_build_filename(dir, "copy.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *w = draft_window(store, path);
+    g_autofree char *original = ioc_notebook_serialize(w->book, NULL);
+    gtk_text_buffer_insert_at_cursor(buffer(w, 0), "pending", -1);
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    GStatBuf before, after;
+    g_assert_cmpint(g_stat(record, &before), ==, 0);
+    g_assert_true(g_file_set_contents(path, "external", -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0400), ==, 0);
+    g_autofd int lock = -1;
+    if (data) {
+        lock = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        g_assert_cmpint(flock(lock, LOCK_EX), ==, 0);
+    }
+    action(w, "win.save");
+    respond(w, "close");
+    WAIT_UNTIL(!dialog(w));
+    if (data)
+        g_assert_cmpint(flock(lock, LOCK_UN), ==, 0);
+    gtk_text_buffer_undo(buffer(w, 0));
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    WAIT_UNTIL(ioc_recovery_can_reuse(w) || (g_stat(record, &after) == 0 && after.st_ino != before.st_ino));
+    g_assert_true(g_file_test(record, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(ioc_window_needs_save(w));
+    g_assert_cmpint(w->backing_conflict, ==, data ? IOC_BACKING_UNVERIFIED : IOC_BACKING_CHANGED);
+    action(w, "win.close");
+    g_assert_cmpstr(adw_alert_dialog_get_response_label(ADW_ALERT_DIALOG(dialog(w)), "save"), ==, "_Save As…");
+    respond(w, "cancel");
+    WAIT_UNTIL(!dialog(w));
+    g_autofree char *draft = NULL;
+    gsize length;
+    g_assert_true(g_file_get_contents(record, &draft, &length, NULL));
+    g_assert_cmpuint(length, >=, strlen(original));
+    g_assert_cmpstr(draft + length - strlen(original), ==, original);
+    ioc_window_save(w, copy);
+    WAIT_UNTIL(!w->busy && ioc_recovery_can_reuse(w));
+    g_assert_false(ioc_window_needs_save(w));
+    g_autofree char *saved = NULL, *outside = NULL;
+    g_assert_true(g_file_get_contents(copy, &saved, NULL, NULL));
+    g_assert_true(g_file_get_contents(path, &outside, NULL, NULL));
+    g_assert_cmpstr(saved, ==, original);
+    g_assert_cmpstr(outside, ==, "external");
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(copy), ==, 0);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static GtkWidget *widget_part(GtkWidget *root, GType type, const char *name);
+
+static void discard_retry(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-retry-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *w = draft_window(store, path);
+    gtk_text_buffer_insert_at_cursor(buffer(w, 0), "discard me", -1);
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    /* A temporary mode change fails retirement before unlink, even as root.
+     * Neither an explicit failure nor an automatic one may release the lease. */
+    g_autofree char *folder = g_path_get_dirname(record);
+    g_autofree char *id = g_path_get_basename(folder);
+    g_assert_cmpint(g_chmod(record, 0400), ==, 0);
+    action(w, "win.drafts");
+    WAIT_UNTIL(widget_part(GTK_WIDGET(w->overlay), GTK_TYPE_LABEL,
+                           "Could not remove the recovery draft. It may still be recoverable."));
+    g_assert_null(dialog(w));
+    g_assert_false(w->closing);
+    for (guint i = 0; i < 2; i++) {
+        g_autoptr(GError) error = NULL;
+        g_assert_null(ioc_draft_claim(store, id, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_BUSY);
+        g_assert_true(ioc_window_needs_save(w));
+        action(w, "win.close");
+        respond(w, "discard");
+        WAIT_UNTIL(dialog(w));
+        g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog(w))), ==, "Could Not Remove Recovery Draft");
+        if (!i) {
+            gtk_text_buffer_insert_at_cursor(buffer(w, 0), " late", -1);
+            respond(w, "leave");
+            WAIT_UNTIL(!dialog(w) && enabled(w, "close"));
+            g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 0))->str, ==, "discard me late");
+        }
+    }
+    g_assert_cmpint(g_chmod(record, 0600), ==, 0);
+    respond(w, "retry");
+    WAIT_UNTIL(!gtk_application_get_windows(app));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+    IocDraftScan summary;
+    g_autoptr(GPtrArray) offers = ioc_draft_scan_startup(store, &summary, NULL);
+    g_assert_nonnull(offers);
+    g_assert_cmpuint(offers->len, ==, 0);
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void leave_draft(void)
+{
+    if (separate_display_client())
+        return;
+    g_autofree char *dir = g_dir_make_tmp("iocaste-leave-XXXXXX", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    IocWindow *w = draft_window(store, path);
+    gtk_text_buffer_insert_at_cursor(buffer(w, 0), "saved", -1);
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    /* An unsafe stage prevents cleanup but leaves a recoverable publication. */
+    g_autofree char *folder = g_path_get_dirname(record);
+    g_autofree char *stage = g_build_filename(folder, ".stage", NULL);
+    g_assert_cmpint(symlink("record", stage), ==, 0);
+    action(w, "win.close");
+    respond(w, "save");
+    WAIT_UNTIL(!w->busy && dialog(w));
+    g_assert_false(ioc_window_needs_save(w));
+    g_autoptr(IocNotebook) saved = ioc_notebook_open(path, NULL);
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(saved, 0))->str, ==, "saved");
+    g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog(w))), ==, "Could Not Remove Recovery Draft");
+    adw_dialog_close(dialog(w));
+    WAIT_UNTIL(!dialog(w) && enabled(w, "close"));
+    action(w, "win.close");
+    WAIT_UNTIL(dialog(w));
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog(w));
+    g_assert_cmpstr(adw_alert_dialog_get_heading(alert), ==, "Could Not Remove Recovery Draft");
+    g_assert_true(adw_alert_dialog_has_response(alert, "leave"));
+    g_assert_cmpstr(adw_alert_dialog_get_default_response(alert), ==, "stay");
+    g_assert_cmpstr(adw_alert_dialog_get_close_response(alert), ==, "stay");
+    g_assert_nonnull(strstr(adw_alert_dialog_get_body(alert), "may still be recoverable"));
+    respond(w, "leave");
+    WAIT_UNTIL(!gtk_application_get_windows(app));
+    g_assert_true(g_file_test(stage, G_FILE_TEST_IS_SYMLINK));
+    g_assert_cmpint(g_unlink(stage), ==, 0);
+    IocDraftScan summary;
+    g_autoptr(GPtrArray) offers = ioc_draft_scan_startup(store, &summary, NULL);
+    g_assert_nonnull(offers);
+    g_assert_cmpuint(offers->len, ==, 1);
+    g_autoptr(IocDraftRecord) draft = ioc_draft_load(offers->pdata[0], NULL);
+    g_assert_nonnull(draft);
+    g_autofree char *json = ioc_notebook_serialize(saved, NULL);
+    g_assert_cmpstr(draft->json, ==, json);
+    g_assert_true(ioc_draft_discard(offers->pdata[0], NULL));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(root), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
@@ -640,6 +857,8 @@ static void competing_windows(void)
 {
     if (separate_display_client())
         return;
+    if (g_test_subprocess() && !g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        g_log_set_writer_func(broadway_log, NULL, NULL);
     g_autofree char *dir = g_dir_make_tmp("iocaste-windows-XXXXXX", NULL);
     g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
     g_autofree char *path = g_build_filename(dir, "original.ipynb", NULL);
@@ -728,8 +947,6 @@ static void recovery_checkpoint(void)
     g_assert_cmpint(g_rmdir(root), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
-
-static GtkWidget *widget_part(GtkWidget *root, GType type, const char *name);
 
 static void recovery_warning(void)
 {
@@ -6597,15 +6814,20 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/save-race", save_race);
     g_test_add_func("/gui/failed-save", failed_save);
     g_test_add_func("/gui/clean-save-conflict", clean_save_conflict);
-    g_test_add_func("/gui/lost-original", lost_original);
-    g_test_add_func("/gui/blocked-save", blocked_save);
-    g_test_add_func("/gui/competing-windows", competing_windows);
+    g_test_add_func("/gui/save/lost-original", lost_original);
+    g_test_add_func("/gui/save/unverifiable-original", unverifiable_original);
+    g_test_add_data_func("/gui/save/read-only-conflict", NULL, read_only_conflict);
+    g_test_add_data_func("/gui/save/refused-busy", GINT_TO_POINTER(1), read_only_conflict);
+    g_test_add_func("/gui/save/leave-draft", leave_draft);
+    g_test_add_func("/gui/save/discard-retry", discard_retry);
+    g_test_add_func("/gui/save/blocked-save", blocked_save);
+    g_test_add_func("/gui/save/competing-windows", competing_windows);
     g_test_add_func("/gui/delayed-edit", delayed_edit);
     g_test_add_func("/gui/delayed-open", delayed_open);
-    g_test_add_func("/gui/recovery-checkpoint", recovery_checkpoint);
-    g_test_add_func("/gui/recovery-copy", recovery_copy);
-    g_test_add_func("/gui/recovery-warning", recovery_warning);
-    g_test_add_func("/gui/recovery-quota", recovery_quota);
+    g_test_add_func("/gui/recovery/checkpoint", recovery_checkpoint);
+    g_test_add_func("/gui/recovery/copy", recovery_copy);
+    g_test_add_func("/gui/recovery/warning", recovery_warning);
+    g_test_add_func("/gui/recovery/quota", recovery_quota);
     g_test_add_func("/gui/failed-open", failed_open);
     g_test_add_func("/gui/cancel-picker", cancel_picker);
     g_test_add_func("/gui/read-only", read_only);

@@ -39,9 +39,10 @@ static GtkWidget *log_view(GtkWidget *old, const char *text)
     if (!GTK_IS_SCROLLED_WINDOW(scroll)) {
         scroll = gtk_scrolled_window_new();
         GtkWidget *view = gtk_text_view_new();
-        /* Keep the caret for keyboard selection, but let Tab leave the log. */
+        /* Word fallback repeatedly scans unbroken streams at the provisional
+         * one-pixel width. Use character wrapping as in the full reader. */
         g_object_set(view, "editable", FALSE, "accepts-tab", FALSE, "monospace", TRUE,
-                     "im-module", "gtk-im-context-none", "wrap-mode", GTK_WRAP_WORD_CHAR, NULL);
+                     "im-module", "gtk-im-context-none", "wrap-mode", GTK_WRAP_CHAR, NULL);
         gtk_accessible_update_property(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_PROPERTY_LABEL, "Scrollable text output",
                                        GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, TRUE, -1);
         gtk_text_buffer_set_enable_undo(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), FALSE);

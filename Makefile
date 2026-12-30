@@ -151,8 +151,11 @@ check-desktop-version: $(APP)
 check-cli-version check-desktop-version:
 	@actual=$$(GDK_BACKEND=none $< --version) && test "$$actual" = 'Iocaste $(VERSION)'
 
+# GLib -p selects direct children only. Give the timed storage groups their
+# own Broadway processes rather than sharing one deadline with editing tests.
 check-gui: $(BUILD)/test-control $(BUILD)/test-range-control $(GUI_TESTS) | check-desktop-version
-	set -e; for test in $^; do python3 tests/broadway.py "$$test"; done
+	set -e; for group in /gui /gui/save /gui/recovery; do python3 tests/broadway.py $(GUI_TEST) -p "$$group"; done
+	set -e; for test in $(filter-out $(GUI_TEST),$^); do python3 tests/broadway.py "$$test"; done
 	IOC_CELL_POINTER=1 python3 tests/broadway.py $(BUILD)/test-structure -p /structure/pointer
 
 check-live: $(LIVE_TESTS)

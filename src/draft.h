@@ -35,6 +35,9 @@ IocDraft *ioc_draft_create(IocDraftStore *store, GError **error);
 IocDraft *ioc_draft_claim(IocDraftStore *store, const char *id, GError **error);
 const char *ioc_draft_id(const IocDraft *draft);
 gboolean ioc_draft_discard(IocDraft *draft, GError **error);
+/* Worker only, after a failed discard. Keep the lease unless its publication
+ * is known to be gone or displaced. A retry must still revalidate the lease. */
+gboolean ioc_draft_record_pending(const IocDraft *draft);
 void ioc_draft_free(IocDraft *draft);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocDraft, ioc_draft_free)
 

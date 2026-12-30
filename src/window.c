@@ -4,6 +4,7 @@
 #include "quick-bar.h"
 #include "widgets.h"
 #include "recovery.h"
+#include "storage.h"
 #include "find.h"
 #include "outline.h"
 #include "interaction.h"
@@ -220,7 +221,8 @@ void ioc_window_update(IocWindow *self)
     const char *path = ioc_notebook_path(self->book);
     g_autofree char *base = path ? g_filename_display_basename(path) :
                             g_strdup(self->recovered ? "Recovered Notebook" : "Untitled Notebook");
-    const char *prefix = self->backing_conflict ? "• Original changed or missing — " : dirty ? "• " : "";
+    const char *prefix = self->backing_conflict == IOC_BACKING_UNVERIFIED ? "• Original not verified — " :
+                         self->backing_conflict ? "• Original changed or missing — " : dirty ? "• " : "";
     g_autofree char *title = g_strconcat(prefix, base, NULL);
     gtk_window_set_title(GTK_WINDOW(self), title);
     adw_window_title_set_title(self->title, title);
@@ -295,7 +297,9 @@ static void file_finished(GObject *source, GAsyncResult *result, gpointer data)
     g_autoptr(GError) error = NULL;
     if (job->save) {
         gboolean saved = g_task_propagate_boolean(task, &error);
-        gboolean conflict = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+        IocBacking conflict = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG) ? IOC_BACKING_CHANGED :
+                              g_error_matches(error, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED) ? IOC_BACKING_UNVERIFIED :
+                              IOC_BACKING_OK;
         if (saved || ioc_notebook_uncertain(job->save)) {
             if (ioc_notebook_rebase(self->book, job->save)) {
                 self->recovered = FALSE;
@@ -307,7 +311,7 @@ static void file_finished(GObject *source, GAsyncResult *result, gpointer data)
                                         "The saved copy no longer matches the open document. Use Save As.");
             }
         } else if (!job->path && conflict) {
-            self->backing_conflict = TRUE;
+            self->backing_conflict = conflict;
         }
         /* Rebase the exact published revision before replaying a pending paste. */
         ioc_editor_flush(self);
@@ -515,6 +519,7 @@ static gboolean request_close(GtkWindow *window)
     }
     self->close_revision = ioc_notebook_revision(self->book);
     const char *body = running(self) ? "Closing stops the kernel. Unfinished results and queued work will be lost." :
+                       self->backing_conflict == IOC_BACKING_UNVERIFIED ? "The original could not be verified. Discarding will lose this copy." :
                        self->backing_conflict ? "The original changed or is missing. Discarding will lose this copy." :
                        "Unsaved changes to this notebook will be lost.";
     const char *heading = self->backing_conflict ? "Save a Copy?" : dirty ? "Save Changes?" : "Stop Running Work?";

@@ -50,6 +50,7 @@ typedef struct {
 
 struct IocNotebook {
     char *path;
+    struct stat source;
     Backing *backing;
     Backing *origin;  /* Snapshots only: identity of the captured live baseline. */
     Backing *spacing; /* Extra array separators restored by undo after a save. */
@@ -296,9 +297,10 @@ static char *absolute_path(const char *path)
 IocNotebook *ioc_notebook_open(const char *path, GError **error)
 {
     g_autofree char *absolute = absolute_path(path);
-    char *data;
+    struct stat source;
     gsize length;
-    if (!g_file_get_contents(absolute, &data, &length, error))
+    char *data = ioc_read_notebook(absolute, &length, &source, error);
+    if (!data)
         return NULL;
     IocNotebook *book = load_owned(data, length, error);
     if (!book) {
@@ -306,12 +308,18 @@ IocNotebook *ioc_notebook_open(const char *path, GError **error)
         return NULL;
     }
     book->path = g_steal_pointer(&absolute);
+    book->source = source;
     return book;
 }
 
 const char *ioc_notebook_path(const IocNotebook *book)
 {
     return book->path;
+}
+
+gboolean ioc_notebook_is_source(const IocNotebook *book, const struct stat *file)
+{
+    return book->path && book->source.st_dev == file->st_dev && book->source.st_ino == file->st_ino;
 }
 
 static yyjson_val *metadata(const IocNotebook *book)
@@ -890,6 +898,7 @@ IocNotebook *ioc_notebook_snapshot(const IocNotebook *book)
 {
     IocNotebook *copy = g_new0(IocNotebook, 1);
     copy->path = g_strdup(book->path);
+    copy->source = book->source;
     copy->origin = g_atomic_rc_box_acquire(book->backing);
     copy->backing = g_atomic_rc_box_acquire(book->backing);
     if (book->spacing)
@@ -1666,6 +1675,7 @@ gboolean ioc_notebook_rebase(IocNotebook *live, IocNotebook *saved_snapshot)
         install(live, saved_snapshot->backing, saved_snapshot->revision);
     g_free(live->path);
     live->path = g_strdup(saved_snapshot->path);
+    live->source = saved_snapshot->source;
     live->uncertain = saved_snapshot->uncertain;
     return TRUE;
 }
@@ -1681,7 +1691,7 @@ static gboolean commit(IocNotebook *book, const char *path, gboolean replace, GE
     if (!candidate)
         return FALSE;
     IocWriteResult result = ioc_write_atomic(path, candidate->backing->bytes,
-                                             replace ? book->backing->bytes : NULL, error);
+                                             replace ? book->backing->bytes : NULL, &book->source, error);
     if (result == IOC_WRITE_FAILED)
         return FALSE;
     install(book, candidate->backing, book->revision);

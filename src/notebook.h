@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gio/gio.h>
+#include <sys/stat.h>
 #include <yyjson.h>
 
 typedef struct IocNotebook IocNotebook;
@@ -15,6 +16,8 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocNotebook, ioc_notebook_free)
 
 /* Borrowed strings. No path for untitled documents; no kernel is required. */
 const char *ioc_notebook_path(const IocNotebook *book);
+/* The last file opened or published, even if its path now points elsewhere. */
+gboolean ioc_notebook_is_source(const IocNotebook *book, const struct stat *file);
 const char *ioc_notebook_kernel(const IocNotebook *book);
 const char *ioc_notebook_language(const IocNotebook *book);
 /* Saved language_info strings are not hints for a newly selected kernel. */

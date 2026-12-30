@@ -657,6 +657,12 @@ static void publish(void)
             g_assert_cmpmem(g_bytes_get_data(saved, NULL), g_bytes_get_size(saved), expected, strlen(expected));
         }
         options.title = "Replacement";
+        /* Even an exact identity cannot authorize HTML replacement. */
+        struct stat existing;
+        if (formats[i] == IOC_REPORT_HTML) {
+            g_assert_cmpint(lstat(g_file_peek_path(file), &existing), ==, 0);
+            options.confirmed_pdf = &existing;
+        }
         g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
         g_assert_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS);
         g_clear_error(&error);
@@ -683,13 +689,17 @@ static void pdf_replacement(void)
     g_autoptr(GFile) file = g_file_new_for_path(path);
     g_autoptr(IocNotebook) book = report_snapshot();
     g_autoptr(GError) error = NULL;
-    IocReportOptions options = { .format = IOC_REPORT_PDF, .replace_pdf = TRUE };
+    IocReportOptions options = { .format = IOC_REPORT_PDF };
+    struct stat original, replaced;
+    g_assert_false(ioc_report_pdf_candidate(book, file, &original, &error));
+    g_assert_no_error(error);
     g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
     g_assert_no_error(error);
     g_autoptr(GBytes) first = g_file_load_bytes(file, NULL, NULL, NULL);
     check_pdf(first);
-    struct stat original, replaced;
-    g_assert_cmpint(lstat(path, &original), ==, 0);
+    g_assert_true(ioc_report_pdf_candidate(book, file, &original, &error));
+    g_assert_no_error(error);
+    options.confirmed_pdf = &original;
     options.title = "Revised edition";
     g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
     g_assert_no_error(error);
@@ -699,6 +709,11 @@ static void pdf_replacement(void)
     g_assert_cmpint(lstat(path, &replaced), ==, 0);
     g_assert_cmpuint(original.st_ino, !=, replaced.st_ino);
     g_assert_cmpuint(original.st_mode, ==, replaced.st_mode);
+    /* Reusing the old approval must not refresh it from the path. */
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_clear_error(&error);
+    options.confirmed_pdf = &replaced;
     g_assert_cmpint(ioc_write_bytes(path, first, &original, &error), ==, IOC_WRITE_FAILED);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
     g_clear_error(&error);
@@ -713,7 +728,14 @@ static void pdf_replacement(void)
     g_clear_error(&error);
     options.margin_mm = 20;
     g_assert_cmpint(g_rename(path, other), ==, 0);
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_clear_error(&error);
+    g_assert_false(g_file_query_exists(file, NULL));
     g_assert_cmpint(symlink(other, path), ==, 0);
+    g_assert_false(ioc_report_pdf_candidate(book, file, &original, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
     g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
     g_clear_error(&error);
@@ -721,6 +743,9 @@ static void pdf_replacement(void)
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rename(other, path), ==, 0);
     g_assert_cmpint(g_chmod(path, 0400), ==, 0);
+    g_assert_false(ioc_report_pdf_candidate(book, file, &original, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
     g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
     g_clear_error(&error);
@@ -732,8 +757,161 @@ static void pdf_replacement(void)
     g_assert_true(g_file_set_contents(path, json, -1, NULL));
     g_autoptr(IocNotebook) source = ioc_notebook_open(path, NULL);
     g_assert_nonnull(source);
+    g_assert_false(ioc_report_pdf_candidate(source, file, &original, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    g_assert_cmpint(lstat(path, &replaced), ==, 0);
     g_assert_cmpint(ioc_report_publish(source, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void pdf_source(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-source-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "notebook.pdf", NULL);
+    g_autofree char *alias = g_build_filename(dir, "open.ipynb", NULL);
+    g_autoptr(GFile) original = g_file_new_for_path(path);
+    g_autoptr(GFile) report = g_file_new_build_filename(dir, "report.pdf", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    g_autoptr(GBytes) before = g_file_load_bytes(original, NULL, NULL, NULL);
+    g_assert_cmpint(symlink(path, alias), ==, 0);
+    g_autoptr(IocNotebook) opened = ioc_notebook_open(alias, NULL);
+    g_assert_nonnull(opened);
+    g_autoptr(IocNotebook) copy = ioc_notebook_snapshot(opened);
+    g_assert_cmpstr(ioc_notebook_path(copy), ==, alias);
+    g_autoptr(GError) error = NULL;
+    struct stat candidate;
+    g_assert_false(ioc_report_pdf_candidate(copy, original, &candidate, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+
+    /* Removing the name we opened does not remove the underlying notebook. */
+    g_assert_cmpint(g_unlink(alias), ==, 0);
+    gboolean offered = ioc_report_pdf_candidate(copy, original, &candidate, &error);
+    g_autoptr(GError) publish_error = NULL;
+    struct stat selected;
+    g_assert_cmpint(lstat(path, &selected), ==, 0);
+    IocReportOptions options = { .format = IOC_REPORT_PDF, .confirmed_pdf = &selected };
+    IocWriteResult result = ioc_report_publish(copy, original, &options, NULL, &publish_error);
+    g_autoptr(GBytes) after = g_file_load_bytes(original, NULL, NULL, NULL);
+    g_test_message("Missing source alias: offered=%d, published=%d, original preserved=%d (%zu -> %zu bytes)",
+                   offered, result == IOC_WRITE_PUBLISHED, g_bytes_equal(before, after),
+                   g_bytes_get_size(before), g_bytes_get_size(after));
+    g_assert_true(g_bytes_equal(before, after));
+    g_assert_false(offered);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+    g_assert_cmpint(result, ==, IOC_WRITE_FAILED);
+    g_assert_error(publish_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+
+    options.confirmed_pdf = NULL;
+    g_assert_false(ioc_report_pdf_candidate(copy, report, &candidate, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(ioc_report_publish(copy, report, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
+    g_assert_no_error(error);
+    g_autoptr(GBytes) pdf = g_file_load_bytes(report, NULL, NULL, NULL);
+    check_pdf(pdf);
+    /* Approval for a distinct file does not outlive loss of the source. */
+    g_assert_cmpint(symlink(path, alias), ==, 0);
+    g_assert_true(ioc_report_pdf_candidate(copy, report, &candidate, &error));
+    g_assert_no_error(error);
+    options.confirmed_pdf = &candidate;
+    g_assert_cmpint(g_unlink(alias), ==, 0);
+    g_assert_cmpint(ioc_report_publish(copy, report, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+    g_assert_cmpint(g_mkdir(alias, 0700), ==, 0);
+    g_assert_false(ioc_report_pdf_candidate(copy, report, &selected, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_REGULAR_FILE);
+    g_clear_error(&error);
+    g_assert_cmpint(g_rmdir(alias), ==, 0);
+    g_assert_cmpint(symlink(g_file_peek_path(report), alias), ==, 0);
+    g_assert_cmpint(ioc_report_publish(copy, report, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    g_autoptr(GBytes) kept = g_file_load_bytes(report, NULL, NULL, NULL);
+    g_assert_true(g_bytes_equal(pdf, kept));
+    /* The alias now points elsewhere, but the file we read is still the notebook. */
+    g_assert_false(ioc_report_pdf_candidate(copy, original, &selected, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    g_assert_cmpint(lstat(path, &selected), ==, 0);
+    options.confirmed_pdf = &selected;
+    g_assert_cmpint(ioc_report_publish(copy, original, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+    options.confirmed_pdf = &candidate;
+    g_assert_cmpint(g_unlink(alias), ==, 0);
+    g_assert_cmpint(symlink(path, alias), ==, 0);
+    g_assert_true(ioc_report_pdf_candidate(copy, report, &candidate, &error));
+    g_assert_no_error(error);
+    options.title = "New edition";
+    g_assert_cmpint(ioc_report_publish(copy, report, &options, NULL, &error), ==, IOC_WRITE_PUBLISHED);
+    g_assert_no_error(error);
+    g_autoptr(GBytes) revised = g_file_load_bytes(report, NULL, NULL, NULL);
+    check_pdf(revised);
+    g_assert_false(g_bytes_equal(pdf, revised));
+    g_assert_true(g_file_delete(report, NULL, NULL));
+    g_assert_cmpint(g_unlink(alias), ==, 0);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void pdf_rebased_source(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-rebase-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "book.ipynb", NULL);
+    g_autoptr(GFile) moved = g_file_new_build_filename(dir, "old.pdf", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    for (guint step = 0; step < 2; step++) {
+        g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+        g_assert_true(step ? ioc_notebook_save(snapshot, NULL) : ioc_notebook_save_as(snapshot, path, NULL));
+        g_assert_true(ioc_notebook_rebase(book, snapshot));
+        g_assert_cmpint(g_rename(path, g_file_peek_path(moved)), ==, 0);
+        g_assert_true(g_file_set_contents(path, "different", -1, NULL));
+        g_autoptr(IocNotebook) export = ioc_notebook_snapshot(book);
+        g_autoptr(GError) error = NULL;
+        struct stat candidate;
+        g_assert_false(ioc_report_pdf_candidate(export, moved, &candidate, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_assert_cmpint(g_rename(g_file_peek_path(moved), path), ==, 0);
+        g_assert_nonnull(ioc_notebook_insert(book, 0, "code"));
+    }
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void pdf_race(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-race-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "report.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autoptr(IocNotebook) book = report_snapshot();
+    g_autoptr(GError) error = NULL;
+    IocReportOptions options = { .format = IOC_REPORT_PDF };
+    struct stat candidate, edited;
+    g_assert_false(ioc_report_pdf_candidate(book, file, &candidate, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_set_contents_full(path, "New arrival", -1, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS);
+    g_clear_error(&error);
+    g_assert_true(ioc_report_pdf_candidate(book, file, &candidate, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(candidate.st_size, ==, strlen("New arrival"));
+    options.confirmed_pdf = &candidate;
+    g_assert_true(g_file_set_contents_full(path, "Edited in place", -1, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
+    g_assert_cmpint(lstat(path, &edited), ==, 0);
+    g_assert_cmpuint(candidate.st_ino, ==, edited.st_ino);
+    g_assert_cmpint(ioc_report_publish(book, file, &options, NULL, &error), ==, IOC_WRITE_FAILED);
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+    g_clear_error(&error);
+    g_autofree char *bytes = NULL;
+    g_assert_true(g_file_get_contents(path, &bytes, NULL, NULL));
+    g_assert_cmpstr(bytes, ==, "Edited in place");
     g_assert_cmpint(g_remove(path), ==, 0);
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
@@ -813,6 +991,9 @@ int main(int argc, char **argv)
     g_test_add_func("/report/cancelled", cancelled);
     g_test_add_func("/report/publish", publish);
     g_test_add_func("/report/pdf-replacement", pdf_replacement);
+    g_test_add_func("/report/pdf-race", pdf_race);
+    g_test_add_func("/report/pdf-source", pdf_source);
+    g_test_add_func("/report/pdf-rebased-source", pdf_rebased_source);
     g_test_add_func("/report/publication", publication);
     return g_test_run();
 }

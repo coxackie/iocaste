@@ -1,4 +1,5 @@
 #include "notebook.h"
+#include "storage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1372,6 +1373,44 @@ static void conflict(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static void read_notebook(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-read-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "large.ipynb", NULL);
+    g_autofree char *text = g_strnfill(2 * 1024 * 1024, 'a');
+    g_autofree char *json = g_strdup_printf(V4("{" CODE ",\"opaque\":\"%s\"}"), text);
+    g_assert_true(g_file_set_contents(path, json, -1, NULL));
+    unchanged(path);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_autoptr(GError) error = NULL;
+    g_assert_null(ioc_notebook_open(path, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+    g_assert_null(ioc_notebook_open(dir, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_IS_DIRECTORY);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+
+    /* A pipe reports no size. Make the payload cross the first buffer. */
+    int ends[2];
+    g_assert_cmpint(pipe(ends), ==, 0);
+    pid_t child = fork();
+    g_assert_cmpint(child, >=, 0);
+    if (!child) {
+        close(ends[0]);
+        gsize length = strlen(json);
+        _exit(write(ends[1], json, length) == (ssize_t)length ? 0 : 1);
+    }
+    close(ends[1]);
+    g_autofree char *stream = g_strdup_printf("/proc/self/fd/%d", ends[0]);
+    g_autoptr(IocNotebook) book = open_book(stream);
+    close(ends[0]);
+    int status;
+    g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+    g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    g_autofree char *saved = ioc_notebook_serialize(book, NULL);
+    g_assert_cmpstr(saved, ==, json);
+}
+
 static void clean_save(void)
 {
     g_autofree char *dir = g_dir_make_tmp("iocaste-test-XXXXXX", NULL);
@@ -1418,6 +1457,44 @@ static void clean_save(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static void refused_original(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-original-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "book.ipynb", NULL);
+    g_autofree char *alias = g_build_filename(dir, "alias.ipynb", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    g_autofree char *original = read_file(path);
+    const char *external = V4("{" CODE "}");
+    for (guint dirty = 0; dirty < 2; dirty++) {
+        if (dirty)
+            g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), "pending", -1, NULL));
+        for (guint linked = 0; linked < 2; linked++) {
+            for (guint changed = 0; changed < 2; changed++) {
+                const char *bytes = changed ? external : original;
+                g_assert_true(g_file_set_contents(path, bytes, -1, NULL));
+                if (linked)
+                    g_assert_cmpint(link(path, alias), ==, 0);
+                else
+                    g_assert_cmpint(chmod(path, 0400), ==, 0);
+                g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+                g_autoptr(GError) error = NULL;
+                g_assert_false(ioc_notebook_save(snapshot, &error));
+                int code = changed ? G_IO_ERROR_WRONG_ETAG : G_IO_ERROR_PERMISSION_DENIED;
+                g_assert_error(error, G_IO_ERROR, code);
+                g_assert_false(ioc_notebook_rebase(book, snapshot));
+                g_assert_cmpint(ioc_notebook_is_dirty(book), ==, dirty);
+                g_autofree char *after = read_file(path);
+                g_assert_cmpstr(after, ==, bytes);
+                if (linked)
+                    g_assert_cmpint(g_unlink(alias), ==, 0);
+                g_assert_cmpint(g_unlink(path), ==, 0);
+            }
+        }
+    }
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void lock_contention(void)
 {
     if (!g_test_subprocess()) {
@@ -1444,6 +1521,13 @@ static void lock_contention(void)
         g_assert_false(ioc_notebook_rebase(book, snapshot));
         g_assert_cmpint(ioc_notebook_is_dirty(book), ==, dirty);
     }
+    /* Replacement was already refused before the secondary shared lock. */
+    g_assert_cmpint(flock(lock, LOCK_EX), ==, 0);
+    g_assert_cmpint(chmod(path, 0400), ==, 0);
+    g_autoptr(GError) error = NULL;
+    g_assert_false(ioc_notebook_save(book, &error));
+    g_assert_error(error, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED);
+    g_assert_nonnull(strstr(error->message, "busy"));
     g_assert_true(ioc_notebook_save_as(book, copy, NULL));
     g_assert_cmpint(flock(lock, LOCK_UN), ==, 0);
     g_autofree char *after = read_file(path);
@@ -1588,11 +1672,15 @@ static void protected_files(void)
 }
 
 /* Exercise the fallback even on filesystems that support anonymous staging. */
-static gboolean force_named;
+static gboolean force_named, fail_original_open;
 
 int openat(int dir, const char *name, int flags, ...)
 {
     gboolean anonymous = (flags & O_TMPFILE) == O_TMPFILE;
+    if (fail_original_open && g_str_equal(name, "unreadable.ipynb")) {
+        errno = EIO;
+        return -1;
+    }
     if (anonymous && force_named) {
         errno = EOPNOTSUPP;
         return -1;
@@ -1605,6 +1693,32 @@ int openat(int dir, const char *name, int flags, ...)
         va_end(args);
     }
     return syscall(SYS_openat, dir, name, flags, mode);
+}
+
+static void unverifiable_original(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-unreadable-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "unreadable.ipynb", NULL);
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    g_assert_true(ioc_notebook_save_as(book, path, NULL));
+    g_autofree char *original = read_file(path);
+    for (guint dirty = 0; dirty < 2; dirty++) {
+        if (dirty)
+            g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), "pending", -1, NULL));
+        g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+        g_autoptr(GError) error = NULL;
+        fail_original_open = TRUE;
+        g_assert_false(ioc_notebook_save(snapshot, &error));
+        fail_original_open = FALSE;
+        g_assert_error(error, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED);
+        g_assert_nonnull(strstr(error->message, "Save As"));
+        g_assert_false(ioc_notebook_rebase(book, snapshot));
+        g_autofree char *after = read_file(path);
+        g_assert_cmpstr(after, ==, original);
+    }
+    g_assert_true(ioc_notebook_save(book, NULL));
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
 /* Interpose only in this test executable. File and directory syncs bracket rename. */
@@ -2064,10 +2178,13 @@ int main(int argc, char **argv)
     g_test_add_func("/bytes/kernel", kernel_bytes);
     g_test_add_func("/bytes/kernel-saved-outputs", kernel_saved_outputs);
     g_test_add_func("/bytes/structure", structural_bytes);
+    g_test_add_func("/storage/read-notebook", read_notebook);
     g_test_add_func("/storage/repeated", repeated_saves);
     g_test_add_func("/storage/execution", execution_saves);
     g_test_add_func("/storage/conflict", conflict);
     g_test_add_func("/storage/clean-save", clean_save);
+    g_test_add_func("/storage/refused-original", refused_original);
+    g_test_add_func("/storage/unverifiable-original", unverifiable_original);
     g_test_add_func("/storage/lock-contention", lock_contention);
     g_test_add_data_func("/storage/group-writable", GINT_TO_POINTER(FALSE), shared_file);
     g_test_add_data_func("/storage/other-group", GINT_TO_POINTER(TRUE), shared_file);

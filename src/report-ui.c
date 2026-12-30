@@ -8,6 +8,7 @@ typedef struct {
     IocNotebook *snapshot;
     GFile *destination;
     IocReportOptions options;
+    struct stat candidate;
 } Export;
 
 typedef enum { WHOLE, SELECTED, SECTION } Scope;
@@ -84,8 +85,9 @@ static void capture(IocWindow *self, Request *r)
                 indices[i] = r->first + i;
         }
     }
+    /* Freeze the report at chooser acceptance. Keep the members to validate
+     * the scope again if the worker needs replacement confirmation. */
     r->job.snapshot = ioc_notebook_snapshot(self->book);
-    g_clear_pointer(&r->members, gtk_bitset_unref);
 }
 
 static void notify(IocWindow *self, const char *message)
@@ -95,17 +97,60 @@ static void notify(IocWindow *self, const char *message)
     adw_toast_overlay_add_toast(self->overlay, toast);
 }
 
+enum { EXPORTED, ASK_REPLACE };
+
 static void write_report(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
     (void)source;
     Export *job = data;
     GError *error = NULL;
-    IocWriteResult result = ioc_report_publish(job->snapshot, job->destination, &job->options, cancel, &error);
+    if (g_task_return_error_if_cancelled(task))
+        return;
+    /* GTK supplies a path, not the identity of an approved replacement. */
+    if (job->options.format == IOC_REPORT_PDF && !job->options.confirmed_pdf &&
+        ioc_report_pdf_candidate(job->snapshot, job->destination, &job->candidate, &error)) {
+        g_task_return_int(task, ASK_REPLACE);
+        return;
+    }
+    IocWriteResult result = error ? IOC_WRITE_FAILED :
+        ioc_report_publish(job->snapshot, job->destination, &job->options, cancel, &error);
     g_clear_pointer(&job->snapshot, ioc_notebook_free);
     if (result == IOC_WRITE_PUBLISHED)
-        g_task_return_boolean(task, TRUE);
+        g_task_return_int(task, EXPORTED);
     else
         g_task_return_error(task, error);
+}
+
+static void start_export(IocWindow *self, Request *r);
+
+static void replace_response(AdwAlertDialog *alert, const char *response, IocWindow *self)
+{
+    g_autoptr(Request) r = g_object_steal_data(G_OBJECT(alert), "report-request");
+    if (!r || !g_str_equal(response, "replace") || !gtk_window_get_application(GTK_WINDOW(self)) ||
+        !gtk_widget_get_visible(GTK_WIDGET(self)))
+        return;
+    if (!current(self, r) || self->picker || g_object_get_data(G_OBJECT(self), "ioc-report-export")) {
+        notify(self, "Notebook or selection changed. Export the report again.");
+        return;
+    }
+    r->job.options.confirmed_pdf = &r->job.candidate;
+    start_export(self, g_steal_pointer(&r));
+}
+
+static void confirm_replace(IocWindow *self, Request *r)
+{
+    g_autofree char *name = g_file_get_parse_name(r->job.destination);
+    g_autofree char *size = g_format_size(r->job.candidate.st_size);
+    g_autofree char *body = g_strdup_printf("The PDF report will replace “%s” (%s). This cannot be undone.", name, size);
+    AdwDialog *dialog = adw_alert_dialog_new("Replace Existing File?", body);
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
+    adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "replace", "_Replace", NULL);
+    adw_alert_dialog_set_close_response(alert, "cancel");
+    adw_alert_dialog_set_default_response(alert, "cancel");
+    adw_alert_dialog_set_response_appearance(alert, "replace", ADW_RESPONSE_DESTRUCTIVE);
+    g_object_set_data_full(G_OBJECT(dialog), "report-request", r, (GDestroyNotify)request_free);
+    g_signal_connect_object(alert, "response", G_CALLBACK(replace_response), self, 0);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
 }
 
 static void written(GObject *app, GAsyncResult *result, gpointer data)
@@ -113,30 +158,38 @@ static void written(GObject *app, GAsyncResult *result, gpointer data)
     g_autoptr(Request) r = data;
     g_autoptr(IocWindow) self = g_weak_ref_get(&r->window);
     g_autoptr(GError) error = NULL;
-    gboolean ok = g_task_propagate_boolean(G_TASK(result), &error);
+    int status = g_task_propagate_int(G_TASK(result), &error);
+    if (status == ASK_REPLACE)
+        g_cancellable_set_error_if_cancelled(g_task_get_cancellable(G_TASK(result)), &error);
     gboolean cancelled = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
     if (self) {
         AdwToast *progress = g_object_get_data(G_OBJECT(self), "ioc-report-export");
         if (progress)
             adw_toast_dismiss(progress);
         g_object_set_data(G_OBJECT(self), "ioc-report-export", NULL);
-        if (gtk_window_get_application(GTK_WINDOW(self)))
-            ioc_window_update(self);
     }
-    if (self && gtk_widget_get_visible(GTK_WIDGET(self))) {
-        if (ok)
+    if (self && gtk_window_get_application(GTK_WINDOW(self)) && gtk_widget_get_visible(GTK_WIDGET(self))) {
+        if (status == EXPORTED)
             notify(self, r->job.options.format == IOC_REPORT_PDF ? "PDF report exported" : "HTML report exported");
         else if (cancelled)
             notify(self, "Report export cancelled");
-        else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS))
+        else if (status == ASK_REPLACE) {
+            if (!current(self, r) || self->picker ||
+                adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)))
+                notify(self, "Notebook or selection changed. Export the report again.");
+            else
+                confirm_replace(self, g_steal_pointer(&r));
+        } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS))
             notify(self, "File already exists. Choose a new name for the report.");
         else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG))
             notify(self, "Report destination changed. Check the file before exporting again.");
         else
             notify(self, error->message);
-    } else if (!ok && !cancelled) {
+    } else if (error && !cancelled) {
         g_printerr("Report export: %s\n", error->message);
     }
+    if (self && gtk_window_get_application(GTK_WINDOW(self)))
+        ioc_window_update(self);
     g_application_release(G_APPLICATION(app));
 }
 
@@ -146,8 +199,7 @@ static void chosen(GObject *source, GAsyncResult *result, gpointer data)
     g_autoptr(IocWindow) self = g_weak_ref_get(&r->window);
     g_autoptr(GError) error = NULL;
     r->job.destination = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
-    GtkApplication *app = self ? gtk_window_get_application(GTK_WINDOW(self)) : NULL;
-    if (!app || !self->picker)
+    if (!self || !gtk_window_get_application(GTK_WINDOW(self)) || !self->picker)
         return;
     if (r->job.destination && self->structure_epoch == r->structure_epoch && !self->busy && !self->closing)
         ioc_editor_flush(self);
@@ -165,9 +217,13 @@ static void chosen(GObject *source, GAsyncResult *result, gpointer data)
         notify(self, "Notebook or selection changed. Export the report again.");
         return;
     }
-    /* The save chooser has already asked before accepting an existing PDF. */
-    r->job.options.replace_pdf = r->job.options.format == IOC_REPORT_PDF;
     capture(self, r);
+    start_export(self, g_steal_pointer(&r));
+}
+
+static void start_export(IocWindow *self, Request *r)
+{
+    GtkApplication *app = gtk_window_get_application(GTK_WINDOW(self));
     g_autoptr(GCancellable) cancel = g_cancellable_new();
     AdwToast *progress = adw_toast_new(r->job.options.format == IOC_REPORT_PDF ?
                                        "Exporting PDF report…" : "Exporting HTML report…");
@@ -178,11 +234,10 @@ static void chosen(GObject *source, GAsyncResult *result, gpointer data)
     g_object_set_data_full(G_OBJECT(self), "ioc-report-export", g_object_ref(progress), g_object_unref);
     adw_toast_overlay_add_toast(self->overlay, progress);
     g_application_hold(G_APPLICATION(app));
-    Export *job = &r->job;
-    g_autoptr(GTask) task = g_task_new(app, cancel, written, g_steal_pointer(&r));
+    g_autoptr(GTask) task = g_task_new(app, cancel, written, r);
     /* Only the publisher knows whether Cancel arrived before publication. */
     g_task_set_check_cancellable(task, FALSE);
-    g_task_set_task_data(task, job, NULL);
+    g_task_set_task_data(task, &r->job, NULL);
     ioc_window_update(self);
     g_task_run_in_thread(task, write_report);
 }

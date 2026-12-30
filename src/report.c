@@ -597,39 +597,76 @@ GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *o
     return g_string_free_to_bytes(g_steal_pointer(&html));
 }
 
+static const char *report_path(GFile *destination, const char *ext, GError **error)
+{
+    const char *path = g_file_is_native(destination) ? g_file_peek_path(destination) : NULL;
+    const char *suffix = path ? strrchr(path, '.') : NULL;
+    if (!suffix || g_ascii_strcasecmp(suffix, ext)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a local file ending in %s.", ext);
+        return NULL;
+    }
+    return path;
+}
+
+static gboolean check_source(const IocNotebook *snapshot, const struct stat *target, GError **error)
+{
+    const char *source = ioc_notebook_path(snapshot);
+    if (!source)
+        return TRUE;
+    /* Open follows symlinks. Losing the alias does not mean its target is safe to replace. */
+    struct stat book;
+    if (stat(source, &book) < 0) {
+        int code = errno;
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(code),
+                    "Cannot verify the notebook file: %s. Choose a new name for the report.", g_strerror(code));
+        return FALSE;
+    }
+    if (!S_ISREG(book.st_mode)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_REGULAR_FILE,
+                            "The notebook path no longer names a regular file. Choose a new name for the report.");
+        return FALSE;
+    }
+    if (ioc_notebook_is_source(snapshot, target) ||
+        (book.st_dev == target->st_dev && book.st_ino == target->st_ino)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a file other than the notebook.");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+gboolean ioc_report_pdf_candidate(const IocNotebook *snapshot, GFile *destination,
+                                  struct stat *candidate, GError **error)
+{
+    const char *path = report_path(destination, ".pdf", error);
+    if (!path)
+        return FALSE;
+    if (lstat(path, candidate) < 0) {
+        int code = errno;
+        if (code != ENOENT)
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(code), "Checking %s: %s", path, g_strerror(code));
+        return FALSE;
+    }
+    if (!S_ISREG(candidate->st_mode) || candidate->st_nlink != 1 || !(candidate->st_mode & 0222)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                    "Refusing to replace a link, non-regular or read-only file: %s", path);
+        return FALSE;
+    }
+    return check_source(snapshot, candidate, error);
+}
+
 IocWriteResult ioc_report_publish(const IocNotebook *snapshot, GFile *destination,
                                   const IocReportOptions *options, GCancellable *cancel, GError **error)
 {
-    g_autofree char *path = g_file_is_native(destination) ? g_file_get_path(destination) : NULL;
-    const char *suffix = path ? strrchr(path, '.') : NULL;
-    const char *ext = options && options->format == IOC_REPORT_PDF ? ".pdf" : ".html";
-    if (!suffix || g_ascii_strcasecmp(suffix, ext)) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a local file ending in %s.", ext);
+    gboolean pdf = options && options->format == IOC_REPORT_PDF;
+    const char *path = report_path(destination, pdf ? ".pdf" : ".html", error);
+    const struct stat *selected = pdf ? options->confirmed_pdf : NULL;
+    if (!path || g_cancellable_set_error_if_cancelled(cancel, error) ||
+        (selected && !check_source(snapshot, selected, error)))
         return IOC_WRITE_FAILED;
-    }
-    if (g_cancellable_set_error_if_cancelled(cancel, error))
-        return IOC_WRITE_FAILED;
-    /* Rendering can take seconds. Never turn a new file into a replacement
-     * or retry against a different entry that appeared during that time. */
-    struct stat target;
-    const struct stat *selected = NULL;
-    if (options && options->format == IOC_REPORT_PDF && options->replace_pdf) {
-        if (lstat(path, &target) == 0) {
-            const char *source = ioc_notebook_path(snapshot);
-            struct stat book;
-            if (source && stat(source, &book) == 0 && book.st_dev == target.st_dev && book.st_ino == target.st_ino) {
-                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a file other than the notebook.");
-                return IOC_WRITE_FAILED;
-            }
-            selected = &target;
-        } else if (errno != ENOENT) {
-            int code = errno;
-            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(code), "Checking %s: %s", path, g_strerror(code));
-            return IOC_WRITE_FAILED;
-        }
-    }
     g_autoptr(GBytes) bytes = ioc_report_render(snapshot, options, cancel, error);
-    if (!bytes || g_cancellable_set_error_if_cancelled(cancel, error))
+    /* The source path can also disappear or be redirected during rendering. */
+    if (!bytes || (selected && !check_source(snapshot, selected, error)) ||
+        g_cancellable_set_error_if_cancelled(cancel, error))
         return IOC_WRITE_FAILED;
     return ioc_write_bytes(path, bytes, selected, error);
 }

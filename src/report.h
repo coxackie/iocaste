@@ -19,13 +19,16 @@ typedef struct {
     IocPaper paper;
     gboolean landscape;
     guint margin_mm;  /* 10–35, or zero for the default (20). */
-    gboolean replace_pdf;  /* Only after acceptance by the save chooser. */
+    const struct stat *confirmed_pdf;  /* Borrowed, explicitly approved identity; NULL creates only. */
 } IocReportOptions;
 
 /* Synchronous and offline. Returned document bytes belong to the caller.
  * Cancellation stops generation, not a publication already in progress. */
 GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *options,
                           GCancellable *cancel, GError **error);
+/* TRUE needs confirmation. FALSE without an error means create-only. */
+gboolean ioc_report_pdf_candidate(const IocNotebook *snapshot, GFile *destination,
+                                  struct stat *candidate, GError **error);
 IocWriteResult ioc_report_publish(const IocNotebook *snapshot, GFile *destination,
                                   const IocReportOptions *options, GCancellable *cancel, GError **error);
 

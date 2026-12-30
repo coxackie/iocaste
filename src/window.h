@@ -18,6 +18,7 @@ typedef struct IocFind IocFind;
 typedef struct IocStructure IocStructure;
 typedef enum { IOC_OFF, IOC_STARTING, IOC_IDLE, IOC_BUSY, IOC_INTERRUPTING, IOC_STOPPING, IOC_SYNC } IocPhase;
 typedef enum { IOC_NO_CLOSE, IOC_CLOSE_CLEAN, IOC_CLOSE_DISCARD, IOC_CLOSE_SAVE } IocClose;
+typedef enum { IOC_BACKING_OK, IOC_BACKING_CHANGED, IOC_BACKING_UNVERIFIED } IocBacking;
 
 /* Internal to the desktop. The column owns the cards; rows indexes the
  * constructed prefix of book, including while more cards are being added. */
@@ -61,7 +62,7 @@ struct _IocWindow {
     IocClose closing;
     guint64 close_revision;
     gboolean recovered;
-    gboolean backing_conflict; /* The original changed or disappeared, even if edits are undone. */
+    IocBacking backing_conflict; /* Survives Undo until a successful verification or save. */
     IocRecovery *recovery;
     IocExecution *execution;
     IocWidgets *widgets;

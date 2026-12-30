@@ -260,6 +260,7 @@ static void stale_lease(void)
     g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
     g_assert_false(ioc_draft_write(draft, newer, strlen(newer), 2, NULL, NULL, NULL));
     g_assert_false(ioc_draft_discard(draft, NULL));
+    g_assert_false(ioc_draft_record_pending(draft));
     g_clear_pointer(&draft, ioc_draft_free);
     g_autoptr(GPtrArray) found = scan(store, 1, 0);
     check(g_ptr_array_index(found, 0), json, 1, NULL);
@@ -318,17 +319,45 @@ static void competing_claims(void)
 }
 
 /* Cut a real checkpoint on either side of rename, only in a forked writer. */
-static enum { NORMAL, BEFORE_RENAME, AFTER_RENAME } cut;
+static enum { NORMAL, BEFORE_RENAME, AFTER_RENAME, FAIL_RETIRE_SYNC } cut;
 
 int fsync(int fd)
 {
     if (cut != NORMAL) {
         struct stat st;
         g_assert_cmpint(fstat(fd, &st), ==, 0);
+        if (cut == FAIL_RETIRE_SYNC && S_ISDIR(st.st_mode)) {
+            errno = EIO;
+            return -1;
+        }
         if (cut == (S_ISDIR(st.st_mode) ? AFTER_RENAME : BEFORE_RENAME))
             raise(SIGKILL);
     }
     return syscall(SYS_fsync, fd);
+}
+
+static void discard_failure(void)
+{
+    const char *runtime = test_runtime();
+    g_autoptr(IocDraftStore) store = open_store(runtime);
+    g_autoptr(IocDraft) draft = create(store);
+    g_autofree char *dir = directory(runtime, draft);
+    g_autofree char *path = g_build_filename(dir, "record", NULL);
+    save(draft, json, 1, NULL);
+    g_assert_cmpint(chmod(path, 0400), ==, 0);
+    g_assert_false(ioc_draft_discard(draft, NULL));
+    g_assert_true(ioc_draft_record_pending(draft));
+    g_assert_cmpint(chmod(path, 0600), ==, 0);
+    check(draft, json, 1, NULL);
+    cut = FAIL_RETIRE_SYNC;
+    g_autoptr(GError) error = NULL;
+    g_assert_false(ioc_draft_discard(draft, &error));
+    cut = NORMAL;
+    int code = g_io_error_from_errno(EIO);
+    g_assert_error(error, G_IO_ERROR, code);
+    g_assert_false(ioc_draft_record_pending(draft));
+    g_assert_false(g_file_test(dir, G_FILE_TEST_EXISTS));
+    g_ptr_array_unref(startup(store, 0, 0, 0, 0));
 }
 
 static void interrupt_write(IocDraftStore *store, const char *id, gboolean published)
@@ -594,6 +623,7 @@ static void untrusted_entries(void)
     g_assert_cmpint(rename(dir, other), ==, 0);
     g_assert_cmpint(symlink(other, dir), ==, 0);
     g_assert_false(ioc_draft_discard(draft, NULL));
+    g_assert_false(ioc_draft_record_pending(draft));
     g_ptr_array_unref(scan(store, 0, 1));
     g_assert_cmpint(unlink(dir), ==, 0);
     g_assert_cmpint(rename(other, dir), ==, 0);
@@ -722,6 +752,7 @@ int main(int argc, char **argv)
     g_test_add_func("/draft/lifecycle", lifecycle);
     g_test_add_func("/draft/replacement", replacement);
     g_test_add_func("/draft/stale-lease", stale_lease);
+    g_test_add_func("/draft/discard-failure", discard_failure);
     g_test_add_func("/draft/competing-claims", competing_claims);
     g_test_add_func("/draft/interrupted", interrupted_checkpoint);
     g_test_add_func("/draft/interrupted-first-writes", interrupted_first_writes);

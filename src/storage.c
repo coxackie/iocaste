@@ -10,12 +10,57 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+G_DEFINE_QUARK(ioc-storage-error, ioc_storage_error)
+
 static gboolean io_error(GError **error, const char *operation, const char *path)
 {
     int code = errno;
     g_set_error(error, G_IO_ERROR, g_io_error_from_errno(code), "%s %s: %s",
                 operation, path, g_strerror(code));
     return FALSE;
+}
+
+/* The file named by path can change before the first export. Take the
+ * identity from the same descriptor that supplies the notebook bytes. */
+char *ioc_read_notebook(const char *path, gsize *length, struct stat *source, GError **error)
+{
+    g_autofd int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, source) < 0) {
+        io_error(error, "Opening", path);
+        return NULL;
+    }
+    /* Read regular files directly into their final buffer. Only streams and
+     * virtual files with no reported size need a growable buffer. */
+    gboolean sized = S_ISREG(source->st_mode) && source->st_size > 0;
+    gsize used = 0, capacity = 0;
+    g_autofree char *data = NULL;
+    for (;;) {
+        if (used == capacity) {
+            guint64 wanted = sized ? (guint64)source->st_size : MAX(32768, 2 * (guint64)capacity);
+            char *next = wanted <= G_MAXSSIZE ? g_try_realloc(data, wanted + 1) : NULL;
+            if (!next) {
+                g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "Not enough memory to open %s", path);
+                return NULL;
+            }
+            data = next;
+            capacity = wanted;
+        }
+        ssize_t n = read(fd, data + used, capacity - used);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            io_error(error, "Reading", path);
+            return NULL;
+        }
+        if (!n)
+            break;
+        used += n;
+        if (sized && used == capacity)
+            break;
+    }
+    *length = used;
+    data[used] = '\0';
+    return g_steal_pointer(&data);
 }
 
 static gboolean changed(const char *path, GError **error)
@@ -61,17 +106,25 @@ static gboolean same_file(const struct stat *a, const struct stat *b)
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+static gboolean replaceable(const struct stat *info, const char *path, GError **error)
+{
+    if (S_ISREG(info->st_mode) && info->st_nlink == 1 && (info->st_mode & 0222))
+        return TRUE;
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                "Refusing to replace a link, non-regular or read-only file: %s", path);
+    return FALSE;
+}
+
 static gboolean open_original(int dir, const char *name, const char *path, int access,
                               int *fd, struct stat *original, GError **error)
 {
     struct stat info;
     if (fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) < 0)
         return errno == ENOENT ? changed(path, error) : io_error(error, "Checking", path);
-    if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || !(info.st_mode & 0222)) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
-                    "Refusing to replace a link, non-regular or read-only file: %s", path);
+    /* Read-only verification can compare regular files even when replacement
+     * is forbidden. Never open a symlink, FIFO or device to do so. */
+    if ((access != O_RDONLY || !S_ISREG(info.st_mode)) && !replaceable(&info, path, error))
         return FALSE;
-    }
     *fd = openat(dir, name, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (*fd < 0)
         return errno == ENOENT ? changed(path, error) : io_error(error, "Opening", path);
@@ -205,7 +258,7 @@ static gboolean check_destination(int dir, const char *parent, const char *name,
     return TRUE;
 }
 
-gboolean ioc_verify_original(const char *path, const char *expected, GError **error)
+static gboolean verify_backing(const char *path, const char *expected, struct stat *before, GError **error)
 {
     g_autofree char *parent = g_path_get_dirname(path);
     g_autofree char *name = g_path_get_basename(path);
@@ -215,10 +268,24 @@ gboolean ioc_verify_original(const char *path, const char *expected, GError **er
     if (!lock_directory(dir, LOCK_SH, parent, error))
         return FALSE;
     g_autofd int fd = -1;
-    struct stat before;
-    return open_original(dir, name, path, O_RDONLY, &fd, &before, error) &&
+    return open_original(dir, name, path, O_RDONLY, &fd, before, error) &&
            check_original(fd, path, expected, error) &&
-           check_destination(dir, parent, name, path, &before, error);
+           check_destination(dir, parent, name, path, before, error);
+}
+
+gboolean ioc_verify_original(const char *path, const char *expected, GError **error)
+{
+    struct stat before;
+    g_autoptr(GError) cause = NULL;
+    if (verify_backing(path, expected, &before, &cause))
+        return replaceable(&before, path, error);
+    if (g_error_matches(cause, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG) ||
+        g_error_matches(cause, G_IO_ERROR, G_IO_ERROR_BUSY))
+        g_propagate_error(error, g_steal_pointer(&cause));
+    else
+        g_set_error(error, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED,
+                    "Could not verify the original. %s. Use Save As to keep your copy.", cause->message);
+    return FALSE;
 }
 
 static gboolean publish(int dir, const char *parent, const char *tmp, const struct stat *staged,
@@ -237,7 +304,8 @@ static gboolean publish(int dir, const char *parent, const char *tmp, const stru
 }
 
 static IocWriteResult write_atomic(const char *path, const char *data, gsize length,
-                                   const char *baseline, const struct stat *selected, GError **error)
+                                   const char *baseline, gboolean *verified, const struct stat *selected,
+                                   struct stat *published, GError **error)
 {
     gboolean replace = baseline || selected;
     g_autofree char *parent = g_path_get_dirname(path);
@@ -282,6 +350,8 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
         ok = lock_directory(dir, LOCK_EX, parent, error) &&
              (!baseline || check_original(original, path, baseline, error)) &&
              check_destination(dir, parent, name, path, &before, error);
+    if (ok && baseline)
+        *verified = TRUE;
     if (ok)
         ok = finish_stage(fd, named, replace ? &before : NULL, path, error);
     /* The destination could have moved during the mode sync. Check again
@@ -308,6 +378,8 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
             unlinkat(dir, tmp, 0);
         return IOC_WRITE_FAILED;
     }
+    if (published)
+        *published = staged;
     if (replace)
         flock(dir, LOCK_UN);
     if (fsync(dir) < 0) {
@@ -327,12 +399,33 @@ static IocWriteResult write_atomic(const char *path, const char *data, gsize len
 }
 
 IocWriteResult ioc_write_atomic(const char *path, const char *json, const char *expected,
-                                GError **error)
+                                struct stat *published, GError **error)
 {
-    return write_atomic(path, json, strlen(json), expected, NULL, error);
+    gboolean verified = FALSE;
+    IocWriteResult result = write_atomic(path, json, strlen(json), expected, &verified, NULL, published, error);
+    /* A refused write can fail before the baseline comparison. Check the
+     * original independently, never retry publication or a busy lock. */
+    if (result == IOC_WRITE_FAILED && expected && !verified && error &&
+        !g_error_matches(*error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG) &&
+        !g_error_matches(*error, G_IO_ERROR, G_IO_ERROR_BUSY)) {
+        g_autoptr(GError) check = NULL;
+        ioc_verify_original(path, expected, &check);
+        if (g_error_matches(check, G_IO_ERROR, G_IO_ERROR_BUSY)) {
+            /* Unlike a busy Save, the refusal already prevented comparison. */
+            g_clear_error(error);
+            g_set_error(error, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED,
+                        "Could not verify the original. %s", check->message);
+        } else if (g_error_matches(check, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG) ||
+                   g_error_matches(check, IOC_STORAGE_ERROR, IOC_STORAGE_UNVERIFIED)) {
+            g_clear_error(error);
+            g_propagate_error(error, g_steal_pointer(&check));
+        }
+    }
+    return result;
 }
 
 IocWriteResult ioc_write_bytes(const char *path, GBytes *bytes, const struct stat *selected, GError **error)
 {
-    return write_atomic(path, g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), NULL, selected, error);
+    return write_atomic(path, g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes),
+                        NULL, NULL, selected, NULL, error);
 }

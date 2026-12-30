@@ -414,6 +414,21 @@ gboolean ioc_draft_discard(IocDraft *draft, GError **error)
     return fsync(draft->store->root) == 0 || io_error(error, "Syncing draft storage");
 }
 
+/* An inconclusive check keeps the pin, never authorizes a deletion. */
+static gboolean still_named(int dir, const char *name, int fd)
+{
+    struct stat pinned, named;
+    return fstat(fd, &pinned) < 0 || !lookup(dir, name, &named, NULL) || same(&pinned, &named);
+}
+
+gboolean ioc_draft_record_pending(const IocDraft *draft)
+{
+    /* Unlink closes the pin before directory removal and sync. A failure in
+     * either of those later steps must not resurrect a retired publication. */
+    return draft->record >= 0 && still_named(draft->store->runtime, ROOT, draft->store->root) &&
+           still_named(draft->store->root, draft->id, draft->fd) && still_named(draft->fd, RECORD, draft->record);
+}
+
 /* A replacement occupies one slot but both files count against the byte cap.
  * Invalid regular records and orphan stages still cost space. */
 static gboolean fits(int root, const char *id, gsize size, GError **error)

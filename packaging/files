@@ -111,6 +111,7 @@ src/window.c
 src/window.h
 tests/animation-probe.c
 tests/benchmark.py
+tests/broadway.h
 tests/broadway.py
 tests/control-pointer.py
 tests/ersa-edit.rs

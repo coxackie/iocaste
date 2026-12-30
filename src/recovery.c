@@ -17,7 +17,7 @@ struct IocRecovery {
     gint64 deadline, retry;
     guint64 observed, covered;
     guint64 recorded; /* Reopening a draft starts a new local revision counter. */
-    gboolean enabled, active, draining, published;
+    gboolean enabled, active, draining, published, retirement_failed;
 };
 
 typedef struct {
@@ -81,6 +81,8 @@ static void checkpoint_worker(GTask *task, gpointer source, gpointer data, GCanc
     g_mutex_lock(&writer);
     gboolean ok = job->snapshot ? publish(job, &error) : ioc_draft_discard(job->lease, &error);
     g_mutex_unlock(&writer);
+    if (!ok && !job->snapshot && !ioc_draft_record_pending(job->lease))
+        g_clear_pointer(&job->lease, ioc_draft_free);
     if (ok)
         g_task_return_boolean(task, TRUE);
     else
@@ -103,6 +105,58 @@ static void checkpoint_failed(IocWindow *self, const char *reason)
         adw_banner_set_title(r->warning, message);
     }
     adw_banner_set_revealed(r->warning, TRUE);
+}
+
+static gboolean close_approved(IocWindow *self)
+{
+    ioc_editor_flush(self);
+    return self->phase == IOC_OFF && self->close_revision == ioc_notebook_revision(self->book) &&
+           (self->closing == IOC_CLOSE_DISCARD ||
+            (self->closing == IOC_CLOSE_CLEAN && !ioc_window_needs_save(self)));
+}
+
+static void removal_response(AdwAlertDialog *dialog, const char *response, IocWindow *self)
+{
+    (void)dialog;
+    gboolean leave = g_str_equal(response, "leave");
+    /* A pending paste can land while either the worker or dialog is active. */
+    if ((leave || g_str_equal(response, "retry")) && close_approved(self)) {
+        if (leave)
+            g_clear_pointer(&self->recovery->lease, ioc_draft_free); /* Unlock, never unlink. */
+        ioc_window_finish_close(self);
+        return;
+    }
+    self->closing = IOC_NO_CLOSE;
+    ioc_window_update(self);
+}
+
+static void removal_failed(IocWindow *self, const char *reason)
+{
+    IocRecovery *r = self->recovery;
+    gboolean closing = r->draining;
+    r->draining = FALSE;
+    if (!closing || !close_approved(self)) {
+        if (closing)
+            self->closing = IOC_NO_CLOSE;
+        notify(self, "Could not remove the recovery draft. It may still be recoverable.");
+        return;
+    }
+    if (!r->lease) {
+        self->closing = IOC_NO_CLOSE;
+        ioc_window_error(self, "Could Not Remove Recovery Draft", reason);
+        return;
+    }
+    g_autofree char *body = g_strdup_printf("%s\n\nIf you close now, the draft may still be recoverable. "
+                                           "It may not include your latest changes.", reason);
+    AdwDialog *dialog = adw_alert_dialog_new("Could Not Remove Recovery Draft", body);
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
+    adw_alert_dialog_add_responses(alert, "stay", "_Keep Open", "retry", "_Retry",
+                                   "leave", "Close and _Leave Draft", NULL);
+    adw_alert_dialog_set_default_response(alert, "stay");
+    adw_alert_dialog_set_close_response(alert, "stay");
+    adw_alert_dialog_set_response_appearance(alert, "leave", ADW_RESPONSE_DESTRUCTIVE);
+    g_signal_connect_object(dialog, "response", G_CALLBACK(removal_response), self, 0);
+    adw_dialog_present(dialog, GTK_WIDGET(self));
 }
 
 static void checkpoint_done(GObject *source, GAsyncResult *result, gpointer data)
@@ -131,13 +185,13 @@ static void checkpoint_done(GObject *source, GAsyncResult *result, gpointer data
             checkpoint_failed(self, "Could not write a recovery draft.");
         }
     } else {
-        r->published = FALSE;
         if (!ok) {
-            /* A failed directory sync may mean the lease is already retired. */
-            r->draining = FALSE;
-            self->closing = IOC_NO_CLOSE;
-            ioc_window_error(self, "Could Not Remove Recovery Draft", error->message);
+            r->lease = g_steal_pointer(&job->lease);
+            r->retirement_failed = r->lease != NULL;
+            removal_failed(self, error->message);
         }
+        if (!r->lease)
+            r->published = FALSE;
     }
     if (r->draining) {
         r->draining = FALSE;
@@ -217,10 +271,13 @@ void ioc_recovery_update(IocWindow *self, gboolean dirty)
             adw_banner_set_revealed(r->warning, FALSE);
         g_clear_handle_id(&r->timer, g_source_remove);
         r->deadline = r->retry = 0;
-        if (r->lease)
+        /* Do not spin on failed cleanup with drafts off or the document clean.
+         * Explicit close still drains the lease; new edits resume checkpointing. */
+        if (r->lease && !r->retirement_failed)
             start_job(self, NULL);
         return;
     }
+    r->retirement_failed = FALSE;
     guint64 revision = ioc_notebook_revision(self->book);
     if ((r->published && r->covered == revision) || (r->timer && r->observed == revision))
         return;

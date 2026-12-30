@@ -2,6 +2,7 @@
 #include "image.h"
 #include "results.h"
 
+#include <dlfcn.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -198,6 +199,8 @@ static void committed_error(void)
     g_assert_true(ioc_output_push(out, "stream", stream, NULL));
     ioc_results_show(card, NULL, out);
     GtkWidget *log = gtk_widget_get_first_child(box(w));
+    GtkWidget *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(log));
+    g_assert_cmpint(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(view)), ==, GTK_WRAP_CHAR);
     g_assert_true(ioc_output_push(out, "error", "{\"ename\":\"FitFailed\",\"evalue\":\"bad\",\"traceback\":[\"at fit\"]}", NULL));
     ioc_results_show(card, NULL, out);
     g_assert_null(find(box(w), GTK_TYPE_BUTTON, "View Error"));
@@ -1284,12 +1287,13 @@ static char *finish_report(IocWindow *w, const char *dir, const char *name, gsiz
 
 /* PDF 1.7 can compress the page dictionary. Observe the actual surface
  * dimensions instead of searching for a textual MediaBox in binary data. */
-static gint letter_landscape;
+static gint letter_landscape, pdf_renders;
 static char *change_during_pdf;
 extern cairo_surface_t *__real_cairo_pdf_surface_create_for_stream(cairo_write_func_t, void *, double, double);
 
 cairo_surface_t *__wrap_cairo_pdf_surface_create_for_stream(cairo_write_func_t write, void *data, double w, double h)
 {
+    g_atomic_int_inc(&pdf_renders);
     g_atomic_int_set(&letter_landscape, w == 792 && h == 612);
     /* Simulate another writer after destination inspection but before publication. */
     char *path = g_atomic_pointer_exchange(&change_during_pdf, NULL);
@@ -1356,6 +1360,202 @@ static void report_scopes(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+/* Broadway cannot reliably accept GTK's native chooser. Substitute just
+ * the async path reply for these tests; all other pickers still use GTK. */
+static GFile *report_choice;
+
+void gtk_file_dialog_save(GtkFileDialog *dialog, GtkWindow *parent, GCancellable *cancel,
+                          GAsyncReadyCallback callback, gpointer data)
+{
+    if (!report_choice) {
+        G_GNUC_EXTENSION typeof(&gtk_file_dialog_save) save = dlsym(RTLD_NEXT, "gtk_file_dialog_save");
+        g_assert_nonnull(save);
+        save(dialog, parent, cancel, callback, data);
+        return;
+    }
+    g_assert_true(IOC_IS_WINDOW(parent));
+    g_autoptr(GTask) task = g_task_new(dialog, cancel, callback, data);
+    g_task_set_source_tag(task, &report_choice);
+    g_task_return_pointer(task, g_object_ref(report_choice), g_object_unref);
+}
+
+GFile *gtk_file_dialog_save_finish(GtkFileDialog *dialog, GAsyncResult *result, GError **error)
+{
+    if (g_async_result_is_tagged(result, &report_choice)) {
+        g_assert_true(g_task_is_valid(result, dialog));
+        return g_task_propagate_pointer(G_TASK(result), error);
+    }
+    G_GNUC_EXTENSION typeof(&gtk_file_dialog_save_finish) finish = dlsym(RTLD_NEXT, "gtk_file_dialog_save_finish");
+    g_assert_nonnull(finish);
+    return finish(dialog, result, error);
+}
+
+static void choose_pdf(IocWindow *w, GFile *file, guint scope)
+{
+    g_atomic_int_set(&pdf_renders, 0);
+    adw_combo_row_set_selected(open_report(w), scope);
+    report_choice = file;
+    click(w, "_Export…");
+    report_choice = NULL;
+    g_assert_true(w->picker);
+}
+
+static void confirm_pdf(IocWindow *w, GFile *file)
+{
+    WAIT(!w->picker && (ADW_IS_ALERT_DIALOG(dialog(w)) || !g_object_get_data(G_OBJECT(w), "ioc-report-export")));
+    g_assert_true(ADW_IS_ALERT_DIALOG(dialog(w)));
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog(w));
+    WAIT(gtk_widget_get_mapped(GTK_WIDGET(alert)));
+    g_assert_cmpstr(adw_alert_dialog_get_heading(alert), ==, "Replace Existing File?");
+    g_assert_false(adw_alert_dialog_get_body_use_markup(alert));
+    g_assert_nonnull(strstr(adw_alert_dialog_get_body(alert), g_file_peek_path(file)));
+    g_assert_cmpint(g_atomic_int_get(&pdf_renders), ==, 0);
+    g_assert_cmpstr(adw_alert_dialog_get_default_response(alert), ==, "cancel");
+    g_assert_cmpstr(adw_alert_dialog_get_close_response(alert), ==, "cancel");
+    g_assert_cmpint(adw_alert_dialog_get_response_appearance(alert, "replace"), ==, ADW_RESPONSE_DESTRUCTIVE);
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+}
+
+static void pdf_confirmation(void)
+{
+    IocWindow *w = report_book();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-confirm-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "A <B> & C.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autoptr(GtkBitset) selected = gtk_bitset_copy(w->selection);
+    const char old[] = "%PDF-1.7\nold\0report";
+    enum { DECLINE, DISMISS, ACCEPT, BEFORE_REPLACE, DURING_RENDER, NEW_DURING_RENDER, CREATE };
+    for (int action = DECLINE; action <= CREATE; action++) {
+        if (action < NEW_DURING_RENDER)
+            g_assert_true(g_file_set_contents_full(path, old, sizeof old, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
+        if (action == DURING_RENDER || action == NEW_DURING_RENDER)
+            g_atomic_pointer_set(&change_during_pdf, path);
+        choose_pdf(w, file, 1);
+        if (action < NEW_DURING_RENDER) {
+            confirm_pdf(w, file);
+            g_autoptr(GBytes) pending = g_file_load_bytes(file, NULL, NULL, NULL);
+            g_assert_cmpmem(g_bytes_get_data(pending, NULL), g_bytes_get_size(pending), old, sizeof old);
+            if (action == BEFORE_REPLACE)
+                g_assert_true(g_file_set_contents(path, "External edit", -1, NULL));
+            if (action == DISMISS)
+                adw_dialog_close(dialog(w));
+            else
+                click(w, action == DECLINE ? "_Cancel" : "_Replace");
+        }
+        WAIT(!w->picker && !dialog(w) && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+        g_assert_true(gtk_bitset_equals(w->selection, selected));
+        g_assert_null(g_atomic_pointer_get(&change_during_pdf));
+        g_autofree char *bytes = NULL;
+        gsize size;
+        g_assert_true(g_file_get_contents(path, &bytes, &size, NULL));
+        if (action == DECLINE || action == DISMISS) {
+            g_assert_cmpint(g_atomic_int_get(&pdf_renders), ==, 0);
+            g_assert_cmpmem(bytes, size, old, sizeof old);
+        } else if (action == ACCEPT || action == CREATE) {
+            g_assert_cmpint(g_atomic_int_get(&pdf_renders), ==, 1);
+            g_assert_cmpuint(size, >, sizeof old);
+            g_assert_cmpmem(bytes, 5, "%PDF-", 5);
+            g_assert_cmpmem(bytes + size - 6, 5, "%%EOF", 5);
+        } else {
+            g_assert_cmpmem(bytes, size, "External edit", strlen("External edit"));
+        }
+        g_assert_cmpint(g_remove(path), ==, 0);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+/* Save is re-enabled after chooser delivery and capture but before dispatch. */
+static void race_chooser(GAction *save, GParamSpec *spec, const char *path)
+{
+    (void)spec;
+    if (g_action_get_enabled(save))
+        g_assert_true(g_file_set_contents_full(path, "New arrival", -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL));
+}
+
+static void pdf_chooser_race(void)
+{
+    IocWindow *w = report_book();
+    g_autofree char *dir = g_dir_make_tmp("iocaste-arrival-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "report.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    GAction *save = g_action_map_lookup_action(G_ACTION_MAP(w), "save");
+    for (int existing = 0; existing <= 1; existing++) {
+        if (existing)
+            g_assert_true(g_file_set_contents(path, "Original", -1, NULL));
+        choose_pdf(w, file, 0);
+        g_assert_cmpint(g_file_query_exists(file, NULL), ==, existing);
+        gulong handler = g_signal_connect(save, "notify::enabled", G_CALLBACK(race_chooser), path);
+        WAIT(!w->picker);
+        g_signal_handler_disconnect(save, handler);
+        confirm_pdf(w, file);
+        g_autofree char *size = g_format_size(strlen("New arrival"));
+        g_assert_nonnull(strstr(adw_alert_dialog_get_body(ADW_ALERT_DIALOG(dialog(w))), size));
+        click(w, "_Cancel");
+        WAIT(!dialog(w) && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        g_autofree char *contents = NULL;
+        g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+        g_assert_cmpstr(contents, ==, "New arrival");
+        g_assert_cmpint(g_remove(path), ==, 0);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void pdf_pending(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-pending-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "report.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_assert_true(g_file_set_contents_full(path, "Original", -1, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
+    enum { CANCEL, CLOSE_CHECK, CLOSE_PROMPT, SELECTION, SECTION, RESET, CLOSE_WRITING };
+    for (int action = CANCEL; action <= CLOSE_WRITING; action++) {
+        g_autoptr(IocWindow) w = g_object_ref(report_book());
+        choose_pdf(w, file, action == SECTION ? 2 : 1);
+        WAIT(!w->picker);
+        AdwToast *progress = g_object_get_data(G_OBJECT(w), "ioc-report-export");
+        g_assert_nonnull(progress);
+        if (action == CANCEL) {
+            g_signal_emit_by_name(progress, "button-clicked");
+            WAIT(find(GTK_WIDGET(w->overlay), GTK_TYPE_LABEL, "Report export cancelled"));
+            g_assert_null(dialog(w));
+            g_assert_true(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+        } else if (action != CLOSE_CHECK) {
+            confirm_pdf(w, file);
+            if (action == SELECTION) {
+                g_autoptr(GtkBitset) changed = gtk_bitset_copy(w->selection);
+                gtk_bitset_remove(changed, 2);
+                gtk_bitset_add(changed, 3);
+                ioc_editor_select_set(w, changed, 0, 4);
+            } else if (action == SECTION) {
+                g_assert_true(ioc_cell_set_source(ioc_notebook_cell(w->book, 5), "Not a heading", -1, NULL));
+            } else if (action == RESET) {
+                ioc_editor_reset(w, ioc_notebook_snapshot(w->book));
+            }
+            if (action != CLOSE_PROMPT) {
+                click(w, "_Replace");
+                if (action == CLOSE_WRITING)
+                    g_assert_nonnull(g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+                else
+                    WAIT(find(GTK_WIDGET(w->overlay), GTK_TYPE_LABEL, "Notebook or selection changed. Export the report again."));
+            }
+        }
+        gtk_window_destroy(GTK_WINDOW(w));
+        WAIT(!g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+        g_autofree char *contents = NULL;
+        g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+        if (action == CLOSE_WRITING)
+            g_assert_true(g_str_has_prefix(contents, "%PDF-"));
+        else {
+            g_assert_cmpint(g_atomic_int_get(&pdf_renders), ==, 0);
+            g_assert_cmpstr(contents, ==, "Original");
+        }
+    }
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static GtkWidget *replace_button(GtkWindow *picker_window, const char *label)
 {
     GListModel *windows = gtk_window_get_toplevels();
@@ -1382,6 +1582,7 @@ static void report_replace_pdf(void)
     g_assert_true(g_file_set_contents_full(path, old, sizeof old, G_FILE_SET_CONTENTS_NONE, 0600, NULL));
     enum { CANCEL, REPLACE, CHANGED, APPEARED };
     for (int action = CANCEL; action <= APPEARED; action++) {
+        g_atomic_int_set(&pdf_renders, 0);
         if (action == APPEARED)
             g_assert_cmpint(g_remove(path), ==, 0);
         if (action == CHANGED || action == APPEARED)
@@ -1397,6 +1598,9 @@ static void report_replace_pdf(void)
             if (action == CANCEL) {
                 WAIT(!replace_button(p, "Cancel"));
                 gtk_window_close(p);
+            } else {
+                confirm_pdf(w, file);
+                click(w, "_Replace");
             }
         }
         WAIT(!w->picker && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
@@ -1663,6 +1867,9 @@ int main(int argc, char **argv)
     g_test_add_func("/presentation/report-picker", report_picker);
     g_test_add_func("/presentation/report-scopes", report_scopes);
     g_test_add_func("/presentation/report-replace-pdf", report_replace_pdf);
+    g_test_add_func("/presentation/pdf-confirmation", pdf_confirmation);
+    g_test_add_func("/presentation/pdf-chooser-race", pdf_chooser_race);
+    g_test_add_func("/presentation/pdf-pending", pdf_pending);
     g_test_add_func("/presentation/stale-report", stale_report);
     g_test_add_func("/presentation/report-cancel", report_cancel);
     g_test_add_func("/presentation/create-only", create_only);
