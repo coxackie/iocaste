@@ -1,4 +1,4 @@
-/* python3 -B tests/broadway.py [--live python3] build/w6-a/test-progress */
+/* build/broadway [--live python3] build/test-progress */
 #include "window.h"
 #include "quick-bar.h"
 #include "gui-wait.h"

@@ -1,4 +1,5 @@
 #include "control.h"
+#include "test-tools.h"
 
 #include <math.h>
 #include <string.h>
@@ -208,8 +209,8 @@ static void slider_drag(void)
     graphene_rect_t bounds;
     g_assert_true(gtk_widget_compute_bounds(GTK_WIDGET(scale), window, &bounds));
     int x = bounds.origin.x + bounds.size.width / 2, y = bounds.origin.y + bounds.size.height / 2;
-    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL,
-                                                    "python3", "-B", "tests/control-pointer.py", NULL);
+    g_autofree char *tool = test_tool("control-pointer");
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL, tool, NULL);
     g_assert_nonnull(driver);
 
     /* Updates between motions and after the last motion must not move the thumb. */

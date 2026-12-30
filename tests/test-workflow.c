@@ -1,6 +1,7 @@
 /* Offline N0 replay. Cell numbers here are one-based, as in the toolbar. */
 #include "window.h"
 #include "nbjson.h"
+#include "stations.h"
 #include <gtksourceview/gtksource.h>
 
 #include <glib/gstdio.h>
@@ -370,12 +371,7 @@ static void locations_and_outputs(void)
  * Broadway can warn about duplicate frame timings between interactions. */
 int main(void)
 {
-    g_autoptr(GSubprocess) generator = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, NULL,
-        "python3", "-B", "tests/stations.py", NULL);
-    g_assert_nonnull(generator);
-    g_autofree char *json = NULL;
-    g_assert_true(g_subprocess_communicate_utf8(generator, NULL, NULL, &json, NULL, NULL));
-    g_assert_true(g_subprocess_get_successful(generator));
+    g_autofree char *json = stations_json();
     g_autoptr(yyjson_doc) expected = yyjson_read(json, strlen(json), 0);
     g_autofree char *dir = g_dir_make_tmp("iocaste-workflow-XXXXXX", NULL);
     g_assert_nonnull(dir);

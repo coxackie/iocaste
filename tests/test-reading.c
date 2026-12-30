@@ -237,6 +237,8 @@ static void zoom(void)
     GtkWidget *output = part(w, 1, "output");
     GtkWidget *heading = part(w, 0, "markdown-preview");
     scale(w, heading, 1.);
+    /* A presentation-only wrapper hides the whole notebook from AT-SPI. */
+    gtk_test_accessible_assert_role(w->page, GTK_ACCESSIBLE_ROLE_GENERIC);
     int toolbar = gtk_widget_get_height(w->toolbar);
     GtkWidget *reset = GTK_WIDGET(w->zoom_reset);
     g_assert_nonnull(gtk_widget_get_ancestor(reset, ADW_TYPE_HEADER_BAR));

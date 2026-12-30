@@ -71,6 +71,7 @@ DISPLAY_TEST := $(BUILD)/test-displays
 
 .PHONY: all headless install uninstall check check-gui check-live sanitize clean json-probe
 .PHONY: check-cyllene check-version check-cli-version check-desktop-version FORCE
+.PHONY: drivers check-roundtrip check-install check-recovery check-wayland check-desktop check-portal
 all: $(APP) compile_flags.txt
 headless: $(CLI)
 
@@ -101,9 +102,10 @@ DESKTOP_OBJECTS := $(BUILD)/main.o $(filter-out $(BUILD)/table-actions.o $(BUILD
                    $(addsuffix .o,$(GUI_TESTS)) $(BUILD)/test-control.o $(BUILD)/test-range-control.o $(BUILD)/m10-lifetime.o
 $(DESKTOP_OBJECTS): | check-cyllene
 $(DESKTOP_OBJECTS): CPPFLAGS += -DIOC_DESKTOP $(GUI_FLAGS)
-$(BUILD)/main.o $(BUILD)/cli.o $(BUILD)/window.o $(BUILD)/test-gui.o: Makefile VERSION
-$(BUILD)/main.o $(BUILD)/cli.o $(BUILD)/window.o $(BUILD)/test-gui.o: CPPFLAGS += $(VERSION_FLAG)
-$(BUILD)/main.o $(BUILD)/test-gui.o: CPPFLAGS += $(ID_FLAG)
+VERSION_OBJECTS := $(BUILD)/main.o $(BUILD)/cli.o $(BUILD)/window.o $(BUILD)/test-gui.o $(BUILD)/m10-lifetime.o
+$(VERSION_OBJECTS): Makefile VERSION
+$(VERSION_OBJECTS): CPPFLAGS += $(VERSION_FLAG)
+$(BUILD)/main.o $(BUILD)/test-gui.o $(BUILD)/m10-lifetime.o: CPPFLAGS += $(ID_FLAG)
 
 $(BUILD)/resources.c: data/iocaste.gresource.xml data/$(APP_ID).metainfo.xml data/$(APP_ID).svg $(FONT_LICENSE) | $(BUILD)
 	glib-compile-resources --sourcedir=data --generate-source --target=$@ $<
@@ -149,18 +151,59 @@ $(BUILD)/m10-lifetime: $(BUILD)/m10-lifetime.o $(filter-out $(BUILD)/widgets.o,$
 check-version: check-cli-version check-desktop-version
 check-cli-version: $(CLI)
 check-desktop-version: $(APP)
-check-cli-version check-desktop-version:
-	@actual=$$(GDK_BACKEND=none $< --version) && test "$$actual" = 'Iocaste $(VERSION)'
+check-cli-version check-desktop-version: | $(BUILD)/install
+	$(BUILD)/install --check-version $<
+
+# Test-only tools. Resolve compositor and accessibility dependencies only
+# when their opt-in targets are requested, never for a normal build.
+DRIVERS := $(addprefix $(BUILD)/,broadway control-pointer roundtrip install w5-run n8-desktop n8-wayland m10-gtk portal benchmark)
+X_PACKAGES := x11 xau
+A11Y_PACKAGES := $(X_PACKAGES) xtst atspi-2 dbus-1 cairo
+drivers: $(DRIVERS)
+$(BUILD)/n8-wayland $(BUILD)/m10-gtk: private EXTRA := $(X_PACKAGES)
+$(BUILD)/portal: private EXTRA := $(X_PACKAGES) xtst
+$(BUILD)/benchmark: private EXTRA := $(X_PACKAGES) cairo
+$(DRIVERS): $(BUILD)/%: tests/%.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS) $(if $(EXTRA),$(shell pkg-config --cflags --libs $(EXTRA)))
+
+$(BUILD)/n8-ui.o $(BUILD)/n8-checks.o: $(BUILD)/%.o: tests/%.c | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(shell pkg-config --cflags $(A11Y_PACKAGES)) -c $< -o $@
+$(BUILD)/n8-checks: $(BUILD)/n8-checks.o $(BUILD)/n8-ui.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(shell pkg-config --libs $(A11Y_PACKAGES)) -lm
+$(BUILD)/w5-recovery.o: tests/w5-recovery.c | $(BUILD) check-cyllene
+	$(CC) $(CPPFLAGS) $(GUI_FLAGS) $(CFLAGS) -c $< -o $@
+$(BUILD)/test-w5-recovery: $(BUILD)/w5-recovery.o $(BUILD)/main.o $(GUI) $(MODEL) $(OUTPUT) $(MESH) | $(RENDERER)
+	$(CC) $(LDFLAGS) -Wl,--wrap=renameat2 -o $@ $^ $(LDLIBS) $(GUI_LIBS)
+
+$(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-structure $(BUILD)/test-table-view: | $(BUILD)/control-pointer
+$(GUI_TESTS) $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-table-live $(BUILD)/m10-lifetime: | $(BUILD)/broadway
+$(BUILD)/w5-run: | $(BUILD)/test-w5-recovery
+$(BUILD)/n8-desktop: | $(BUILD)/n8-checks $(APP)
+$(BUILD)/n8-wayland: | $(addprefix $(BUILD)/test-,reading rich-access residency navigation presentation)
+$(BUILD)/benchmark $(BUILD)/portal $(BUILD)/m10-gtk: | $(GUI_TEST)
+
+check-roundtrip: $(BUILD)/roundtrip $(CLI)
+	$< $(CLI)
+check-install: $(BUILD)/install
+	$<
+check-recovery: $(BUILD)/w5-run
+	$< --seconds 5
+check-wayland: $(BUILD)/n8-wayland
+	$<
+check-desktop: $(BUILD)/n8-desktop
+	$< --reading
+check-portal: $(BUILD)/portal
+	$<
 
 # GLib -p selects direct children only. Give the timed storage groups their
 # own Broadway processes rather than sharing one deadline with editing tests.
 check-gui: $(BUILD)/test-control $(BUILD)/test-range-control $(GUI_TESTS) | check-desktop-version
-	set -e; for group in /gui /gui/save /gui/recovery; do python3 tests/broadway.py $(GUI_TEST) -p "$$group"; done
-	set -e; for test in $(filter-out $(GUI_TEST),$^); do python3 tests/broadway.py "$$test"; done
-	IOC_CELL_POINTER=1 python3 tests/broadway.py $(BUILD)/test-structure -p /structure/pointer
+	set -e; for group in /gui /gui/save /gui/recovery; do $(BUILD)/broadway $(GUI_TEST) -p "$$group"; done
+	set -e; for test in $(filter-out $(GUI_TEST),$^); do $(BUILD)/broadway "$$test"; done
+	IOC_CELL_POINTER=1 $(BUILD)/broadway $(BUILD)/test-structure -p /structure/pointer
 
 check-live: $(LIVE_TESTS)
-	set -e; for test in $^; do python3 tests/broadway.py --live '$(KERNEL)' "$$test"; done
+	set -e; for test in $^; do $(BUILD)/broadway --live '$(KERNEL)' "$$test"; done
 
 $(CLI): $(BUILD)/cli.o $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -246,6 +289,7 @@ uninstall:
 clean:
 	rm -rf build compile_flags.txt
 
+-include $(addsuffix .d,$(DRIVERS)) $(BUILD)/n8-ui.d $(BUILD)/n8-checks.d $(BUILD)/w5-recovery.d
 -include $(addsuffix .d,$(TABLE_TESTS)) $(BUILD)/test-table-live.d $(STATIC_TEST).d
 -include $(BUILD)/m10-lifetime.d $(DRAFT_TEST).d $(DISPLAY_TEST).d $(MODEL:.o=.d) $(GUI:.o=.d) $(OUTPUT:.o=.d) $(BUILD)/main.d $(BUILD)/cli.d \
          $(BUILD)/test-notebook.d $(addsuffix .d,$(GUI_TESTS)) $(BUILD)/test-control.d $(BUILD)/test-range-control.d $(BUILD)/test-output.d $(BUILD)/mesh.d $(BUILD)/test-mesh.d

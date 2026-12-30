@@ -1,6 +1,7 @@
-/* Offline: python3 -B tests/broadway.py build/test-structure */
+/* Offline: build/broadway build/test-structure */
 #include "window.h"
 #include "gui-wait.h"
+#include "test-tools.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -430,8 +431,8 @@ static void pointer_selection(void)
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect_swapped(keys, "key-released", G_CALLBACK(g_main_loop_quit), loop);
     gtk_widget_add_controller(GTK_WIDGET(w), keys);
-    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL,
-                                                     "python3", "-B", "tests/control-pointer.py", NULL);
+    g_autofree char *tool = test_tool("control-pointer");
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL, tool, NULL);
     g_assert_nonnull(driver);
     GtkWidget *card = g_ptr_array_index(w->rows, 2);
     GtkWidget *rail = g_object_get_data(G_OBJECT(card), "input-rail");

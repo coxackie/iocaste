@@ -1,5 +1,6 @@
 #include "table-view.h"
 #include "gui-wait.h"
+#include "test-tools.h"
 
 #include <adwaita.h>
 #include <string.h>
@@ -111,10 +112,12 @@ static void released(GtkEventControllerKey *keys, guint key, guint code, GdkModi
 
 /* control-pointer targets surface 1. Closing its WebSocket can also stall
  * later allocation frames, so give this case its own disposable display. */
-static void isolated_pointer(gconstpointer program)
+static void isolated_pointer(void)
 {
+    g_autofree char *broadway = test_tool("broadway");
+    g_autofree char *program = test_tool("test-table-view");
     g_autoptr(GSubprocess) child = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE, NULL,
-        "python3", "-IB", "tests/broadway.py", (const char *)program, "-p", "/table-view/subprocess/clicks", NULL);
+        broadway, program, "-p", "/table-view/subprocess/clicks", NULL);
     g_assert_nonnull(child);
     g_assert_true(g_subprocess_wait_check(child, NULL, NULL));
 }
@@ -122,7 +125,7 @@ static void isolated_pointer(gconstpointer program)
 static void pointer(void)
 {
     if (g_strcmp0(g_getenv("GDK_BACKEND"), "broadway") || g_strcmp0(g_getenv("BROADWAY_DISPLAY"), ":42")) {
-        g_test_skip("Requires tests/broadway.py");
+        g_test_skip("Requires the private Broadway display");
         return;
     }
     GtkWindow *window = show(sample());
@@ -132,8 +135,8 @@ static void pointer(void)
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-released", G_CALLBACK(released), &done);
     gtk_widget_add_controller(GTK_WIDGET(window), keys);
-    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL,
-                                                    "python3", "-B", "tests/control-pointer.py", NULL);
+    g_autofree char *tool = test_tool("control-pointer");
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL, tool, NULL);
     g_assert_nonnull(driver);
     GOutputStream *stream = g_subprocess_get_stdin_pipe(driver);
     const char *cells[] = { "10", "apple", "plum", "Item", "Amount" };
@@ -376,7 +379,7 @@ int main(int argc, char **argv)
     g_setenv("GTK_A11Y", "test", TRUE);
     adw_init();
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
-    g_test_add_data_func("/table-view/pointer", argv[0], isolated_pointer);
+    g_test_add_func("/table-view/pointer", isolated_pointer);
     g_test_add_func("/table-view/subprocess/clicks", pointer);
     g_test_add_func("/table-view/sort-copy", sort_copy);
     g_test_add_func("/table-view/focus-value", focus_value);

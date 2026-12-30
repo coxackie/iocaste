@@ -1,10 +1,10 @@
 /* Opt-in Linux probe. From the project root, with a trusted local python3
  * kernel providing ipykernel and ipywidgets:
  *   make build/m10-lifetime
- *   python3 -B tests/broadway.py --live python3 build/m10-lifetime
+ *   build/broadway --live python3 build/m10-lifetime
  * Append --repeat for rerun and interrupt checks instead of latency samples.
- * For native frame checks use the private display from tests/benchmark.py's
- * desktop() with GDK_BACKEND=wayland, WAYLAND_DISPLAY=benchmark, GSK_RENDERER=gl,
+ * For native frame checks use a private compositor as in tests/benchmark.c
+ * with GDK_BACKEND=wayland, WAYLAND_DISPLAY=benchmark, GSK_RENDERER=gl,
  * IOC_LIVE_KERNEL=python3 and JUPYTER_RUNTIME_DIR set to its temporary runtime. */
 #define main gui_suite_main
 #include "test-gui.c"
@@ -586,7 +586,7 @@ int main(int argc, char **argv)
     gboolean repeat = argc == 2 && !strcmp(argv[1], "--repeat");
     if ((argc != 1 && !repeat) || g_strcmp0(kernel, "python3") || (!wayland && g_strcmp0(backend, "broadway"))) {
         g_printerr("Use a trusted python3 kernel with ipywidgets on a private display:\n"
-                   "  python3 -B tests/broadway.py --live python3 %s [--repeat]\n", argv[0]);
+                   "  build/broadway --live python3 %s [--repeat]\n", argv[0]);
         return 2;
     }
     /* Standalone measurement, not a TAP pass. Leave Broadway's fatal-criticals

@@ -6,27 +6,27 @@ Start with the [user guide](docs/GUIDE.md) and [document guarantees and limits](
 
 Use the [build dependencies](docs/INSTALL.md#build-from-source) for the part you’re changing. Run commands from the source root. Choose a fresh `BUILD` directory when switching compiler flags or dependencies.
 
-**Notebook and storage changes** need no desktop, kernel or Cyllene. `make check` builds the headless CLI and runs the core tests. The Python script checks that editing one cell preserves the rest of each fixture, including saved results.
+**Notebook and storage changes** need no desktop, kernel or Cyllene. `make check` builds the headless CLI and runs the core tests. `make check-roundtrip` checks that editing one cell preserves the rest of each fixture, including saved results. Write test programs, fixtures and drivers in C23; keep kernel code in the selected kernel’s language.
 
 ```sh
 make check
-python3 -B tests/roundtrip.py build/iocaste-cli
+make check-roundtrip
 make sanitize
 ```
 
-**Desktop changes** require public [Cyllene](https://github.com/coxackie/cyllene) ≥ 0.1.0 (`public_api=0.1`). The offline GTK tests use Python 3 and `gtk4-broadwayd` for a private display. The last command checks a staged install and uninstall for changes to the installation layout or math renderer:
+**Desktop changes** require public [Cyllene](https://github.com/coxackie/cyllene) ≥ 0.1.0 (`public_api=0.1`). The offline GTK tests use `gtk4-broadwayd` for a private display. The last command checks a staged install and uninstall for changes to the installation layout or math renderer:
 
 ```sh
 make -j4
 make check-version check-gui
-python3 -B tests/install.py
+make check-install
 ```
 
-For a focused GTK regression, build its test binary and use the isolated driver `tests/broadway.py`, for example:
+For a focused GTK regression, build its test binary and use the isolated driver `build/broadway`, for example:
 
 ```sh
 make build/test-gui
-python3 -B tests/broadway.py build/test-gui -p /gui/markdown-math
+build/broadway build/test-gui -p /gui/markdown-math
 ```
 
 - Never direct automated input at your desktop. For a manual check, close existing instances, run `build/iocaste docs/oscillations.ipynb` and use **Save As** to work on a disposable copy. Keep personal files out of `build/`: `make clean` removes it.
@@ -42,4 +42,4 @@ In a pull request to [Iocaste](https://github.com/coxackie/iocaste), describe th
 
 Follow the [manual release checklist](packaging/README.md). Keep `packaging/files` in sync with public source inputs. `make distcheck` compares a source archive with one rebuilt from its contents; it doesn’t run application tests. Check the extracted tree and retain both the [GPL-3.0-only license](LICENSE) and the [separate BaKoMa font notice](data/bakoma/LICENSE_BAKOMA).
 
-The first beta uses `0.1.0` in `VERSION` and the manual tag `v0.1.0` after approval. The `iocaste` AUR recipe is maintained separately from Cyllene and uses the verified source archive. Packaging and publication are separate steps.
+For this beta, use `0.1.1` in `VERSION` and the annotated tag `v0.1.1` after approval. Match the version and date in the changelog and AppStream metadata. The `iocaste` AUR recipe is maintained separately from Cyllene and uses the verified source archive. Packaging and publication are separate steps.

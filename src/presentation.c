@@ -79,6 +79,7 @@ typedef struct {
     GtkWidget *previous, *next;
     GArray *matches;
     guint match;
+    gulong on_map;
     AdwStatusPage *notice;
     GtkWidget *preview, *actions;
     GPtrArray *html;
@@ -313,15 +314,28 @@ static void search_status(Options *o, const char *status)
         gtk_accessible_announce(GTK_ACCESSIBLE(o->count), status, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
 }
 
-static void show_match(Options *o, guint index)
+static void reveal_match(GtkTextView *view, AdwDialog *dialog)
 {
+    Options *o = g_object_get_data(G_OBJECT(dialog), "output-options");
+    g_clear_signal_handler(&o->on_map, view);
+    if (o->matches->len && owner(dialog))
+        gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(o->buffer), 0, TRUE, 0, 0.5);
+}
+
+static void show_match(AdwDialog *dialog, guint index)
+{
+    Options *o = g_object_get_data(G_OBJECT(dialog), "output-options");
     o->match = index;
     Match m = g_array_index(o->matches, Match, index);
     GtkTextIter start, end;
     gtk_text_buffer_get_iter_at_offset(o->buffer, &start, m.start);
     gtk_text_buffer_get_iter_at_offset(o->buffer, &end, m.end);
     gtk_text_buffer_select_range(o->buffer, &start, &end);
-    gtk_text_view_scroll_to_mark(o->view, gtk_text_buffer_get_insert(o->buffer), 0, TRUE, 0, 0.5);
+    /* The initial search can run before the reader has a viewport. */
+    if (gtk_widget_get_mapped(GTK_WIDGET(o->view)))
+        reveal_match(o->view, dialog);
+    else if (!o->on_map)
+        o->on_map = g_signal_connect_object(o->view, "map", G_CALLBACK(reveal_match), dialog, 0);
     g_autofree char *status = g_strdup_printf("%u of %u", index + 1, o->matches->len);
     search_status(o, status);
 }
@@ -334,7 +348,7 @@ static void query_changed(GtkEditable *entry, AdwDialog *dialog)
     const char *query = gtk_editable_get_text(entry);
     g_array_set_size(o->matches, 0);
     if (*query && search_text(g_bytes_get_data(o->bytes, NULL), query, o->matches)) {
-        show_match(o, 0);
+        show_match(dialog, 0);
     } else {
         GtkTextIter cursor;
         gtk_text_buffer_get_iter_at_mark(o->buffer, &cursor, gtk_text_buffer_get_insert(o->buffer));
@@ -348,7 +362,7 @@ static void step_match(GtkWidget *widget, AdwDialog *dialog)
     Options *o = g_object_get_data(G_OBJECT(dialog), "output-options");
     guint n = o->matches->len;
     if (owner(dialog) && n)
-        show_match(o, (o->match + (widget == o->previous ? n - 1 : 1)) % n);
+        show_match(dialog, (o->match + (widget == o->previous ? n - 1 : 1)) % n);
 }
 
 static gboolean search_key(GtkEventControllerKey *keys, guint key, guint code, GdkModifierType state, AdwDialog *dialog)

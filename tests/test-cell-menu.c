@@ -1,4 +1,4 @@
-/* Offline: python3 -B tests/broadway.py build/test-cell-menu */
+/* Offline: build/broadway build/test-cell-menu */
 #include "cell-menu.h"
 #include "gui-wait.h"
 

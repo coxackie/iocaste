@@ -1,5 +1,6 @@
 #include "range-control.h"
 #include "nbjson.h"
+#include "test-tools.h"
 
 #include <math.h>
 #include <string.h>
@@ -444,8 +445,8 @@ static void slider_drag(void)
     gtk_widget_add_controller(window, keys);
     gtk_window_present(GTK_WINDOW(window));
     gtk_test_widget_wait_for_draw(window);
-    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL,
-                                                    "python3", "-B", "tests/control-pointer.py", NULL);
+    g_autofree char *tool = test_tool("control-pointer");
+    g_autoptr(GSubprocess) driver = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE, NULL, tool, NULL);
     g_assert_nonnull(driver);
     Pointer p = { .window = window, .driver = driver, .loop = loop };
     drag_range(&p, &rows, FALSE);

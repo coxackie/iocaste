@@ -1,4 +1,4 @@
-/* Linked into a private desktop executable only by w5-recovery.py. */
+/* Linked only into test-w5-recovery, the private editor driven by w5-run. */
 #include "recovery.h"
 #include <glib/gstdio.h>
 #include <signal.h>
@@ -56,7 +56,7 @@ static void crash(gpointer data)
     raise(SIGKILL); /* Only this editor, without close/dispose or a crash handler. */
 }
 
-/* The parent bounds each launch, including GTK waits. */
+/* w5-run bounds each editor launch, including GTK waits, inside Bubblewrap. */
 #define WAIT(condition) do { while (!(condition)) g_main_context_iteration(NULL, TRUE); } while (0)
 
 static gboolean exercise(gpointer data)

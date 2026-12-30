@@ -1,32 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — Beta (2026-12-30)
+
+### Notebook view and navigation
 
 - [Zoom the notebook](docs/GUIDE.md#notebook-view) from the header bar, with **Ctrl++** or **Ctrl+−**, or with **Ctrl+scroll** in the side margins. Click the percentage or press **Ctrl+0** to reset. Turn on **Show Cell Numbers** to see and select cells by position, independently of execution counts.
+- Keep notebook cells available to screen readers at every zoom level.
+- Search commands with **Ctrl+Shift+P**. Use **Ctrl+G** to add or remove cells from a selection by number. Run a selection again after editing it, or restart and run through the active cell.
+- Select a named section in the outline to see its runnable count, fold it or run it without jumping there first.
+- Limit Find and Replace to code or Markdown, search only saved output previews and search longer text in the output reader. The reader now scrolls to the selected result, even far below the inline preview.
 - The purple notebook icon now shows Jupiter and its moon Iocaste. The symbolic version shows the moon and its orbit.
+
+### Results and reports
+
 - Rotate up to 16 opaque meshes and surfaces together in a [3D preview](docs/OUTPUTS.md#interactive-3d-previews). View lines and circular markers on their own or with solids, and compare face, vertex and surface colors offline.
 - Scroll past 3D plots without zooming. Zoom with **Ctrl+scroll** or scroll after clicking or dragging a plot. A hand cursor shows when zoom is active.
 - Preview [definite integrals with stacked bounds](docs/OUTPUTS.md#mathematics), logical conditions, set differences, modulo and hyperbolic cotangents in formulas from SymPy or any other kernel.
 - Inspect [native tables](docs/OUTPUTS.md#native-tables) offline. Sort supplied Data Resource and CSV rows, preview rectangular HTML tables from any kernel, and copy a value or selected rows (TSV or CSV).
-- Read formatted results, equations and merged table headings in [HTML Preview](docs/OUTPUTS.md#html-preview), without a browser or JavaScript. Desktop builds and offline output tests now require Gumbo ≥ 0.14.1.
+- Read formatted results, equations and merged table headings in [HTML Preview](docs/OUTPUTS.md#html-preview), without a browser or JavaScript.
 - Open a table snapshot from a live widget without changing saved results. Tables and snapshots fit their contents, with resizable columns and scrolling for larger results.
 - Data Resource tables accept short schema and field annotations from any producer. Reports can use a static Data Resource table as a fallback.
 - [Export PDF or HTML](docs/OUTPUTS.md#export-a-report) for a whole notebook, selected cells or the current section, with code, without code or as results only. PDF adds paper settings, page numbers, heading bookmarks and searchable text. Confirm **Replace** in Iocaste to update only the inspected PDF. No kernel or browser required.
 - Export up to 1 MiB of output text per cell independently of the shorter editor preview. Label static alternatives for animations, widgets and Plotly figures.
+- Wrap long output by character to avoid stalls on streams without word breaks. Speed up updates to earlier cells with large outputs.
+
+### Editing and execution
+
 - Use Jupyter language hints for syntax highlighting when the kernel’s registered language has no matching grammar.
 - Keep selected cells visible across heading edits and the caret in view while typing. Changing cell types preserves edits and text history in cells already of the requested type.
 - Flag edited code even when a run returned only a count. See failures in folded sections, jump to the failed cell and distinguish skipped cells from fresh results.
 - Show short error summaries after long streams. Open the exact error in [Output Options](docs/OUTPUTS.md#inline-results), including in saved notebooks.
 - Closing an active kernel input prompt requests an interrupt and stops all queued cells in that window.
+
+### Saving and recovery
+
 - Limit the wait for a busy folder lock during Save. If the original has changed, disappeared or cannot be verified, keep recovery protection and offer **Save As** on close even after Undo.
 - If draft removal fails on close, offer to retry, keep the notebook open or explicitly leave the draft for recovery.
 - Protect the opened notebook from PDF replacement even if a link to it is redirected.
-- Wrap long output by character to avoid stalls on streams without word breaks.
-- Speed up updates to earlier cells with large outputs. Desktop builds and offline display tests now require Nettle ≥ 3.10.
-- Search commands with **Ctrl+Shift+P**. Add or remove individual cells with **Ctrl+G**, run a selection again after editing it, or restart and run through the active cell.
-- Select a named section in the outline to see its runnable count, fold it or run it without jumping there first.
-- Limit Find and Replace to code or Markdown, search only saved output previews and search longer text in the output reader.
 - Warn when recovery drafts are missing or stale after a failed checkpoint. Check unfinished writes at startup and release verified abandoned first-write reservations.
+
+### Upgrading and testing
+
+- [Upgrading from 0.1.0](docs/INSTALL.md#upgrading-from-an-older-build) requires no notebook conversion. Desktop builds and offline output tests now need Gumbo ≥ 0.14.1 and Nettle ≥ 3.10. The desktop also needs Cairo with PDF support. The minimum public Cyllene version remains 0.1.0.
+- Run the [offline test suites](docs/DEVELOPMENT.md#development-and-tests) with native C23 drivers, without Python or its desktop testing packages.
 
 ## 0.1.0 — First public beta (2026-12-26)
 

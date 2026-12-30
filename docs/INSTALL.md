@@ -19,7 +19,7 @@ To install both projects under `~/.local`, follow [Install for your user](#insta
 pkg-config --modversion cyllene
 pkg-config --variable=public_api cyllene   # must print 0.1
 make -j4
-build/iocaste --version                   # Iocaste 0.1.0
+build/iocaste --version                   # Iocaste 0.1.1
 make check-version                        # both executables, no display
 ```
 
@@ -83,9 +83,15 @@ To **run** [Damped oscillations](oscillations.ipynb), install `python-ipykernel`
 
 ### Upgrading from an older build
 
-**Save your work and close all old Iocaste windows before starting the new build.** The desktop ID changes from `org.iocaste.Notebook` to `io.github.coxackie.Iocaste`, so the desktop can treat the two builds as separate apps. The `iocaste` command, `.ipynb` files and [recovery draft location](GUIDE.md#saving-and-recovery) stay the same. No notebook conversion is needed.
+**Save your work and close all Iocaste windows before upgrading.** From **0.1.0** to **0.1.1**, the desktop ID, notebook format and [recovery draft location](GUIDE.md#saving-and-recovery) stay the same. No notebook conversion or kernel registration is needed.
 
-- **Package install:** Let the package manager replace or remove the old package. Don’t run `make uninstall` or delete package-owned files by hand.
+- **Package install:** Let the package manager replace the old package. On Arch, review the [updated recipe](#arch-linux) and check that `pkgver` is `0.1.1` before building. Don’t run `make uninstall` or delete package-owned files by hand.
+- **Manual install:** Check the [build dependencies](#build-from-source), especially Gumbo ≥ 0.14.1, Nettle ≥ 3.10 and Cairo with PDF support. Build from the new source tree and run `make install` with the same `PREFIX` and `LIBDIR`. Public Cyllene 0.1.0 still works; 0.1.1 includes kernel startup and shutdown fixes.
+
+#### Switching from a private build
+
+The desktop ID changed from `org.iocaste.Notebook` to `io.github.coxackie.Iocaste` for the first public beta. The desktop can treat the two builds as separate apps.
+
 - **Private Arch builds:** Use a fresh `PKGDEST`: a private package can have the same filename as `0.1.0-1`. Higher private versions won’t upgrade automatically. If a private Iocaste requires `cyllene>=0.7.0`, replace the two packages together or remove that Iocaste before replacing Cyllene.
 - **Manual install:** Before installing over the same prefix, run `make uninstall` from the **old** source tree with its original `PREFIX` and `LIBDIR`. Don’t run it after installing the new build: it can remove files they share. The new uninstaller won’t remove the old launcher and icon. If the old uninstaller is unavailable, remove `org.iocaste.Notebook.desktop` and `org.iocaste.Notebook.svg` only if you’ve confirmed they belong to your manual installation.
 - **Desktop shortcuts:** If a pinned launcher stops working, unpin it and pin the new Iocaste entry. If `.ipynb` files still point to the old entry, choose the new one in your file manager’s **Open With** settings.

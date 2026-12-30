@@ -1,4 +1,4 @@
-/* python3 -B tests/broadway.py [--live python3] build/w6-c/test-interaction */
+/* build/broadway [--live python3] build/test-interaction */
 #include "interaction.h"
 #include "gui-wait.h"
 

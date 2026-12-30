@@ -62,7 +62,7 @@ static void ioc_page_class_init(IocPageClass *klass)
     klass->get_request_mode = request_mode;
     klass->measure = measure;
     klass->size_allocate = allocate;
-    gtk_widget_class_set_accessible_role(klass, GTK_ACCESSIBLE_ROLE_PRESENTATION);
+    gtk_widget_class_set_accessible_role(klass, GTK_ACCESSIBLE_ROLE_GENERIC);
 }
 
 static void ioc_page_init(IocPage *page)

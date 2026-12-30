@@ -19,22 +19,30 @@ build/iocaste-cli edit tests/fixtures/mixed.ipynb 1 'print(42)' build/edited.ipy
 build/iocaste-cli inspect build/edited.ipynb
 make check         # documents, storage, drafts, output, tables, display IDs, mesh decoder and CLI
 make sanitize      # ASan + UBSan for the same checks
-python3 tests/roundtrip.py build/iocaste-cli  # compare edited notebooks, including saved outputs
+make check-roundtrip  # compare edited notebooks, including saved outputs
 
 # Offline desktop checks, with desktop dependencies installed
 make check-gui     # version and GTK tests on a private Broadway display
-python3 tests/install.py  # temporary custom prefix, installed math preview and uninstall
+make check-install # temporary custom prefix, installed math preview and uninstall
 ```
 
 `edit INPUT INDEX TEXT NEW_FILE` replaces the source of one zero-based cell, not its saved results. `new` and `edit` refuse existing destinations. Use fresh paths when repeating the examples. `make clean` removes the entire `build/` directory, including example notebooks; keep personal work elsewhere.
 
 **[Native tables](OUTPUTS.md#native-tables).** `make check` runs `test-table` (Data Resource and CSV), `test-table-html` (Gumbo fragment parsing, literal values, layout and rejection limits) and `test-table-actions` (exact ordering and delimited copy) without GTK, Cyllene or a kernel. The saved examples in `tests/fixtures/tables.ipynb` and `tests/fixtures/html.ipynb` need no execution. `make check-gui` adds `test-table-view` for focus, selection, sorting and clipboard behavior, `test-presentation` for saved producer examples, updates and snapshots, and `test-report` for static fallback and escaping.
 
-**[Offline report export](OUTPUTS.md#export-a-report).** `make check` tests publication-sized output traversal and static alternatives without GTK. `make check-gui` covers the worker, PDF bytes, escaping, scope, cancellation, create-only storage and confirmed PDF replacement. For strict media coverage run `IOC_REPORT_REQUIRE_MEDIA=1 python3 tests/broadway.py build/test-report`. Chooser confirmation needs a compositor. For an independent content check export `docs/report.ipynb` without code, check all five rows and the plot, then use `qpdf --check`, `pdftotext` and `pdfimages -list` if available. These tools are not application dependencies.
+**[Offline report export](OUTPUTS.md#export-a-report).** `make check` tests publication-sized output traversal and static alternatives without GTK. `make check-gui` covers the worker, PDF bytes, escaping, scope, cancellation, create-only storage and confirmed PDF replacement. For strict media coverage run `IOC_REPORT_REQUIRE_MEDIA=1 build/broadway build/test-report`. Chooser confirmation needs a compositor. For an independent content check export `docs/report.ipynb` without code, check all five rows and the plot, then use `qpdf --check`, `pdftotext` and `pdfimages -list` if available. These tools are not application dependencies.
 
-`make check-gui` uses Python’s standard library and `gtk4-broadwayd` for test isolation only. The test driver (`tests/broadway.py`) uses a private Unix socket for Broadway, memory settings and no session bus. Each offline `test-gui` group (`/gui`, `/gui/save`, `/gui/recovery`) runs in its own process with the same deadline. GLib’s `-p` selector only includes direct children. For GUI sanitizers, use `ASAN_OPTIONS=detect_leaks=0 make BUILD=build/sanitize SANITIZE=address,undefined check-gui` (no leak checking of toolkit caches).
+`make check-gui` uses the C23 driver `build/broadway` and `gtk4-broadwayd` with a private Unix socket, memory settings and no session bus. No offline check needs Python. Each offline `test-gui` group (`/gui`, `/gui/save`, `/gui/recovery`) runs in its own process with the same deadline. GLib’s `-p` selector only includes direct children. For GUI sanitizers, use `ASAN_OPTIONS=detect_leaks=0 make BUILD=build/sanitize SANITIZE=address,undefined check-gui` (no leak checking of toolkit caches).
 
-The offline Broadway driver removes inherited live flags and ignores alternate notebook suites unless their exact `-p` test path is requested. For example, `python3 tests/broadway.py build/test-gui -p /gui/markdown-math -p /gui/math-fallbacks` always selects offline math checks. The pointer and strict media checks remain available.
+The offline Broadway driver removes inherited live flags and ignores alternate notebook suites unless their exact `-p` test path is requested. For example, `build/broadway build/test-gui -p /gui/markdown-math -p /gui/math-fallbacks` always selects offline math checks. The pointer and strict media checks remain available.
+
+**Optional Linux drivers.** `make drivers` builds the tools without running them. Use the source root as your working directory and replace `build` with your `BUILD` directory where appropriate. The extra dependencies below are for testing only.
+
+- `make check-recovery` tests crashes and recovery in Bubblewrap at five seconds. `build/w5-run --help` lists longer runs and interrupted saves.
+- `make check-wayland` tests the GL renderer on a private compositor. This and the other compositor checks need headless Mutter, D-Bus, Xwayland, Xlib and Xau.
+- `make check-desktop` runs keyboard, pointer, layout and reading-mode checks in Bubblewrap. It also needs AT-SPI, libdbus, XTest and Cairo. Find screenshots beside the workspace executable. For a subset, use `build/n8-desktop --help`; never run `n8-checks` directly.
+- `make check-portal` uses XTest to cancel both chooser dialogs on a private display with `xdg-desktop-portal` and its GTK backend.
+- `make build/benchmark` then `build/benchmark --probe simple` measures loading synthetic notebooks with Cairo-generated images. `wayland` and `ibus` also run offline. Only `python` and `replacements` start a Python kernel.
 
 For a real GL display test, run `M3_NOTEBOOK=tests/fixtures/m3-formats.ipynb build/test-gui -p /m3/notebook` after `make build/test-gui`. This opens a temporary test window on the current display. When running the binary directly, unset `IOC_LIVE_KERNEL` for offline testing. The M3, M4 overlay and M4 notebook probes require both an explicit live kernel matching the notebook and `M3_LIVE=1`, `M4_LIVE=1` or `M6_EXECUTE=1`, respectively. Broadway sets `IOC_LIVE_KERNEL` only with `--live ID`.
 
@@ -48,11 +56,13 @@ For a real GL display test, run `M3_NOTEBOOK=tests/fixtures/m3-formats.ipynb bui
 | Python live controls with ipywidgets 8 | `IOC_M7=1 make check-live KERNEL=python3` |
 | Also exercise NumPy, Matplotlib and Seaborn | `IOC_M7=1 IOC_M10_SCIENCE=1 make check-live KERNEL=python3` |
 
+To test a **trusted Lysithea source checkout**, `make build/m10-gtk` then `build/m10-gtk PATH --run` stages that project with its own Python `build.py` and checks widgets in isolation. This is a licensed test: close other Wolfram kernels first. It is separate from the installed-kernel checks.
+
 **Optional live Python tables** are separate from `make check-live`. Use a trusted `python3` kernelspec with pandas and ipywidgets 8. The test uses a temporary home and Jupyter/IPython profile, clears `PYTHONPATH` and disables Python’s user site. The kernel and packages must be available there.
 
 ```sh
 make build/test-table-live
-python3 -B tests/broadway.py --live python3 build/test-table-live
+build/broadway --live python3 build/test-table-live
 ```
 
 `/tables/python-live` runs `tests/fixtures/tables-python.ipynb`, checks the three table views and follows the **Stops** slider through two replacements. It saves a temporary copy and reopens it offline to check that the widget snapshots did not change the serialized notebook or execution count.

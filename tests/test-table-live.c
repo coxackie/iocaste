@@ -1,4 +1,4 @@
-/* python3 -B tests/broadway.py --live python3 build/m11/test-table-live
+/* build/broadway --live python3 build/test-table-live
  * Requires a trusted python3 kernel with pandas and ipywidgets 8. */
 #include "control.h"
 #include "table.h"
@@ -164,7 +164,7 @@ static void unchanged(IocWindow *w, const char *before)
 static void tables(void)
 {
     if (g_strcmp0(g_getenv("IOC_LIVE_KERNEL"), "python3") || g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
-        g_test_skip("Use tests/broadway.py --live python3 with pandas and ipywidgets 8");
+        g_test_skip("Use build/broadway --live python3 with pandas and ipywidgets 8");
         return;
     }
     /* Broadway owns the disposable profile, including IPython startup and history. */

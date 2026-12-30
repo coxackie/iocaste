@@ -1,6 +1,7 @@
-/* python3 -B tests/broadway.py [--live python3] build/w3/test-run */
+/* build/broadway [--live python3] build/test-run */
 #include "window.h"
 #include "gui-wait.h"
+#include "stations.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -333,13 +334,7 @@ static void ranges(void)
 
 static void stations(void)
 {
-    /* Never execute an editable copy from the project or user's workspace. */
-    g_autoptr(GSubprocess) generator = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE, NULL,
-        "python3", "-B", "tests/stations.py", NULL);
-    g_assert_nonnull(generator);
-    g_autofree char *json = NULL;
-    g_assert_true(g_subprocess_communicate_utf8(generator, NULL, NULL, &json, NULL, NULL));
-    g_assert_true(g_subprocess_get_successful(generator));
+    g_autofree char *json = stations_json();
     IocNotebook *book = ioc_notebook_parse(json, strlen(json), NULL);
     g_assert_nonnull(book);
     g_assert_cmpuint(ioc_notebook_count(book), ==, 100);
@@ -366,6 +361,9 @@ static void stations(void)
         check_count(w, i, i >= 78 && i < 89 ? ++executed : original);
     }
     g_assert_cmpuint(executed, ==, 8);
+    check_result(w, 81, 3, "55.0");
+    check_result(w, 82, 4, "(43, 77)");
+    g_assert_cmpuint(ioc_cell_output_count(cell(w, 87)), ==, 0);
     yyjson_val *stream = yyjson_arr_get_first(ioc_cell_outputs(cell(w, 86)));
     g_assert_true(yyjson_equals_str(yyjson_obj_get(stream, "text"), "S08 peak: 77 cm\n"));
     yyjson_val *display = yyjson_arr_get_first(ioc_cell_outputs(cell(w, 84)));

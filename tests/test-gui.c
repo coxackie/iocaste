@@ -8,6 +8,7 @@
 #include "recovery.h"
 #include "report.h"
 #include "tex.h"
+#include "test-tools.h"
 
 #include <epoxy/gl.h>
 
@@ -1611,13 +1612,14 @@ static void offline_driver(void)
         "IOC_M10_NOTEBOOK", "IOC_M10_CHOICES", "IOC_M10_SCIENCE",
     };
     g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE);
-    const char *args[5 + G_N_ELEMENTS(selectors) + 1] = {
-        "python3", "-IB", "tests/broadway.py", "printenv", "IOC_CELL_POINTER",
+    g_autofree char *broadway = test_tool("broadway");
+    const char *args[3 + G_N_ELEMENTS(selectors) + 1] = {
+        broadway, "printenv", "IOC_CELL_POINTER",
     };
     g_subprocess_launcher_setenv(launcher, "IOC_CELL_POINTER", "pointer", TRUE);
     for (guint i = 0; i < G_N_ELEMENTS(selectors); i++) {
         g_subprocess_launcher_setenv(launcher, selectors[i], "1", TRUE);
-        args[5 + i] = selectors[i];
+        args[3 + i] = selectors[i];
     }
     g_autoptr(GSubprocess) flags = g_subprocess_launcher_spawnv(launcher, args, NULL);
     g_assert_nonnull(flags);
@@ -1626,9 +1628,8 @@ static void offline_driver(void)
     g_assert_cmpint(g_subprocess_get_exit_status(flags), ==, 1); /* Some names absent. */
     g_assert_true(g_str_has_suffix(output, "pointer\n"));
 
-    g_autofree char *binary = g_test_build_filename(G_TEST_BUILT, "test-gui", NULL);
-    g_autoptr(GSubprocess) suite = g_subprocess_launcher_spawn(launcher, NULL,
-        "python3", "-IB", "tests/broadway.py", binary, "-l", NULL);
+    g_autofree char *binary = test_tool("test-gui");
+    g_autoptr(GSubprocess) suite = g_subprocess_launcher_spawn(launcher, NULL, broadway, binary, "-l", NULL);
     g_assert_nonnull(suite);
     g_autofree char *listing = NULL;
     g_assert_true(g_subprocess_communicate_utf8(suite, NULL, NULL, &listing, NULL, NULL));
@@ -4166,22 +4167,35 @@ static void check_ordered(IocWindow *window)
     g_assert_null(output_at(window, 2, 0));
 }
 
+/* Keep the cell's final expression (PID, callback count, etc.) separate
+ * from the kernel observations printed in the same execution. */
+static const char *probe_result(IocWindow *window, guint index, const char *observations)
+{
+    GtkWidget *stream = output_at(window, index, 0);
+    GtkWidget *result = output_at(window, index, 1);
+    g_assert_true(GTK_IS_LABEL(stream));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(stream)), ==, observations);
+    g_assert_true(GTK_IS_LABEL(result));
+    g_assert_null(output_at(window, index, 2));
+    return gtk_label_get_text(GTK_LABEL(result));
+}
+
 static void m1_recovery(IocWindow *window)
 {
     /* Exercise child loss only after publishing the interchange notebook. */
-    run_text(window, 0, "import os; assert x == 41; os.getpid()");
+    run_text(window, 0, "import os; print(repr(x)); os.getpid()");
     wait_idle(window);
-    g_autofree char *pid = g_strdup(preview(window, 0));
+    g_autofree char *pid = g_strdup(probe_result(window, 0, "41\n"));
     run_text(window, 0, "os._exit(0)");
     WAIT_UNTIL(window->phase == IOC_OFF && dialog(window));
-    g_assert_cmpstr(preview(window, 0), ==, pid);
+    g_assert_cmpstr(probe_result(window, 0, "41\n"), ==, pid);
     assert_reaped(pid);
     respond(window, "close");
     WAIT_UNTIL(!dialog(window));
-    gtk_text_buffer_set_text(buffer(window, 0), "import os; assert 'x' not in globals(); os.getpid()", -1);
+    gtk_text_buffer_set_text(buffer(window, 0), "import os; print('x' in globals()); os.getpid()", -1);
     action(window, "win.run");
     wait_idle(window);
-    g_autofree char *fresh = g_strdup(preview(window, 0));
+    g_autofree char *fresh = g_strdup(probe_result(window, 0, "False\n"));
     action(window, "win.shutdown");
     WAIT_UNTIL(window->phase == IOC_OFF);
     assert_reaped(fresh);
@@ -4926,7 +4940,7 @@ static IocWindow *m10_setup(void)
 
 /* Keep explicit kernel checks separate from the fixture and from snapshots
  * taken across GTK edits. Only these executions should advance the count. */
-static void m10_probe(IocWindow *window, guint64 count, const char *code)
+static const char *m10_read(IocWindow *window, guint64 count, const char *code)
 {
     if (ioc_notebook_count(window->book) == M10_PROBE) {
         ioc_editor_focus(window, M10_PALETTE);
@@ -4934,8 +4948,15 @@ static void m10_probe(IocWindow *window, guint64 count, const char *code)
     }
     run_text(window, M10_PROBE, code);
     m7_finished(window, M10_PROBE, count);
-    g_assert_cmpstr(preview(window, M10_PROBE), ==, "");
-    g_assert_null(output_at(window, M10_PROBE, 0));
+    g_assert_null(output_at(window, M10_PROBE, 1));
+    return preview(window, M10_PROBE);
+}
+
+static void m10_probe(IocWindow *window, guint64 count, const char *code, const char *expected)
+{
+    g_assert_cmpstr(m10_read(window, count, code), ==, expected);
+    if (!*expected)
+        g_assert_null(output_at(window, M10_PROBE, 0));
 }
 
 static void m10_python_panel(void)
@@ -5083,7 +5104,7 @@ static void m10_python_interact(void)
     check_widget_view(window, M10_MANUAL, 0, "display_data");
     m10_probe(window, 4,
         "import warnings\n"
-        "from unittest.mock import Mock, call\n"
+        "from unittest.mock import Mock\n"
         "auto.widget.f = Mock(wraps=auto.widget.f)\n"
         "manual.widget.f = Mock(wraps=manual.widget.f)\n"
         "text = manual.widget.children[0]\n"
@@ -5091,7 +5112,7 @@ static void m10_python_interact(void)
         "submitted = []\n"
         "with warnings.catch_warnings():\n"
         "    warnings.simplefilter('ignore', DeprecationWarning)\n"
-        "    text.on_submit(lambda owner: submitted.append((owner.value, manual.widget.result)))");
+        "    text.on_submit(lambda owner: submitted.append((owner.value, manual.widget.result)))", "");
     g_autofree char *before = ioc_notebook_serialize(window->book, NULL);
     g_assert_cmpstr(widget_text(window, M10_AUTO), ==, "'y: 4'");
     m10_choose_second(window, M10_AUTO, "exponent", "Square", "Cube");
@@ -5114,10 +5135,9 @@ static void m10_python_interact(void)
     wait_widgets(window);
     check_unchanged(window, before);
     m10_probe(window, 5,
-        "assert auto.widget.result == 'Δ: 8' and auto.widget.f.call_count == 2\n"
-        "manual.widget.f.assert_called_once_with(label='π', exponent=3)\n"
-        "text.set_state.assert_called_once_with({'value': 'π'})\n"
-        "assert submitted == [('π', 'π: 8')]");
+        "print((auto.widget.result, auto.widget.f.call_count), list(manual.widget.f.call_args_list),\n"
+        "      list(text.set_state.call_args_list), submitted, sep='\\n')",
+        "('Δ: 8', 2)\n[call(label='π', exponent=3)]\n[call({'value': 'π'})]\n[('π', 'π: 8')]\n");
 
     g_autofree char *committed = ioc_notebook_serialize(window->book, NULL);
     widget_click(window, M10_MANUAL, "Run Interact");
@@ -5125,8 +5145,8 @@ static void m10_python_interact(void)
     g_assert_cmpstr(widget_text(window, M10_MANUAL), ==, "'π: 8'");
     check_unchanged(window, committed);
     m10_probe(window, 6,
-        "assert manual.widget.f.call_args_list == [call(label='π', exponent=3)] * 2\n"
-        "assert submitted == [('π', 'π: 8')]");
+        "print(list(manual.widget.f.call_args_list), submitted, sep='\\n')",
+        "[call(label='π', exponent=3), call(label='π', exponent=3)]\n[('π', 'π: 8')]\n");
     m7_stop(window);
 }
 
@@ -5159,8 +5179,8 @@ static void m10_python_selection(void)
     check_widget_view(window, M10_SELECTION, 1, "display_data");
     /* Trait observers alone would miss a duplicate send of the current index. */
     m10_probe(window, 3,
-        "from unittest.mock import Mock, call\n"
-        "choice.set_state = Mock(wraps=choice.set_state)");
+        "from unittest.mock import Mock\n"
+        "choice.set_state = Mock(wraps=choice.set_state)", "");
     g_autofree char *before = ioc_notebook_serialize(window->book, NULL);
     m10_shared(window, 2, "<x> & π", 3, TRUE, "sample 33\n");
     gtk_drop_down_set_selected(GTK_DROP_DOWN(m10_choice(window, 0)), 0);
@@ -5171,13 +5191,13 @@ static void m10_python_selection(void)
     m10_shared(window, 1, "same", 3, TRUE, "sample 22\n");
     check_unchanged(window, before);
 
-    m10_probe(window, 4, "assert choice.value == 22\nchoice.disabled = True\nchoice.options = [('only', 44)]");
+    m10_probe(window, 4, "print(repr(choice.value))\nchoice.disabled = True\nchoice.options = [('only', 44)]", "22\n");
     m10_shared(window, 0, "only", 1, FALSE, "sample 44\n");
-    m10_probe(window, 5, "choice.options = [('only', 55)]\nassert choice.value == 55");
+    m10_probe(window, 5, "choice.options = [('only', 55)]\nprint(repr(choice.value))", "55\n");
     m10_shared(window, 0, "only", 1, FALSE, "sample 55\n");
-    m10_probe(window, 6, "choice.options = ()");
+    m10_probe(window, 6, "choice.options = ()", "");
     m10_shared(window, GTK_INVALID_LIST_POSITION, NULL, 0, FALSE, "sample None\n");
-    m10_probe(window, 7, "choice.options = [('one', 1), ('two', 2)]\nchoice.disabled = False");
+    m10_probe(window, 7, "choice.options = [('one', 1), ('two', 2)]\nchoice.disabled = False", "");
     m10_shared(window, GTK_INVALID_LIST_POSITION, NULL, 2, TRUE, "sample None\n");
 
     g_autofree char *refilled = ioc_notebook_serialize(window->book, NULL);
@@ -5189,9 +5209,8 @@ static void m10_python_selection(void)
     m10_shared(window, GTK_INVALID_LIST_POSITION, NULL, 2, TRUE, "sample None\n");
     check_unchanged(window, refilled);
     m10_probe(window, 8,
-        "assert choice.value is None and choice.index is None\n"
-        "edits = [call({'index': i}) for i in (0, 1, 1, None)]\n"
-        "assert choice.set_state.call_args_list == edits, choice.set_state.call_args_list");
+        "print((choice.value, choice.index), list(choice.set_state.call_args_list))",
+        "(None, None) [call({'index': 0}), call({'index': 1}), call({'index': 1}), call({'index': None})]\n");
     m7_stop(window);
 }
 
@@ -5257,9 +5276,10 @@ static void m10_selection_repair(void)
     WAIT_UNTIL(!widget_part(output_at(window, 0, 1), GTK_TYPE_DROP_DOWN, NULL));
     g_assert_nonnull(widget_part(output_at(window, 0, 1), GTK_TYPE_LABEL, NULL));
     m10_dropdown(fixed, 0, "A");
-    run_text(window, 1, "assert s.value == 4\nfor item in d[2:]: mismatch(item)\nd[2].close()");
+    run_text(window, 1, "print(repr(s.value))\nfor item in d[2:]: mismatch(item)\nd[2].close()");
     m7_finished(window, 1, 4);
-    g_assert_null(output_at(window, 1, 0));
+    g_assert_cmpstr(preview(window, 1), ==, "4\n");
+    g_assert_null(output_at(window, 1, 1));
     g_assert_null(widget_part(output_at(window, 0, 2), GTK_TYPE_DROP_DOWN, NULL));
     GtkWidget *waiting = widget_part(output_at(window, 0, 3), GTK_TYPE_DROP_DOWN, NULL);
     g_assert_nonnull(waiting);
@@ -5305,14 +5325,15 @@ static void m10_text_barriers(void)
     ioc_editor_focus(window, 0);
     wait_widgets(window);
     check_unchanged(window, before);
+    const char *expected =
+        "[('value', 'π <&> \"\\\\'), ('submit', 'π <&> \"\\\\'), ('value', ''), ('submit', ''), "
+        "('value', 'reject'), ('value', 'reset'), ('value', 'blur')] 'blur'\n";
     add_code(window,
-        "expected = [(event,v) for v in ('π <&> \"\\\\', '') for event in ('value','submit')]\n"
-        "expected += [('value',v) for v in ('reject','reset','blur')]\n"
-        "assert events == expected, events\n"
+        "print(events, repr(t.value))\n"
         "t.comm.send(dict(method='update', state={'padding':'x'*63000}, buffer_paths=[]))");
     m7_run(window, 1, 2);
-    g_assert_cmpstr(preview(window, 1), ==, "");
-    g_assert_null(output_at(window, 1, 0));
+    g_assert_cmpstr(preview(window, 1), ==, expected);
+    g_assert_null(output_at(window, 1, 1));
     /* A valid text literal that would exceed the merged model budget must
      * not submit the previous value instead. */
     g_autofree char *large = g_strnfill(3600, 'x');
@@ -5320,10 +5341,10 @@ static void m10_text_barriers(void)
     g_signal_emit_by_name(entry, "activate");
     wait_widgets(window);
     g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "blur");
-    run_text(window, 1, "assert events == expected and t.value == 'blur', events");
+    run_text(window, 1, "print(events, repr(t.value))");
     m7_finished(window, 1, 3);
-    g_assert_cmpstr(preview(window, 1), ==, "");
-    g_assert_null(output_at(window, 1, 0));
+    g_assert_cmpstr(preview(window, 1), ==, expected);
+    g_assert_null(output_at(window, 1, 1));
     m7_stop(window);
 }
 
@@ -5357,7 +5378,7 @@ static void m10_python_choices(void)
     m10_probe(window, 3,
         "from unittest.mock import Mock\n"
         "method.set_state = Mock(wraps=method.set_state)\n"
-        "grid.set_state = Mock(wraps=grid.set_state)");
+        "grid.set_state = Mock(wraps=grid.set_state)", "");
     add_code(window, "display(method, grid)");
     const guint choices = M10_PROBE + 1;
     m7_run(window, choices, 4);
@@ -5369,16 +5390,15 @@ static void m10_python_choices(void)
     g_assert_nonnull(widget_part(output_box(window, choices), GTK_TYPE_LABEL, "Fine"));
     check_unchanged(window, before);
     m10_probe(window, 5,
-        "assert (method.value, grid.value) == (1, 16)\n"
+        "print((method.value, grid.value))\n"
         "method.index = None\n"
-        "grid.options = [('Small', 2), ('Large', 32)]");
+        "grid.options = [('Small', 2), ('Large', 32)]", "(1, 16)\n");
     m10_fit(window, choices, GTK_INVALID_LIST_POSITION);
     widget_scale(window, choices, "Grid", 0);
     g_assert_nonnull(widget_part(output_box(window, choices), GTK_TYPE_LABEL, "Small"));
     m10_probe(window, 6,
-        "assert method.value is None and grid.value == 2\n"
-        "method.set_state.assert_called_once_with({'index': 1})\n"
-        "grid.set_state.assert_called_once_with({'index': 1})");
+        "print((method.value, grid.value), list(method.set_state.call_args_list), list(grid.set_state.call_args_list))",
+        "(None, 2) [call({'index': 1})] [call({'index': 1})]\n");
     m7_stop(window);
 }
 
@@ -5441,7 +5461,7 @@ static void m10_python_capture(void)
     IocWindow *window = m10_setup();
     m7_run(window, M10_CAPTURE, 2);
     check_widget_view(window, M10_CAPTURE, 0, "display_data");
-    m10_probe(window, 3, "from unittest.mock import Mock\nspan.set_state = Mock(wraps=span.set_state)");
+    m10_probe(window, 3, "from unittest.mock import Mock\nspan.set_state = Mock(wraps=span.set_state)", "");
     g_autofree char *before = ioc_notebook_serialize(window->book, NULL);
     m10_summary(window, "degree 0, grid 4, rows (2, 8)\n", "$\\displaystyle N = 7$");
     m10_linear(window, M10_CAPTURE);
@@ -5452,8 +5472,8 @@ static void m10_python_capture(void)
     m10_summary(window, "degree 1, grid 16, rows (3, 7)\n", "$\\displaystyle N = 5$");
     check_unchanged(window, before);
     m10_probe(window, 4,
-        "assert (method.value, grid.value, span.value) == (1, 16, (3, 7))\n"
-        "span.set_state.assert_called_once_with({'value': [3, 7]})");
+        "print((method.value, grid.value, span.value), list(span.set_state.call_args_list))",
+        "(1, 16, (3, 7)) [call({'value': [3, 7]})]\n");
     m7_stop(window);
 }
 
@@ -5501,6 +5521,16 @@ static GdkTexture *m10_statistic(IocWindow *window, const char *math)
     return panel_texture(gtk_widget_get_next_sibling(first), NULL);
 }
 
+/* Compare runtime-dependent values (callable identities and palettes) in C
+ * without relying on IPython's pretty-printing or a particular library version. */
+static GStrv m10_lines(IocWindow *window, guint64 count, const char *code, guint n)
+{
+    GStrv lines = g_strsplit(m10_read(window, count, code), "\n", -1);
+    g_assert_cmpuint(g_strv_length(lines), ==, n + 1);
+    g_assert_cmpstr(lines[n], ==, "");
+    return lines;
+}
+
 static void m10_python_lab(void)
 {
     IocWindow *window = open_window("tests/fixtures/m10a-python.ipynb");
@@ -5509,7 +5539,7 @@ static void m10_python_lab(void)
     m10_probe(window, 10,
         "from unittest.mock import Mock\n"
         "interval = stats.children[1]\n"
-        "interval.set_state = Mock(wraps=interval.set_state)");
+        "interval.set_state = Mock(wraps=interval.set_state)", "");
     g_autofree char *before = ioc_notebook_serialize(window->book, NULL);
     g_autoptr(GBytes) mean = pixels(m10_statistic(window, "$\\displaystyle s = 0.29$"));
     m10_choose_second(window, M10_STATISTICS, "stat", "Mean", "Median");
@@ -5526,12 +5556,31 @@ static void m10_python_lab(void)
     g_autoptr(GBytes) median = pixels(m10_statistic(window, "$\\displaystyle s = 16$"));
     g_assert_false(g_bytes_equal(mean, median));
     check_unchanged(window, before);
-    m10_probe(window, 11,
-        "assert stats.kwargs == dict(stat=np.median, interval=(1.5, 6.5), scale=False)\n"
-        "interval.set_state.assert_called_once_with({'value': [1.5, 6.5]})\n"
-        "formula, plot = stats.out.outputs\n"
-        "assert 'text/latex' in formula['data'] and 'image/png' in plot['data']");
+    g_auto(GStrv) lines = m10_lines(window, 11,
+        "import json\n"
+        "kw = stats.kwargs\n"
+        "print(id(kw['stat']), id(np.median), sep='\\n')\n"
+        "print(sorted(kw), (kw['interval'], kw['scale']))\n"
+        "print(list(interval.set_state.call_args_list))\n"
+        "print(json.dumps([dict.fromkeys(record['data']) for record in stats.out.outputs]))", 5);
+    g_assert_cmpstr(lines[0], ==, lines[1]);
+    g_assert_cmpstr(lines[2], ==, "['interval', 'scale', 'stat'] ((1.5, 6.5), False)");
+    g_assert_cmpstr(lines[3], ==, "[call({'value': [1.5, 6.5]})]");
+    yyjson_doc *doc = yyjson_read(lines[4], strlen(lines[4]), 0);
+    g_assert_nonnull(doc);
+    yyjson_val *records = yyjson_doc_get_root(doc);
+    g_assert_cmpuint(yyjson_arr_size(records), ==, 2);
+    g_assert_nonnull(yyjson_obj_get(yyjson_arr_get(records, 0), "text/latex"));
+    g_assert_nonnull(yyjson_obj_get(yyjson_arr_get(records, 1), "image/png"));
+    yyjson_doc_free(doc);
     m7_stop(window);
+}
+
+static void m10_check_reds(IocWindow *window, guint64 count)
+{
+    g_auto(GStrv) colors = m10_lines(window, count,
+        "print(list(palette), list(sns.color_palette('Reds', len(palette))), sep='\\n')", 2);
+    g_assert_cmpstr(colors[0], ==, colors[1]);
 }
 
 static void m10_python_palette(void)
@@ -5545,8 +5594,7 @@ static void m10_python_palette(void)
     g_autoptr(GBytes) reds = widget_pixels(window, M10_PALETTE, NULL);
     g_assert_false(g_bytes_equal(greys, reds));
     check_unchanged(window, before);
-    const char *check_reds = "assert list(palette) == list(sns.color_palette('Reds', len(palette)))";
-    m10_probe(window, 3, check_reds);
+    m10_check_reds(window, 3);
 
     /* On the audited stack the magic changes the backend name. Seaborn's
      * first PNG then belongs to the cell, not the already-released Output. */
@@ -5572,7 +5620,7 @@ static void m10_python_palette(void)
     g_autoptr(GBytes) kept = pixels(texture_at(window, M10_PALETTE, 1));
     g_assert_true(g_bytes_equal(outside, kept));
     check_unchanged(window, released);
-    m10_probe(window, 6, check_reds);
+    m10_check_reds(window, 6);
     m7_stop(window);
 }
 
@@ -5606,10 +5654,10 @@ static void m7_continuous_python(void)
     widget_scale(window, 0, "sweep", STEPS);
     g_assert_cmpstr(widget_text(window, 0), ==, "100");
 
-    add_code(window, "assert s.value == moves[-1] == s.max\nlen(moves)");
+    add_code(window, "print((s.value, moves[-1], s.max))\nlen(moves)");
     m7_run(window, 1, 2);
     char *end;
-    guint64 calls = g_ascii_strtoull(preview(window, 1), &end, 10);
+    guint64 calls = g_ascii_strtoull(probe_result(window, 1, "(100, 100, 100)\n"), &end, 10);
     g_assert_cmpstr(end, ==, "");
     g_test_message("Continuous sweep: %" G_GUINT64_FORMAT "/%u callbacks, final value in %.1f ms "
                    "(%.1f ms after last edit)", calls, (guint)STEPS, (done - start) / 1000., (done - last) / 1000.);
@@ -5717,10 +5765,10 @@ static void m7_python(void)
     slide(window, PLOT, "x", 2.5, 4);
     g_autoptr(GBytes) survivor = widget_pixels(window, PLOT, "4² = 16");
     g_assert_false(g_bytes_equal(point, survivor));
-    run_text(window, PROBE, "assert visits == [2, 7] and x.value == 4 and moves[-1] == 3\nlen(moves)");
+    run_text(window, PROBE, "print((visits, x.value, moves[-1]))\nlen(moves)");
     m7_finished(window, PROBE, 8);
     char *end;
-    guint64 calls = g_ascii_strtoull(preview(window, PROBE), &end, 10);
+    guint64 calls = g_ascii_strtoull(probe_result(window, PROBE, "([2, 7], 4.0, 3.0)\n"), &end, 10);
     g_assert_cmpstr(end, ==, "");
     g_assert_cmpuint(calls, >, 0);
     g_assert_cmpuint(calls, <, STEPS);
@@ -5986,10 +6034,9 @@ static void m7_python_capture(void)
     m7_finished(window, 0, 3);
     g_assert_cmpstr(preview(window, 0), ==, "outside\n");
     run_text(window, 1,
-        "assert left.outputs[0]['text'].splitlines() == ['first', 'last']\n"
-        "assert right.outputs[0]['text'].splitlines() == ['inner']\n42");
+        "print(left.outputs[0]['text'].splitlines(), right.outputs[0]['text'].splitlines())\n42");
     m7_finished(window, 1, 4);
-    g_assert_cmpstr(preview(window, 1), ==, "42");
+    g_assert_cmpstr(probe_result(window, 1, "['first', 'last'] ['inner']\n"), ==, "42");
     run_text(window, 0,
         "broken = w.Output()\n"
         "print('before', flush=True)\n"
