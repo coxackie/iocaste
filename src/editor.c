@@ -54,17 +54,91 @@ static void clear_selection(IocWindow *self)
     mark_cells(self, old);
 }
 
-static void select_set(IocWindow *self, const GtkBitset *set, guint anchor, guint last)
+static GtkViewport *viewport(IocWindow *self)
+{
+    return GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
+}
+
+static gboolean in_view(IocWindow *self, GtkWidget *widget, graphene_rect_t *bounds)
+{
+    return gtk_widget_get_mapped(widget) && gtk_widget_compute_bounds(widget, self->scroll, bounds) &&
+           bounds->size.height > 0 && bounds->origin.y + bounds->size.height > 0 &&
+           bounds->origin.y < gtk_widget_get_height(self->scroll);
+}
+
+static GtkWidget *first_visible(IocWindow *self, graphene_rect_t *bounds)
+{
+    for (guint i = 0; i < self->rows->len; i++) {
+        GtkWidget *card = card_at(self, i);
+        if (in_view(self, card, bounds))
+            return card;
+    }
+    return NULL;
+}
+
+static void forget(IocWindow *self, GtkWidget *card)
+{
+    if (g_queue_remove(&self->back, card))
+        g_object_set_data(G_OBJECT(card), "back-position", NULL);
+    if (self->find_origin == card)
+        self->find_origin = NULL;
+}
+
+typedef enum { VISIT_SELECT, VISIT_JUMP, VISIT_MATCH } Visit;
+
+static void visit(IocWindow *self, GtkWidget *destination, Visit kind)
+{
+    GtkWidget *from = self->visited;
+    if (kind != VISIT_MATCH)
+        self->find_origin = NULL;
+    if (kind == VISIT_SELECT && from == destination)
+        return;
+
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scroll));
+    double value = gtk_adjustment_get_value(adj);
+    graphene_rect_t bounds;
+    /* Closing Go To can already have requested a scroll back to the editor.
+     * Use what is still displayed, excluding both the last visit's frame
+     * and its pending adjustment when jumping again before layout settles. */
+    double offset = gtk_widget_compute_bounds(gtk_viewport_get_child(viewport(self)), self->scroll, &bounds) ?
+                    -bounds.origin.y : value;
+    gboolean visible = from && in_view(self, from, &bounds);
+    if (from && !visible && kind != VISIT_SELECT &&
+        ABS(offset - self->visit_offset) >= 1 && ABS(offset - self->visit_value) >= 1) {
+        GtkWidget *top = first_visible(self, &bounds);
+        if (top && (top != destination || bounds.size.height > gtk_adjustment_get_page_size(adj))) {
+            from = top;
+            visible = TRUE;
+        }
+    }
+    self->visit_offset = offset;
+    self->visit_value = value;
+    self->visited = destination;
+    if (from != destination)
+        forget(self, destination);
+    else if (!visible || bounds.size.height <= gtk_adjustment_get_page_size(adj) ||
+             (kind == VISIT_JUMP && bounds.origin.y >= 0))
+        return;  /* Only a tall card can have a distinct in-cell return. */
+
+    if (!from || from == self->find_origin)
+        return;
+    forget(self, from);
+    if (visible)
+        g_object_set_data_full(G_OBJECT(from), "back-position", g_memdup2(&bounds, sizeof bounds), g_free);
+    g_queue_push_head(&self->back, from);
+    /* Reserve one of the existing slots for the start of a Find traversal. */
+    if (kind == VISIT_MATCH && !self->find_origin)
+        self->find_origin = from;
+    if (self->back.length > 32) {
+        GList *tail = self->back.tail;
+        forget(self, tail->data == self->find_origin ? tail->prev->data : tail->data);
+    }
+}
+
+static void select_set(IocWindow *self, const GtkBitset *set, guint anchor, guint last, Visit kind)
 {
     GtkWidget *destination = card_at(self, last);
-    if (destination != self->visited) {
-        g_queue_remove(&self->back, destination);
-        if (self->visited)
-            g_queue_push_head(&self->back, self->visited);
-        if (self->back.length > 32)
-            g_queue_pop_tail(&self->back);
-        self->visited = destination;
-    }
+    visit(self, destination, kind);
     GtkWidget *active = card_at(self, self->selected);
     if (active && active != destination)
         gtk_widget_remove_css_class(active, "active-cell");
@@ -81,11 +155,11 @@ static void select_set(IocWindow *self, const GtkBitset *set, guint anchor, guin
     ioc_window_update(self);
 }
 
-static void select_cells(IocWindow *self, guint anchor, guint last)
+static void select_cells(IocWindow *self, guint anchor, guint last, Visit kind)
 {
     guint first = MIN(anchor, last);
     g_autoptr(GtkBitset) set = gtk_bitset_new_range(first, self->rows->len ? MAX(anchor, last) - first + 1 : 0);
-    select_set(self, set, anchor, last);
+    select_set(self, set, anchor, last, kind);
 }
 
 static GtkWidget *preview_for(GtkWidget *card)
@@ -96,7 +170,7 @@ static GtkWidget *preview_for(GtkWidget *card)
 typedef enum { SCROLL_FOCUS, SCROLL_PAGE, SCROLL_CARET } ScrollMode;
 
 struct IocScroll {
-    GtkWidget *target;
+    GtkWidget *target, *keep_focus;
     guint frames;
     gulong resize;
     ScrollMode mode;
@@ -115,6 +189,7 @@ static void cancel_scroll(IocWindow *self)
         GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(self->scroll));
         g_clear_signal_handler(&pending->resize, adj);
         g_clear_weak_pointer(&pending->target);
+        g_clear_weak_pointer(&pending->keep_focus);
         g_free(pending);
     }
 }
@@ -138,6 +213,33 @@ void ioc_editor_cancel_jump(IocWindow *self)
         g_object_set_data(G_OBJECT(self), "iocaste-jump", NULL);
     cancel_scroll(self);
     ioc_find_interrupt_navigation(self);
+}
+
+/* The outer viewport, not GtkTextView, owns the notebook scroll. */
+static void caret_bounds(IocWindow *self, GtkWidget *target, graphene_rect_t *bounds)
+{
+    GtkTextView *view = GTK_TEXT_VIEW(target);
+    GdkRectangle r;
+    gtk_text_view_get_cursor_locations(view, NULL, &r, NULL);
+    gtk_text_view_buffer_to_window_coords(view, GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
+    bounds->origin.y += r.y * (self->zoom / 100.);
+    bounds->size.height = r.height * (self->zoom / 100.);
+}
+
+/* For a tall editor it is the insertion line, not just some part of the
+ * source, that must already be visible to follow it through a mode change. */
+static gboolean focus_bounds(IocWindow *self, GtkWidget *target, graphene_rect_t *bounds)
+{
+    if (!gtk_widget_get_mapped(target) || !gtk_widget_compute_bounds(target, self->scroll, bounds) ||
+        bounds->size.height <= 0)
+        return FALSE;
+    if (bounds->size.height > gtk_widget_get_height(self->scroll) - 24) {
+        if (GTK_IS_TEXT_VIEW(target))
+            caret_bounds(self, target, bounds);
+        else
+            bounds->size.height = 1;  /* Don't rewind a partly read preview. */
+    }
+    return TRUE;
 }
 
 /* GtkViewport scrolls on focus, but newly constructed targets have no
@@ -170,33 +272,31 @@ static gboolean finish_scroll(GtkWidget *scroll, GdkFrameClock *clock, gpointer 
         return G_SOURCE_REMOVE;
     }
     double y = value + bounds.origin.y;
+    double desired = value;
+    double page = gtk_adjustment_get_page_size(adj);
     if (caret) {
-        /* The outer viewport, not GtkTextView, owns the notebook scroll.
-         * Measure the insertion line after wrapping and status-row layout. */
-        GtkTextView *view = GTK_TEXT_VIEW(pending->target);
-        GdkRectangle r;
-        gtk_text_view_get_cursor_locations(view, NULL, &r, NULL);
-        gtk_text_view_buffer_to_window_coords(view, GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
-        /* Keep the editor in place when a notice appears or disappears
-         * above it. Move only as far as needed for a new insertion line. */
-        double page = gtk_adjustment_get_page_size(adj);
-        double scale = self->zoom / 100.;
-        double line = y + r.y * scale;
-        gtk_adjustment_set_value(adj, CLAMP(y - pending->offset, line + r.height * scale + 12 - page, line - 12));
+        /* Keep the editor in place when a notice appears or disappears above it. */
+        desired = y - pending->offset;
+        caret_bounds(self, pending->target, &bounds);
     } else if (anchor) {
         /* Keep a visible gap in viewport pixels, but preserve the fraction
          * already read inside a tall card as it scales and wraps. */
         double offset = pending->offset;
         if (offset < 0)
             offset *= bounds.size.height / pending->anchor_height;
-        gtk_adjustment_set_value(adj, y - MAX(offset, 1 - bounds.size.height));
-    } else {
-        double page = gtk_adjustment_get_page_size(adj);
-        double height = MIN(bounds.size.height, page - 24);
-        gtk_adjustment_set_value(adj, CLAMP(value, y + height + 12 - page, y - 12));
+        desired = y - CLAMP(offset, 1 - bounds.size.height, page - 24);
     }
+    if (!anchor || (pending->keep_focus && gtk_widget_is_focus(pending->keep_focus) &&
+                    focus_bounds(self, pending->keep_focus, &bounds))) {
+        double height = MIN(bounds.size.height, page - 24);
+        double top = value + bounds.origin.y;
+        desired = CLAMP(desired, top + height + 12 - page, top - 12);
+    }
+    gtk_adjustment_set_value(adj, desired);
     if (self->scroll_target == pending) {
         pending->value = gtk_adjustment_get_value(adj);
+        if (!anchor || pending->target == self->visited)
+            self->visit_offset = self->visit_value = pending->value;
         if (settling)
             return G_SOURCE_CONTINUE;
         pending->offset = y - pending->value;
@@ -231,6 +331,12 @@ static void defer_scroll(IocWindow *self, GtkWidget *target, ScrollMode mode, do
     self->scroll_tick = gtk_widget_add_tick_callback(self->scroll, finish_scroll, self, NULL);
 }
 
+static void anchor_page(IocWindow *self, GtkWidget *card, const graphene_rect_t *bounds)
+{
+    defer_scroll(self, card, SCROLL_PAGE, bounds->origin.y);
+    self->scroll_target->anchor_height = bounds->size.height;
+}
+
 static GtkWidget *focus_target(IocWindow *self, guint index)
 {
     GtkWidget *card = card_at(self, index);
@@ -243,7 +349,7 @@ static GtkWidget *focus_target(IocWindow *self, guint index)
 
 static gboolean focus_without_scroll(IocWindow *self, GtkWidget *target)
 {
-    GtkViewport *view = GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
+    GtkViewport *view = viewport(self);
     gtk_viewport_set_scroll_to_focus(view, FALSE);
     gboolean focused = gtk_widget_grab_focus(target);
     gtk_viewport_set_scroll_to_focus(view, TRUE);
@@ -255,13 +361,13 @@ void ioc_editor_select_range(IocWindow *self, guint anchor, guint last)
     ioc_editor_cancel_jump(self);
     guint count = ioc_notebook_count(self->book);
     if (!count) {
-        select_cells(self, 0, 0);
+        select_cells(self, 0, 0, VISIT_SELECT);
         return;
     }
     if (MAX(anchor, last) >= count)
         return;
     ioc_editor_ensure(self, MAX(anchor, last));
-    select_cells(self, anchor, last);
+    select_cells(self, anchor, last, VISIT_SELECT);
     ioc_editor_refocus(self);
 }
 
@@ -272,7 +378,7 @@ void ioc_editor_select_set(IocWindow *self, const GtkBitset *set, guint anchor, 
         return;
     ioc_editor_cancel_jump(self);
     ioc_editor_ensure(self, gtk_bitset_get_maximum(set));
-    select_set(self, set, anchor, last);
+    select_set(self, set, anchor, last, VISIT_SELECT);
     ioc_editor_refocus(self);
 }
 
@@ -282,10 +388,18 @@ void ioc_editor_context(IocWindow *self, guint index)
         return;
     ioc_editor_cancel_jump(self);
     if (!gtk_bitset_contains(self->selection, index))
-        select_cells(self, index, index);
+        select_cells(self, index, index, VISIT_SELECT);
     else if (index != self->selected)
-        select_set(self, self->selection, self->anchor, index);
+        select_set(self, self->selection, self->anchor, index, VISIT_SELECT);
     focus_without_scroll(self, focus_target(self, index));
+}
+
+void ioc_editor_refocus_in_place(IocWindow *self)
+{
+    self->find_origin = NULL;
+    cancel_scroll(self);
+    if (gtk_bitset_contains(self->selection, self->selected))
+        focus_without_scroll(self, focus_target(self, self->selected));
 }
 
 void ioc_editor_refocus(IocWindow *self)
@@ -326,7 +440,7 @@ static void focus_enter(GtkEventControllerFocus *controller, GtkWidget *card)
     if (index != self->selected || pending_jump(self))
         ioc_editor_cancel_jump(self);
     if (index != self->selected)
-        select_cells(self, index, index);
+        select_cells(self, index, index, VISIT_SELECT);
     ioc_cell_menu_focus(self, card);
 }
 
@@ -396,7 +510,7 @@ static void toggle_cell(IocWindow *self, guint index, gboolean extend, gboolean 
         if (index == anchor)
             anchor = last;
     }
-    select_set(self, set, anchor, last);
+    select_set(self, set, anchor, last, VISIT_SELECT);
     if (reveal)
         ioc_editor_refocus(self);
     else
@@ -434,7 +548,7 @@ static void cell_clicked(GtkGestureClick *gesture, int presses, double x, double
         ioc_editor_select_range(self, self->anchor, index);
     } else if (editor) {
         if (!extend && index == self->selected && gtk_bitset_get_size(self->selection) > 1)
-            select_cells(self, index, index);
+            select_cells(self, index, index, VISIT_SELECT);
     } else if (target == preview_for(card) && presses == 2) {
         toggle_markdown(NULL, card);
     } else {
@@ -823,7 +937,7 @@ void ioc_editor_show_outputs(IocWindow *self, guint index)
 void ioc_editor_reveal_match(IocWindow *self, guint index, gboolean outputs, gboolean focus)
 {
     show_part(self, index, outputs);
-    select_cells(self, index, index);
+    select_cells(self, index, index, VISIT_MATCH);
     if (focus)
         focus_without_scroll(self, focus_target(self, index));
 }
@@ -1078,17 +1192,10 @@ void ioc_editor_anchor_page(IocWindow *self)
         return;
     }
     /* The user may have scrolled well past the keyboard selection. */
-    for (guint i = 0; i < self->rows->len; i++) {
-        GtkWidget *card = card_at(self, i);
-        graphene_rect_t bounds;
-        if (gtk_widget_get_mapped(card) && gtk_widget_compute_bounds(card, self->scroll, &bounds) &&
-            bounds.size.height > 0 && bounds.origin.y + bounds.size.height > 0 &&
-            bounds.origin.y < gtk_widget_get_height(self->scroll)) {
-            defer_scroll(self, card, SCROLL_PAGE, bounds.origin.y);
-            self->scroll_target->anchor_height = bounds.size.height;
-            break;
-        }
-    }
+    graphene_rect_t bounds;
+    GtkWidget *card = first_visible(self, &bounds);
+    if (card)
+        anchor_page(self, card, &bounds);
 }
 
 void ioc_editor_reading(IocWindow *self, gboolean reading)
@@ -1096,7 +1203,10 @@ void ioc_editor_reading(IocWindow *self, gboolean reading)
     ioc_assist_dismiss(self);
     ioc_editor_cancel_jump(self);
     ioc_editor_anchor_page(self);
-    GtkViewport *view = GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(self->scroll)));
+    graphene_rect_t bounds;
+    gboolean keep = self->scroll_target && focus_bounds(self, focus_target(self, self->selected), &bounds) &&
+                    bounds.origin.y + bounds.size.height > 0 && bounds.origin.y < gtk_widget_get_height(self->scroll);
+    GtkViewport *view = viewport(self);
     gtk_viewport_set_scroll_to_focus(view, FALSE);
     self->reading = reading;
     ioc_quick_bar_layout(self);
@@ -1104,10 +1214,13 @@ void ioc_editor_reading(IocWindow *self, gboolean reading)
         reading_row(self, i);
     name_cells(self, 0, self->rows->len);
     ioc_window_update(self);
-    if (self->rows->len)
-        gtk_widget_grab_focus(focus_target(self, self->selected));
-    else
+    if (self->rows->len) {
+        GtkWidget *target = focus_target(self, self->selected);
+        if (gtk_widget_grab_focus(target) && keep && self->scroll_target)
+            g_set_weak_pointer(&self->scroll_target->keep_focus, target);
+    } else {
         gtk_widget_child_focus(self->toolbar, GTK_DIR_TAB_FORWARD);
+    }
     gtk_viewport_set_scroll_to_focus(view, TRUE);
 }
 
@@ -1248,11 +1361,19 @@ gboolean ioc_editor_defer_jump(IocWindow *self, guint index, IocJumpReady ready)
 static void jump_ready(IocWindow *self, guint index)
 {
     ioc_editor_ensure(self, index);
-    select_cells(self, index, index);
+    GtkWidget *card = card_at(self, index);
+    /* go_recent clears visited for Back only. Take the position before
+     * selection removes this card from the distinct-location queue. */
+    g_autofree graphene_rect_t *position = self->visited ? NULL : g_object_steal_data(G_OBJECT(card), "back-position");
+    select_cells(self, index, index, VISIT_JUMP);
     /* An already allocated editor may still be offscreen, even focused, or
      * have stale coordinates just after revealing a folded ancestor. */
     GtkWidget *target = focus_target(self, index);
-    if (focus_without_scroll(self, target))
+    if (!focus_without_scroll(self, target))
+        return;
+    if (position)
+        anchor_page(self, card, position);
+    else
         defer_scroll(self, target, SCROLL_FOCUS, 0);
 }
 
@@ -1281,7 +1402,7 @@ void ioc_editor_reset(IocWindow *self, IocNotebook *book)
     ioc_find_reset(self);
     ioc_outline_reset(self);
     ioc_structure_reset(self);
-    self->visited = self->last_edit = NULL;
+    self->visited = self->last_edit = self->find_origin = NULL;
     g_queue_clear(&self->back);
     gtk_window_set_focus(GTK_WINDOW(self), NULL);
     while (self->rows->len) {
@@ -1323,7 +1444,7 @@ void ioc_editor_splice(IocWindow *self, guint first, guint remove, guint insert,
             self->last_edit = NULL;
         if (self->visited == card)
             self->visited = NULL;
-        g_queue_remove(&self->back, card);
+        forget(self, card);
         ioc_execution_forget(self, card);
         gtk_box_remove(self->column, gtk_widget_get_parent(card));
     }

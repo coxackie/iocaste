@@ -1,5 +1,7 @@
 #include "find.h"
+#include "broadway.h"
 #include "gui-wait.h"
+#include "navigation.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -103,6 +105,73 @@ static void press(Search *s, guint key, GdkModifierType modifiers)
         }
     }
     g_error("No search key controller");
+}
+
+static gboolean frame(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+{
+    (void)widget;
+    (void)clock;
+    guint *left = data;
+    return --*left > 0;
+}
+
+static void settle(Search *s)
+{
+    guint left = 4;
+    gtk_widget_add_tick_callback(s->window->scroll, frame, &left, NULL);
+    WAIT_UNTIL(!left && !s->window->scroll_tick);
+}
+
+static void click_close(Search *s)
+{
+    GtkWidget *close = gtk_widget_get_last_child(gtk_widget_get_first_child(s->bar));
+    g_signal_emit_by_name(close, "clicked");
+    g_assert_false(gtk_widget_get_visible(s->bar));
+}
+
+static void close_unvisited(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    for (guint i = 1; i < 30; i++)
+        g_assert_true(ioc_cell_set_source(ioc_notebook_insert(book, i, "code"), "hit", -1, NULL));
+    Search s = open_book(book);
+    WAIT_UNTIL(!s.window->build_source);
+    action(&s, "win.reading");
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s.window->scroll));
+    g_autoptr(GtkBitset) set = gtk_bitset_new_range(1, 3);
+    for (int sparse = 0; sparse <= 1; sparse++) {
+        if (sparse)
+            gtk_bitset_remove(set, 2);
+        ioc_editor_select_set(s.window, set, 3, 1);
+        WAIT_UNTIL(!s.window->scroll_tick && gtk_adjustment_get_page_size(adj) > 0 &&
+                   gtk_adjustment_get_upper(adj) > 2 * gtk_adjustment_get_page_size(adj));
+        double away = gtk_adjustment_get_upper(adj) / 2;
+        gtk_adjustment_set_value(adj, away);
+        action(&s, "win.find");
+        if (sparse)
+            toggle(&s, "Selection");
+        gtk_editable_set_text(s.query, sparse ? "hit" : "absent");
+        wait_count(&s, sparse ? "2 matches" : "0 matches");
+        if (sparse) {
+            click_close(&s);
+        } else {
+            press(&s, GDK_KEY_Escape, 0);
+            settle(&s);
+        }
+        g_assert_cmpfloat_with_epsilon(gtk_adjustment_get_value(adj), away, 1);
+        g_assert_true(gtk_bitset_equals(s.window->selection, set));
+        g_assert_cmpuint(s.window->anchor, ==, 3);
+        g_assert_cmpuint(s.window->selected, ==, 1);
+        g_assert_true(gtk_widget_is_focus(ioc_editor_input(s.window, 1)));
+    }
+    IocNotebook *empty = ioc_notebook_new();
+    g_assert_true(ioc_notebook_remove(empty, 0));
+    ioc_editor_reset(s.window, empty);
+    action(&s, "win.find");
+    press(&s, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_bitset_is_empty(s.window->selection));
+    g_assert_false(gtk_widget_get_visible(s.bar));
+    gtk_window_destroy(GTK_WINDOW(s.window));
 }
 
 static void navigation(void)
@@ -302,9 +371,14 @@ static void output_scope(void)
     GtkWidget *query = lookup(GTK_WIDGET(dialog), "GtkEntry");
     g_assert_cmpint(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)), ==, 3);
     g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(query)), ==, "HiT");
+    gtk_editable_set_text(GTK_EDITABLE(query), "result");
     adw_dialog_close(dialog);
     WAIT_UNTIL(!adw_application_window_get_visible_dialog(window));
-    wait_count(&s, "3 matches");
+    g_assert_cmpstr(gtk_editable_get_text(s.query), ==, "HiT");
+    wait_count(&s, "2 / 3");
+    action(&s, "win.find-previous");
+    wait_count(&s, "1 / 3");
+    g_assert_false(gtk_widget_is_sensitive(reader));
     action(&s, "win.find-previous");
     g_assert_true(gtk_widget_is_sensitive(reader));  /* The final stream stands alone. */
     g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
@@ -316,6 +390,75 @@ static void output_scope(void)
     choose_scope(&s, "All sources");
     wait_count(&s, "1 match");
     g_assert_true(gtk_widget_is_sensitive(s.all));
+    gtk_window_destroy(GTK_WINDOW(s.window));
+}
+
+static void reader_return(void)
+{
+    IocNotebook *book = ioc_notebook_new();
+    for (guint i = 0; i < 9; i++) {
+        IocCell *cell = i ? ioc_notebook_insert(book, i, "code") : ioc_notebook_cell(book, 0);
+        g_assert_true(ioc_cell_set_execution(cell, NULL, hit_output, NULL));
+    }
+    Search s = open_book(book);
+    AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(s.window);
+    GtkWidget *reader = lookup(s.bar, "Open in Reader");
+    action(&s, "win.reading");
+    action(&s, "win.find");
+    choose_scope(&s, "Outputs only");
+    gtk_editable_set_text(s.query, "hit");
+    wait_count(&s, "9 matches");
+    for (int i = 0; i < 4; i++)
+        action(&s, "win.find-next");
+    for (int i = 0; i < 2; i++) {
+        wait_count(&s, "4 / 9");
+        if (i)
+            g_assert_true(gtk_widget_grab_focus(reader));
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(s.window));
+        g_assert_true(gtk_widget_is_ancestor(focus, s.bar));
+        g_signal_emit_by_name(reader, "clicked");
+        AdwDialog *dialog = adw_application_window_get_visible_dialog(window);
+        g_assert_nonnull(dialog);
+        WAIT_UNTIL(gtk_widget_get_mapped(GTK_WIDGET(dialog)));
+        g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(window), "find-next"));
+        adw_dialog_close(dialog);
+        WAIT_UNTIL(!adw_application_window_get_visible_dialog(window));
+        if (i)
+            settle(&s);
+        WAIT_UNTIL(gtk_window_get_focus(GTK_WINDOW(s.window)) == focus);
+        g_assert_cmpstr(gtk_label_get_text(s.count), ==, "4 / 9");
+        g_assert_true(gtk_widget_is_visible(reader) && gtk_widget_is_sensitive(reader));
+        action(&s, "win.find-next");
+        wait_count(&s, "5 / 9");
+        g_assert_cmpuint(s.window->selected, ==, 4);
+        action(&s, "win.find-previous");
+        g_assert_cmpuint(s.window->selected, ==, 3);
+    }
+    g_signal_emit_by_name(reader, "clicked");
+    g_assert_nonnull(adw_application_window_get_visible_dialog(window));
+    /* The match count and old ordinal are still in range, but the preview
+     * now combines two records and cannot identify one original output. */
+    const char merged[] = "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hit\"},"
+                          "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\" more\"}]";
+    g_assert_true(ioc_cell_set_execution(ioc_notebook_cell(book, 3), NULL, merged, NULL));
+    ioc_window_update(s.window);
+    WAIT_UNTIL(!adw_application_window_get_visible_dialog(window));
+    wait_count(&s, "9 matches");
+    g_assert_false(gtk_widget_is_visible(reader));
+    for (int i = 0; i < 4; i++)
+        action(&s, "win.find-next");
+    wait_count(&s, "4 / 9");
+    g_assert_false(gtk_widget_is_sensitive(reader));
+    action(&s, "win.find-next");
+    g_signal_emit_by_name(reader, "clicked");
+    AdwDialog *dialog = adw_application_window_get_visible_dialog(window);
+    g_assert_nonnull(dialog);
+    toggle(&s, "Selection");
+    gtk_editable_set_text(s.query, "output");
+    adw_dialog_close(dialog);
+    WAIT_UNTIL(!adw_application_window_get_visible_dialog(window));
+    wait_count(&s, "1 match");
+    g_assert_false(gtk_widget_is_visible(reader));
     gtk_window_destroy(GTK_WINDOW(s.window));
 }
 
@@ -455,8 +598,68 @@ static gboolean match_visible(Search *s)
     if (!gtk_text_buffer_get_selection_bounds(buffer(s, 0), &start, &end))
         return FALSE;
     gtk_text_view_get_iter_location(GTK_TEXT_VIEW(view), &start, &rect);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, rect.x, rect.y, &rect.x, &rect.y);
     return gtk_widget_compute_point(view, s->window->scroll, &GRAPHENE_POINT_INIT(rect.x, rect.y), &point) &&
            point.y >= 0 && point.y + rect.height <= gtk_widget_get_height(s->window->scroll);
+}
+
+static gboolean output_visible(Search *s, GtkWidget *output)
+{
+    graphene_rect_t bounds;
+    return gtk_widget_get_mapped(output) && gtk_widget_compute_bounds(output, s->window->scroll, &bounds) &&
+           bounds.size.height > 0 && bounds.origin.y >= 0 &&
+           bounds.origin.y + bounds.size.height <= gtk_widget_get_height(s->window->scroll);
+}
+
+static void close_visited(void)
+{
+    const char json[] = "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"id\":\"a\",\"cell_type\":\"code\",\"metadata\":{\"jupyter\":{\"outputs_hidden\":true}},"
+        "\"source\":\"\",\"execution_count\":1,\"outputs\":["
+        "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"hidden output\"}]}]}";
+    IocNotebook *book = ioc_notebook_parse(json, strlen(json), NULL);
+    g_autoptr(GString) source = g_string_new(NULL);
+    for (int i = 0; i < 180; i++)
+        g_string_append_printf(source, "residual_%d\n", i);
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), source->str, -1, NULL));
+    Search s = open_book(book);
+    GtkWidget *output = g_object_get_data(g_ptr_array_index(s.window->rows, 0), "output");
+    g_assert_false(gtk_widget_is_visible(output));
+    action(&s, "win.find");
+    gtk_editable_set_text(s.query, "residual_121");
+    wait_count(&s, "1 match");
+    action(&s, "win.find-next");
+    WAIT_UNTIL(gtk_widget_get_height(ioc_editor_input(s.window, 0)) > gtk_widget_get_height(s.window->scroll) &&
+               match_visible(&s));
+    press(&s, GDK_KEY_Escape, 0);
+    settle(&s);
+    g_assert_true(match_visible(&s));
+
+    action(&s, "win.reading");
+    action(&s, "win.find");
+    choose_scope(&s, "Outputs only");
+    gtk_editable_set_text(s.query, "hidden output");
+    wait_count(&s, "1 match");
+    action(&s, "win.find-next");
+    WAIT_UNTIL(output_visible(&s, output));
+    click_close(&s);
+    settle(&s);
+    g_assert_true(output_visible(&s, output));
+
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s.window->scroll));
+    for (int supersede = 0; supersede <= 1; supersede++) {
+        gtk_adjustment_set_value(adj, 0);
+        action(&s, "win.find");
+        toggle(&s, "Selection");
+        wait_count(&s, "1 match");
+        action(&s, "win.find-next");
+        press(&s, GDK_KEY_Escape, 0);  /* Before the first reveal frame. */
+        if (supersede)
+            ioc_editor_jump(s.window, 0);
+        settle(&s);
+        g_assert_cmpint(output_visible(&s, output), ==, !supersede);
+    }
+    gtk_window_destroy(GTK_WINDOW(s.window));
 }
 
 static void literal_replace(void)
@@ -686,12 +889,20 @@ static void folded(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        /* Avoid stale Broadway render nodes on tall viewport changes. */
+        g_setenv("GSK_RENDERER", "cairo", TRUE);
+        g_log_set_writer_func(broadway_log, NULL, NULL);
+    }
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
     g_assert_true(g_application_register(G_APPLICATION(app), NULL, NULL));
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/find/navigation", navigation);
+    g_test_add_func("/find/close-unvisited", close_unvisited);
+    g_test_add_func("/find/close-visited", close_visited);
+    g_test_add_func("/find/reader-return", reader_return);
     g_test_add_func("/find/outputs-undo", outputs_and_undo);
     g_test_add_func("/find/scope/sources", source_scopes);
     g_test_add_func("/find/scope/outputs", output_scope);

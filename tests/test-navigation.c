@@ -345,6 +345,57 @@ static void find_jump(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void find_history(void)
+{
+    IocNotebook *book = notebook(1);
+    for (guint i = 1; i <= 35; i++)
+        append(book, "code", "needle");
+    append(book, "code", "origin");
+    IocWindow *w = open_book(book);
+    WAIT(!w->build_source);
+    ioc_editor_jump(w, 36);
+    Search s = search(w);
+    gtk_editable_set_text(s.query, "needle");
+    count(&s, "35 matches");
+    for (guint i = 1; i <= 35; i++) {
+        action(w, "win.find-next");
+        g_assert_cmpuint(w->selected, ==, i);
+        g_assert_cmpuint(w->back.length, <=, 32);
+    }
+    for (guint i = 34; i >= 4; i--) {
+        action(w, "win.go-back");
+        focused(w, i);
+    }
+    action(w, "win.go-back");
+    focused(w, 36);
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "go-back"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void back_identity(void)
+{
+    IocWindow *w = open_book(notebook(8));
+    WAIT(!w->build_source);
+    ioc_editor_jump(w, 2);
+    ioc_editor_jump(w, 4);
+    ioc_editor_jump(w, 7);
+    GtkWidget *moved = ioc_editor_input(w, 4);
+    g_assert_true(ioc_notebook_move(w->book, 4, 5));
+    ioc_editor_reorder(w, 4, 5);
+    ioc_editor_focus(w, 7);
+    action(w, "win.go-back");
+    focused(w, 5);
+    g_assert_true(ioc_editor_input(w, 5) == moved);
+    g_assert_true(ioc_notebook_remove(w->book, 2));
+    g_assert_nonnull(ioc_notebook_insert(w->book, 2, "code"));
+    ioc_editor_splice(w, 2, 1, 1, FALSE);
+    ioc_editor_focus(w, 5);
+    action(w, "win.go-back");
+    focused(w, 0);
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "go-back"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void find_output(void)
 {
     IocNotebook *book = notebook(120);
@@ -492,6 +543,21 @@ static void line_numbers(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static gboolean frame(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+{
+    (void)widget;
+    (void)clock;
+    guint *left = data;
+    return --*left > 0;
+}
+
+static void settle(IocWindow *w)
+{
+    guint left = 4;
+    gtk_widget_add_tick_callback(w->scroll, frame, &left, NULL);
+    WAIT(!left && !w->scroll_tick);
+}
+
 static void scroll(void)
 {
     if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
@@ -523,30 +589,151 @@ static void scroll(void)
     count(&s, "1 / 1");
     GtkWidget *view = ioc_editor_input(w, 125);
     WAIT(gtk_widget_get_height(view) > gtk_widget_get_height(w->scroll));
+    /* Measure the match and its transform in the same settled layout. */
+    settle(w);
     GtkTextIter a, b;
     g_assert_true(gtk_text_buffer_get_selection_bounds(buffer(w, 125), &a, &b));
     GdkRectangle r;
     gtk_text_view_get_iter_location(GTK_TEXT_VIEW(view), &a, &r);
     gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
     graphene_point_t p;
-    WAIT(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p) &&
-         p.y >= 0 && p.y + 1.5 * r.height <= gtk_widget_get_height(w->scroll) - 11);
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p));
+    g_assert_cmpfloat(p.y, >=, 0);
+    g_assert_cmpfloat(p.y + 1.5 * r.height, <=, gtk_widget_get_height(w->scroll) - 11);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
-static gboolean frame(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+static double top(IocWindow *w, GtkWidget *widget)
 {
-    (void)widget;
-    (void)clock;
-    guint *left = data;
-    return --*left > 0;
+    graphene_rect_t bounds;
+    g_assert_true(gtk_widget_compute_bounds(widget, w->scroll, &bounds));
+    return bounds.origin.y;
 }
 
-static void settle(IocWindow *w)
+static void go_to(IocWindow *w, guint index)
 {
-    guint left = 4;
-    gtk_widget_add_tick_callback(w->scroll, frame, &left, NULL);
-    WAIT(!left && !w->scroll_tick);
+    action(w, "win.go-cell");
+    AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(w);
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(window));
+    GtkWidget *field = adw_alert_dialog_get_extra_child(alert);
+    WAIT(gtk_widget_get_mapped(field));
+    g_autofree char *number = g_strdup_printf("%u", index + 1);
+    gtk_editable_set_text(GTK_EDITABLE(field), number);
+    g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(field)), "activate");
+    WAIT(!adw_application_window_get_visible_dialog(window) && w->selected == index);
+    settle(w);
+}
+
+static void back_scroll(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs a compositor frame clock");
+        return;
+    }
+    IocNotebook *book = notebook(1);
+    append(book, "markdown", "# Parent");
+    for (int i = 2; i < 48; i++)
+        append(book, "code", i == 42 ? "needle" : "body");
+    IocWindow *w = open_book(book);
+    WAIT(!w->build_source);
+    action(w, "win.reading");
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 3);
+    ioc_editor_select_set(w, set, 0, 3);
+    settle(w);
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    GtkWidget *origin = g_ptr_array_index(w->rows, 32);
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_value(adj) + top(w, origin) - 5);
+    settle(w);
+    g_assert_true(gtk_widget_child_focus(w->toolbar, GTK_DIR_TAB_FORWARD));
+    ioc_editor_refocus_in_place(w);
+    g_assert_cmpuint(w->scroll_tick, ==, 0);
+    settle(w);
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 3)));
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(w->anchor, ==, 0);
+    g_assert_cmpfloat_with_epsilon(top(w, origin), 5, 1);
+
+    go_to(w, 1);
+    action(w, "win.fold-section");
+    settle(w);
+    g_assert_false(gtk_widget_get_visible(origin));
+    action(w, "win.go-back");
+    settle(w);
+    focused(w, 32);
+    g_assert_true(gtk_widget_get_visible(origin));
+    g_assert_cmpfloat_with_epsilon(top(w, origin), 5, 1);
+
+    gtk_adjustment_set_value(adj, 0);
+    settle(w);
+    action(w, "win.find");
+    GtkWidget *bar = lookup(GTK_WIDGET(w), "iocaste-find");
+    GtkWidget *row = gtk_widget_get_first_child(bar);
+    gtk_editable_set_text(GTK_EDITABLE(gtk_widget_get_first_child(row)), "needle");
+    action(w, "win.find-next");
+    WAIT(w->selected == 42);
+    settle(w);
+    g_assert_true(visible(w, ioc_editor_input(w, 42)));
+    g_signal_emit_by_name(gtk_widget_get_last_child(row), "clicked");
+    action(w, "win.go-back");
+    settle(w);
+    focused(w, 0);
+    g_assert_cmpfloat_with_epsilon(gtk_adjustment_get_value(adj), 0, 1);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void back_tall(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs a compositor frame clock");
+        return;
+    }
+    IocNotebook *book = notebook(10);
+    g_autofree char *lines = g_strnfill(150, '\n');
+    append(book, "code", lines);
+    IocWindow *w = open_book(book);
+    ioc_editor_jump(w, 10);
+    WAIT(w->selected == 10 && !w->scroll_tick);
+    action(w, "win.zoom-in");
+    settle(w);
+    GtkWidget *view = ioc_editor_input(w, 10);
+    GtkTextIter iter;
+    gtk_text_buffer_get_iter_at_offset(buffer(w, 10), &iter, 120);
+    gtk_text_buffer_place_cursor(buffer(w, 10), &iter);
+    GdkRectangle r;
+    gtk_text_view_get_cursor_locations(GTK_TEXT_VIEW(view), NULL, &r, NULL);
+    gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(view), GTK_TEXT_WINDOW_WIDGET, r.x, r.y, &r.x, &r.y);
+    graphene_point_t p;
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p));
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_value(adj) + p.y - 220);
+    settle(w);
+    go_to(w, 1);
+    action(w, "win.go-back");
+    settle(w);
+    focused(w, 10);
+    g_assert_true(gtk_widget_compute_point(view, w->scroll, &GRAPHENE_POINT_INIT(r.x, r.y), &p));
+    g_assert_cmpfloat_with_epsilon(p.y, 220, 1);
+
+    /* A return within one cell must follow the view, not a now-distant caret. */
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_value(adj) - 900);
+    settle(w);
+    double before = top(w, view);
+    ioc_editor_jump(w, 10);
+    settle(w);
+    g_assert_cmpfloat(top(w, view), >=, 0);
+    action(w, "win.go-back");
+    settle(w);
+    focused(w, 10);
+    g_assert_cmpfloat_with_epsilon(top(w, view), before, 1);
+    action(w, "win.go-back");
+    focused(w, 0);
+    ioc_editor_jump(w, 2);
+    settle(w);
+    focused(w, 2);
+    g_assert_true(visible(w, ioc_editor_input(w, 2)));
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void edit_scroll(void)
@@ -662,6 +849,10 @@ int main(int argc, char **argv)
     g_test_add_func("/navigation/cancel", cancel);
     g_test_add_func("/navigation/outline", outline);
     g_test_add_func("/navigation/find-jump", find_jump);
+    g_test_add_func("/navigation/find-history", find_history);
+    g_test_add_func("/navigation/back-identity", back_identity);
+    g_test_add_func("/navigation/back-scroll", back_scroll);
+    g_test_add_func("/navigation/back-tall", back_tall);
     g_test_add_func("/navigation/find-output", find_output);
     g_test_add_func("/navigation/find-cancel", find_cancel);
     g_test_add_func("/navigation/scope", scoped);

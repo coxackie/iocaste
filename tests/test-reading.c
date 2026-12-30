@@ -1,4 +1,4 @@
-#include "window.h"
+#include "navigation.h"
 #include "gui-wait.h"
 
 #include <string.h>
@@ -280,6 +280,16 @@ static void zoom(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void focused_in_view(IocWindow *w, GtkWidget *widget)
+{
+    graphene_rect_t r;
+    g_assert_true(gtk_widget_is_focus(widget));
+    g_assert_true(gtk_widget_compute_bounds(widget, w->scroll, &r));
+    g_assert_cmpfloat(r.size.height, >, 0);
+    g_assert_cmpfloat(r.origin.y, >=, 0);
+    g_assert_cmpfloat(r.origin.y + r.size.height, <=, gtk_widget_get_height(w->scroll));
+}
+
 static void jump(void)
 {
     if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
@@ -288,23 +298,20 @@ static void jump(void)
     }
     IocWindow *w = open_book();
     IocNotebook *book = ioc_notebook_new();
+    g_autofree char *lines = g_strnfill(150, '\n');
     for (guint i = 1; i < 100; i++) {
         IocCell *cell = ioc_notebook_insert(book, i, "code");
-        g_assert_true(ioc_cell_set_source(cell, "x\ny\nz", -1, NULL));
+        g_assert_true(ioc_cell_set_source(cell, i == 60 ? lines : "x\ny\nz", -1, NULL));
         g_assert_true(ioc_cell_set_execution(cell, NULL, "[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"a\"}]", NULL));
     }
     ioc_editor_reset(w, book);
     g_assert_cmpuint(w->rows->len, ==, 1);
     ioc_editor_focus(w, 99);
     WAIT_UNTIL(!w->scroll_tick);
-    GtkWidget *last = ioc_editor_input(w, 99);
-    graphene_rect_t r;
-    g_assert_true(gtk_widget_is_focus(last));
-    g_assert_true(gtk_widget_compute_bounds(last, w->scroll, &r));
-    g_assert_cmpfloat(r.origin.y, >=, 0);
-    g_assert_cmpfloat(r.origin.y + r.size.height, <=, gtk_widget_get_height(w->scroll));
+    focused_in_view(w, ioc_editor_input(w, 99));
 
     /* Manually scrolled away from the selection, keep the same top card. */
+    graphene_rect_t r;
     GtkWidget *middle = g_ptr_array_index(w->rows, 49);
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
     g_assert_true(gtk_widget_compute_bounds(middle, w->scroll, &r));
@@ -325,6 +332,44 @@ static void jump(void)
         g_assert_cmpfloat_with_epsilon(r.origin.y, 5, 1);
         g_assert_cmpuint(w->selected, ==, 99);
     }
+
+    /* Reflow above a visible Show Source must not push its editor off the
+     * bottom on exit, nor pull an editor at the top out of view. */
+    activate(w, "zoom-in");
+    WAIT_UNTIL(!w->scroll_tick);
+    const guint destinations[] = { 75, 25 };
+    for (guint i = 0; i < G_N_ELEMENTS(destinations); i++) {
+        activate(w, "reading");
+        WAIT_UNTIL(!w->scroll_tick);
+        guint index = destinations[i];
+        ioc_editor_jump(w, index);
+        WAIT_UNTIL(!w->scroll_tick);
+        focused_in_view(w, part(w, index, "show-source"));
+        activate(w, "reading");
+        WAIT_UNTIL(!w->scroll_tick);
+        focused_in_view(w, ioc_editor_input(w, index));
+    }
+
+    GtkTextView *tall = GTK_TEXT_VIEW(ioc_editor_input(w, 60));
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(tall);
+    GtkTextIter caret;
+    gtk_text_buffer_get_iter_at_offset(buffer, &caret, 120);
+    gtk_text_buffer_place_cursor(buffer, &caret);
+    activate(w, "reading");
+    WAIT_UNTIL(!w->scroll_tick);
+    ioc_editor_jump(w, 60);
+    WAIT_UNTIL(!w->scroll_tick);
+    focused_in_view(w, part(w, 60, "show-source"));
+    activate(w, "reading");
+    WAIT_UNTIL(!w->scroll_tick);
+    g_assert_true(gtk_widget_is_focus(GTK_WIDGET(tall)));
+    GdkRectangle line;
+    gtk_text_view_get_cursor_locations(tall, NULL, &line, NULL);
+    gtk_text_view_buffer_to_window_coords(tall, GTK_TEXT_WINDOW_WIDGET, line.x, line.y, &line.x, &line.y);
+    graphene_point_t point;
+    g_assert_true(gtk_widget_compute_point(GTK_WIDGET(tall), w->scroll, &GRAPHENE_POINT_INIT(line.x, line.y), &point));
+    g_assert_cmpfloat(point.y, >=, 0);
+    g_assert_cmpfloat(point.y + line.height * 1.1, <=, gtk_widget_get_height(w->scroll));
     gtk_window_destroy(GTK_WINDOW(w));
 }
 

@@ -4,6 +4,8 @@
 
 /* User navigation, unlike structural selection, may finish in a later batch. */
 void ioc_editor_jump(IocWindow *self, guint index);
+/* Return keyboard focus without changing the selection or viewport. */
+void ioc_editor_refocus_in_place(IocWindow *self);
 void ioc_editor_toggle_member(IocWindow *self, guint index);
 void ioc_editor_line_numbers(IocWindow *self, gboolean enabled);
 void ioc_editor_toggle_outputs(IocWindow *self);

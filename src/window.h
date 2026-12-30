@@ -53,8 +53,9 @@ struct _IocWindow {
     guint64 structure_epoch;  /* Invalidates pending cell scopes without rejecting source or output edits. */
     GtkWidget *quick_bar, *hover_card;  /* Borrowed; clear hover before removing a card. */
     /* Borrowed cards, invalidated before removal from rows. */
-    GtkWidget *visited, *last_edit;
+    GtkWidget *visited, *last_edit, *find_origin;
     GQueue back;
+    double visit_offset, visit_value;  /* Displayed and requested scroll at the last visit. */
     IocOutline *outline;
     IocFind *find;
     IocStructure *structure;

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Require an explicit command choice before clearing results or executing code from Search Commands. Show which cells the clear actions affect.
+- Preserve your place and selection when closing Find without navigating. Continue from the same match after using the output reader. Back and Reading Mode now account for scrolling and tall cells.
 
 - Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Scroll an equation sideways without moving the notebook.
 - Align inline formulas with surrounding text in Markdown tables and exported HTML reports.

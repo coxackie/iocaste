@@ -35,10 +35,11 @@ struct IocFind {
     IocCell **cells;  /* Identities in scope order, never dereferenced. */
     GtkLabel *count, *context;
     GtkEventController *keys;
-    gboolean ready, reading, writing, limited, truncated;
+    gboolean ready, reading, writing, limited, truncated, in_reader;
     guint writable, tick, frames;
     guint64 revision;
     GArray *matches;
+    Match target;  /* A visited hit can still be awaiting layout when the bar closes. */
     int current, requested, pending;
     guint resume_cell;
     gsize resume_byte;
@@ -55,7 +56,7 @@ struct IocFind {
 static void restart(IocWindow *self);
 static void navigate(IocWindow *self, int direction);
 static void show_match(IocWindow *self, guint index);
-static gboolean valid(IocWindow *self, const Match *m);
+static gboolean same_data(IocWindow *self, const Match *m);
 static void describe(GtkWidget *widget, const char *label);
 
 static const char *text(GtkEntry *entry)
@@ -82,7 +83,7 @@ static const Match *reader_match(IocWindow *self)
     if (f->current < 0 || f->work || !gtk_widget_get_visible(f->bar))
         return NULL;
     const Match *m = match_at(f, f->current);
-    if (!m->block || m->ordinal == G_MAXUINT || !valid(self, m) || m->index != self->selected ||
+    if (!m->block || m->ordinal == G_MAXUINT || !same_data(self, m) || m->index != self->selected ||
         m->index >= self->rows->len || gtk_bitset_get_size(self->selection) != 1 ||
         m->ordinal >= ioc_cell_output_count(m->cell) ||
         ioc_execution_pending(self, g_ptr_array_index(self->rows, m->index)))
@@ -92,9 +93,14 @@ static const Match *reader_match(IocWindow *self)
 
 static void open_reader(IocWindow *self)
 {
+    IocFind *f = self->find;
     const Match *m = reader_match(self);
-    if (m)
-        ioc_presentation_search(self, m->ordinal, text(self->find->query));
+    if (!f->ready || !m)
+        return;
+    f->in_reader = TRUE;
+    ioc_presentation_search(self, m->ordinal, text(f->query));
+    if (!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)))
+        f->in_reader = FALSE;
 }
 
 static void status(IocWindow *self)
@@ -109,6 +115,9 @@ static void status(IocWindow *self)
     ioc_window_enable(self, "replace", f->ready && !self->reading);
     ioc_window_enable(self, "find-next", active && (n || f->work));
     ioc_window_enable(self, "find-previous", active && (n || f->work));
+    /* Let the modal host restore focus to the still-visible Find control. */
+    if (f->in_reader)
+        return;
     gtk_widget_set_sensitive(f->bar, f->ready);
     gtk_widget_set_sensitive(f->one, current && editable(self, current));
     gtk_widget_set_sensitive(f->all, found && f->writable && !f->limited);
@@ -147,10 +156,11 @@ static void status(IocWindow *self)
     }
 }
 
-static void stop_reveal(IocFind *f)
+static void stop_reveal(IocWindow *self)
 {
+    IocFind *f = self->find;
     if (f->tick) {
-        gtk_widget_remove_tick_callback(f->bar, f->tick);
+        gtk_widget_remove_tick_callback(self->scroll, f->tick);
         f->tick = 0;
     }
 }
@@ -160,7 +170,8 @@ void ioc_find_interrupt_navigation(IocWindow *self)
     IocFind *f = self->find;
     if (!f)
         return;
-    stop_reveal(f);
+    stop_reveal(self);
+    f->in_reader = FALSE;
     f->pending = 0;
     if (f->requested >= 0) {
         f->requested = -1;
@@ -171,7 +182,7 @@ void ioc_find_interrupt_navigation(IocWindow *self)
 static void cancel(IocFind *f)
 {
     g_clear_handle_id(&f->work, g_source_remove);
-    stop_reveal(f);
+    f->in_reader = FALSE;
     g_clear_pointer(&f->batch, g_free);
     g_clear_pointer(&f->needle, g_free);
     g_clear_pointer(&f->steps, g_free);
@@ -355,7 +366,7 @@ static gboolean check_scope(IocWindow *self)
     return TRUE;
 }
 
-static void restart(IocWindow *self)
+static void end_search(IocWindow *self)
 {
     IocFind *f = self->find;
     if (f->requested >= 0)
@@ -363,6 +374,13 @@ static void restart(IocWindow *self)
     if (f->batch)
         adw_toast_overlay_add_toast(self->overlay, adw_toast_new("Replace All stopped. Earlier edits are kept."));
     cancel(f);
+}
+
+static void restart(IocWindow *self)
+{
+    IocFind *f = self->find;
+    stop_reveal(self);
+    end_search(self);
     if (f->ready && gtk_widget_get_visible(f->bar)) {
         f->revision = ioc_notebook_revision(self->book);
         if (check_scope(self) && *text(f->query))
@@ -377,7 +395,8 @@ void ioc_find_update(IocWindow *self, gboolean ready)
     if (!f)
         return;
     ready = ready && self->book;
-    gboolean changed = f->ready != ready || f->reading != self->reading;
+    gboolean mode_changed = f->reading != self->reading;
+    gboolean changed = f->ready != ready || mode_changed;
     f->ready = ready;
     f->reading = self->reading;
     gtk_widget_set_sensitive(GTK_WIDGET(f->selection), self->rows->len || gtk_toggle_button_get_active(f->selection));
@@ -387,8 +406,17 @@ void ioc_find_update(IocWindow *self, gboolean ready)
      * window_update, including inside a single grouped buffer edit. */
     if (f->writing)
         return;
-    if (changed || (ready && gtk_widget_get_visible(f->bar) &&
-                    f->revision != ioc_notebook_revision(self->book))) {
+    /* Only our own Reader can pause a completed scan. Query, scope and
+     * document resets cancel it; revalidate the original output on return. */
+    if (f->in_reader && !mode_changed && reader_match(self)) {
+        if (changed) {
+            f->in_reader = !ready;
+            status(self);
+        }
+        return;
+    }
+    if (changed || f->in_reader || (ready && gtk_widget_get_visible(f->bar) &&
+                                    f->revision != ioc_notebook_revision(self->book))) {
         restart(self);
     } else if (f->current >= 0 && match_at(f, f->current)->index != self->selected) {
         f->current = -1;
@@ -399,13 +427,18 @@ void ioc_find_update(IocWindow *self, gboolean ready)
     }
 }
 
-static gboolean valid(IocWindow *self, const Match *m)
+static gboolean same_data(IocWindow *self, const Match *m)
 {
     IocFind *f = self->find;
-    return f->ready && !self->busy && !self->closing && !self->picker &&
+    return self->book && !self->busy && !self->closing && !self->picker &&
            f->revision == ioc_notebook_revision(self->book) &&
            (!gtk_toggle_button_get_active(f->selection) || (f->scope && gtk_bitset_contains(f->scope, m->index))) &&
            ioc_notebook_cell(self->book, m->index) == m->cell;
+}
+
+static gboolean valid(IocWindow *self, const Match *m)
+{
+    return self->find->ready && same_data(self, m);
 }
 
 static void context(IocFind *f, const Match *m, const char *s, gsize len, gboolean truncated)
@@ -472,9 +505,9 @@ static gboolean reveal(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
     if (++f->frames < 3)
         return G_SOURCE_CONTINUE;
     f->tick = 0;
-    if (f->current < 0 || !valid(self, match_at(f, f->current)))
+    const Match *m = &f->target;
+    if (m->index != self->selected || !same_data(self, m))
         return G_SOURCE_REMOVE;
-    const Match *m = match_at(f, f->current);
     GtkWidget *target = ioc_editor_input(self, m->index);
     GdkRectangle r = {0, 0, 0, 24};
     if (m->block) {
@@ -586,11 +619,11 @@ static void show_match(IocWindow *self, guint index)
             context(f, &m, source->str, source->len, FALSE);
         }
     }
+    f->target = m;
     f->frames = 0;
     if (!f->tick)
-        f->tick = gtk_widget_add_tick_callback(f->bar, reveal, self, NULL);
+        f->tick = gtk_widget_add_tick_callback(self->scroll, reveal, self, NULL);
     status(self);
-
 }
 
 /* One delete/insert pair, even for thousands of hits. The editor mirrors the
@@ -716,9 +749,10 @@ static void close_bar(IocWindow *self)
     gboolean restore = in_bar(self);
     gtk_widget_set_visible(self->find->bar, FALSE);
     gtk_toggle_button_set_active(self->find->selection, FALSE);
-    restart(self);
-    if (restore && self->rows->len)
-        ioc_editor_focus(self, self->selected);
+    end_search(self);
+    status(self);
+    if (restore && gtk_bitset_contains(self->selection, self->selected))
+        ioc_editor_refocus_in_place(self);
     else if (restore)
         gtk_widget_child_focus(self->toolbar, GTK_DIR_TAB_FORWARD);
 }
@@ -795,6 +829,8 @@ static GtkEntry *entry(GtkBox *row, const char *label)
 
 static void query_changed(IocWindow *self)
 {
+    if (!gtk_widget_get_visible(self->find->bar))
+        return;
     ioc_editor_cancel_jump(self);
     restart(self);
 }
@@ -936,9 +972,10 @@ void ioc_find_reset(IocWindow *self)
 
 void ioc_find_free(IocWindow *self)
 {
-    IocFind *f = g_steal_pointer(&self->find);
-    if (!f)
+    if (!self->find)
         return;
+    stop_reveal(self);
+    IocFind *f = g_steal_pointer(&self->find);
     cancel(f);
     gtk_widget_remove_controller(GTK_WIDGET(self), f->keys);
     clear_scope(f);
