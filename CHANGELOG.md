@@ -1,23 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — Beta (2026-12-31)
 
+### Editing and navigation
+
+- Add a range to a [cell selection](docs/GUIDE.md#editing-cells) with **Ctrl+G**, the last cell number and **Alt+T**. **Ctrl+Enter** keeps the selection while running or previewing the active cell. **Ctrl+Shift+Enter** runs the selected code cells.
 - Speed up deleting, cutting and restoring many nonadjacent cells.
-- Refresh automatic output previews when an earlier result changes how much text fits. Keep explicitly selected formats on unchanged outputs.
-- Preserve unexpected output fields on Markdown and raw cells without treating them as code results during editing.
-
-- Add a range to a selection with **Ctrl+G → Alt+T**. **Ctrl+Enter** keeps the selection while running or previewing the active cell. **Ctrl+Shift+Enter** runs the selected code cells.
 - Find commands by phrases such as `add cell` and `change cell type`. See how many cells Duplicate and Delete affect before using them.
 - Search the outline by parent heading as well as title. Keep your place when folding unrelated sections.
 - Keep the cell selection and kernel readable in narrow windows by moving both menus to a second row when needed.
-
 - Require an explicit command choice before clearing results, toggling recovery drafts or executing code from Search Commands. Show which cells the clear actions affect.
 - Preserve your place and selection when closing Find without navigating. Continue from the same match after using the output reader. Back and Reading Mode now account for scrolling and tall cells.
 
-- Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Scroll an equation sideways without moving the notebook.
+### Mathematics and results
+
+- Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Use **Shift+scroll** to scroll an equation sideways without moving the notebook.
 - Align inline formulas with surrounding text in Markdown tables and exported HTML reports.
 - Render `\dagger`, `\otimes`, `\hbar`, `\aleph` and `\triangle` in Markdown and kernel output.
 - Render adjacent variables in math italics. In `gt^2`, only `t` is squared, just as in `g t^2`.
+- Refresh automatic output previews when an earlier result changes how much text fits. Keep explicitly selected formats on unchanged outputs.
+- Preserve unexpected output fields on Markdown and raw cells without treating them as code results during editing.
+
+### Upgrading
+
+[Upgrading from 0.1.1](docs/INSTALL.md#upgrading-from-an-older-build) requires no new dependencies, notebook conversion or kernel re-registration. The minimum public Cyllene version remains 0.1.0 with `public_api=0.1`.
 
 ## 0.1.1 — Beta (2026-12-30)
 

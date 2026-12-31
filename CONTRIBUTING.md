@@ -42,4 +42,4 @@ In a pull request to [Iocaste](https://github.com/coxackie/iocaste), describe th
 
 Follow the [manual release checklist](packaging/README.md). Keep `packaging/files` in sync with public source inputs. `make distcheck` compares a source archive with one rebuilt from its contents; it doesn’t run application tests. Check the extracted tree and retain both the [GPL-3.0-only license](LICENSE) and the [separate BaKoMa font notice](data/bakoma/LICENSE_BAKOMA).
 
-For this beta, use `0.1.1` in `VERSION` and the annotated tag `v0.1.1` after approval. Match the version and date in the changelog and AppStream metadata. The `iocaste` AUR recipe is maintained separately from Cyllene and uses the verified source archive. Packaging and publication are separate steps.
+For this beta, use `0.2.0` in `VERSION` and the annotated tag `v0.2.0` after approval. Match the version and date in the changelog and AppStream metadata. The `iocaste` AUR recipe is maintained separately from Cyllene and uses the verified source archive. Packaging and publication are separate steps.
