@@ -148,6 +148,13 @@ static void actions(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void menu_item(GtkWidget *row, const char *title, gboolean enabled)
+{
+    GtkWidget *label = labelled(popup(row), title);
+    g_assert_nonnull(label);
+    g_assert_cmpint(gtk_widget_is_sensitive(label), ==, enabled);
+}
+
 static void selection(void)
 {
     IocWindow *w = open_book();
@@ -169,7 +176,8 @@ static void selection(void)
     g_assert_false(has(model, "win.convert::raw"));
     g_assert_false(has(model, "win.clear"));
     g_assert_false(has(model, "win.split"));
-    g_assert_false(gtk_widget_is_sensitive(labelled(popup(row), "Delete Cells…")));
+    menu_item(row, "Duplicate 2 Cells", TRUE);
+    menu_item(row, "Delete 2 Cells…", FALSE);
     dismiss(row);
     g_assert_true(gtk_bitset_equals(w->selection, set));
     g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 1)));
@@ -179,12 +187,22 @@ static void selection(void)
     g_assert_true(has(model, "win.merge"));
     g_assert_true(has(model, "win.move-down"));
     g_assert_true(has(model, "win.convert::raw"));
+    menu_item(row, "Delete 2 Cells…", TRUE);
     dismiss(row);
+    /* Same menu shape, different membership count. */
+    ioc_editor_select_range(w, 3, 1);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.cell-actions", NULL));
+    menu_item(row, "Duplicate 3 Cells", TRUE);
+    menu_item(row, "Delete 3 Cells…", FALSE);
+    dismiss(row);
+    ioc_editor_select_range(w, 0, 1);
     GtkWidget *input = ioc_editor_input(w, 2);
     ioc_cell_menu_popup(w, card(w, 2), input, 12, 6);
     g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 1);
     g_assert_true(gtk_bitset_contains(w->selection, 2));
     g_assert_true(has(menu(card(w, 2)), "win.run"));
+    menu_item(card(w, 2), "Duplicate Cell", TRUE);
+    menu_item(card(w, 2), "Delete Cell…", TRUE);
     GdkRectangle rect;
     g_assert_true(gtk_popover_get_pointing_to(GTK_POPOVER(popup(card(w, 2))), &rect));
     graphene_point_t p;
@@ -250,6 +268,7 @@ static void source(void)
     g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 2);
     native_menu(input);
     g_assert_true(has(menu(input), "win.run-selected"));
+    menu_item(input, "Duplicate 2 Cells", TRUE);
     gtk_popover_popdown(GTK_POPOVER(popup(input)));
     gtk_window_destroy(GTK_WINDOW(w));
 }
@@ -310,18 +329,77 @@ static void safe_areas(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void hover(IocWindow *w, guint index)
+{
+    GtkWidget *overlay = gtk_widget_get_parent(w->quick_bar);
+    graphene_point_t p;
+    g_assert_true(gtk_widget_compute_point(card(w, index), overlay, &GRAPHENE_POINT_INIT(8, 8), &p));
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(overlay);
+    for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+        g_autoptr(GtkEventController) c = g_list_model_get_item(controllers, i);
+        if (GTK_IS_EVENT_CONTROLLER_MOTION(c))
+            g_signal_emit_by_name(c, "motion", (double)p.x, (double)p.y);
+    }
+    g_assert_true(w->hover_card == card(w, index));
+    g_assert_true(gtk_widget_get_mapped(w->quick_bar));
+}
+
+static GtkWidget *quick_button(IocWindow *w, const char *icon, const char *tip)
+{
+    for (GtkWidget *c = gtk_widget_get_first_child(w->quick_bar); c; c = gtk_widget_get_next_sibling(c)) {
+        if (GTK_IS_BUTTON(c) && !g_strcmp0(gtk_button_get_icon_name(GTK_BUTTON(c)), icon)) {
+            g_assert_true(gtk_widget_get_has_tooltip(c));
+            g_assert_cmpstr(gtk_widget_get_tooltip_text(c), ==, tip);
+            gtk_test_accessible_assert_property(c, GTK_ACCESSIBLE_PROPERTY_LABEL, tip);
+            return c;
+        }
+    }
+    g_error("Missing quick action %s", icon);
+}
+
+static void hover_scope(void)
+{
+    IocWindow *w = open_book();
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 1);
+    gtk_bitset_add(set, 3);
+    ioc_editor_select_set(w, set, 1, 3);
+    hover(w, 1);
+    GtkWidget *duplicate = quick_button(w, "edit-copy-symbolic", "Duplicate 2 Cells");
+    g_assert_true(gtk_widget_is_sensitive(duplicate));
+    g_assert_false(gtk_widget_is_sensitive(quick_button(w, "user-trash-symbolic", "Delete 2 Cells")));
+    hover(w, 2);
+    quick_button(w, "edit-copy-symbolic", "Duplicate Cell");
+    g_assert_true(gtk_widget_is_sensitive(quick_button(w, "user-trash-symbolic", "Delete Cell")));
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(w->selected, ==, 3);
+    hover(w, 1);
+    g_signal_emit_by_name(duplicate, "clicked");
+    g_assert_cmpuint(w->rows->len, ==, 6);
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 4))->str, ==, "first()");
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 5))->str, ==, "end");
+    hover(w, 2);
+    g_signal_emit_by_name(duplicate, "clicked");
+    g_assert_cmpuint(w->rows->len, ==, 7);
+    g_assert_cmpstr(ioc_cell_source(ioc_notebook_cell(w->book, 3))->str, ==, "second()");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void reading(void)
 {
     IocWindow *w = open_book();
     ioc_editor_focus(w, 2);
+    hover(w, 2);
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
     g_assert_true(w->reading);
+    g_assert_false(gtk_widget_get_visible(w->quick_bar));
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.cell-actions", NULL));
     GtkWidget *row = card(w, 2);
     GMenuModel *model = menu(row);
     GMenuModel *source = gtk_text_view_get_extra_menu(GTK_TEXT_VIEW(ioc_editor_input(w, 2)));
     const char *allowed[] = { "win.copy-cells", "win.toggle-source", "win.toggle-outputs", "win.output-options" };
-    const char *blocked[] = { "win.run", "win.run-selected", "win.clear", "win.cut-cells", "win.delete", "win.insert::code" };
+    const char *blocked[] = { "win.run", "win.run-selected", "win.clear", "win.cut-cells", "win.delete",
+                              "win.duplicate", "win.insert::code" };
     for (guint i = 0; i < G_N_ELEMENTS(allowed); i++) {
         g_assert_true(has(model, allowed[i]));
         g_assert_true(has(source, allowed[i]));
@@ -412,7 +490,9 @@ static void command_search(void)
     command_row(entry, "Unfold All Sections", "unfold-all");
     command_row(entry, "Run Section", "run-section");
     gtk_editable_set_text(GTK_EDITABLE(entry), "repeat");
-    command_row(entry, "Repeat Last Run of Selected Cells", "repeat-selected");
+    command_row(entry, "Repeat Last Selection", "repeat-selected");
+    gtk_editable_set_text(GTK_EDITABLE(entry), "remove cell");
+    g_assert_false(gtk_widget_is_sensitive(command_row(entry, "Delete Cells…", "delete")));
     gtk_editable_set_text(GTK_EDITABLE(entry), "restart through");
     command_row(entry, "Restart Kernel and Run Through This Cell…", "restart-run-through");
     gtk_editable_set_text(GTK_EDITABLE(entry), "split");
@@ -448,6 +528,56 @@ static void command_search(void)
     g_assert_true(gtk_bitset_equals(w->selection, set));
     check_result(w, 1, 0, 0);
     check_result(w, 2, 1, 7);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void command_phrases(void)
+{
+    IocWindow *w = open_book();
+    ioc_editor_focus(w, 1);
+    GtkWidget *entry = palette(w);
+    const char *insert[] = { "insert cell", "add cell" };
+    for (guint i = 0; i < G_N_ELEMENTS(insert); i++) {
+        gtk_editable_set_text(GTK_EDITABLE(entry), insert[i]);
+        command_row(entry, "Insert Code Cell Below", "insert");
+        command_row(entry, "Insert Markdown Cell Below", "insert");
+        command_row(entry, "Insert Raw Cell Below", "insert");
+        command_row(entry, "Insert Code Cell Above", "insert-above");
+        command_row(entry, "Insert Markdown Cell Above", "insert-above");
+        command_row(entry, "Insert Raw Cell Above", "insert-above");
+    }
+    const struct { const char *query, *title, *action; } cases[] = {
+        { "code below", "Insert Code Cell Below", "insert" },
+        { "code cell below", "Insert Code Cell Below", "insert" },
+        { "markdown below", "Insert Markdown Cell Below", "insert" },
+        { "markdown cell below", "Insert Markdown Cell Below", "insert" },
+        { "change cell type", "Convert to Code", "convert" },
+        { "change cell type", "Convert to Markdown", "convert" },
+        { "change cell type", "Convert to Raw", "convert" },
+        { "remove cell", "Delete Cells…", "delete" },
+        { "repeat last selection", "Repeat Last Selection", "repeat-selected" },
+        { "repeat last run of selected cells", "Repeat Last Selection", "repeat-selected" },
+        { "run selection", "Run Selected Cells", "run-selected" },
+        { "run selected", "Run Selected Cells", "run-selected" },
+        { "cell actions", "Cell Actions (Context Menu)", "cell-actions" },
+        { "add to selection", "Go to Cell by Number…", "go-cell" },
+        { "add range", "Go to Cell by Number…", "go-cell" },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        gtk_editable_set_text(GTK_EDITABLE(entry), cases[i].query);
+        command_row(entry, cases[i].title, cases[i].action);
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), "remove from selection");
+    GtkWidget *go = command_row(entry, "Go to Cell by Number…", "go-cell");
+    g_assert_nonnull(labelled(go, "Add to Selection · Add Range · Remove from Selection"));
+    g_signal_emit_by_name(entry, "activate");
+    AdwDialog *dialog = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
+    g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
+    g_assert_true(adw_alert_dialog_has_response(ADW_ALERT_DIALOG(dialog), "add"));
+    g_assert_true(adw_alert_dialog_has_response(ADW_ALERT_DIALOG(dialog), "range"));
+    g_assert_cmpuint(w->selected, ==, 1);
+    g_assert_false(ioc_notebook_is_dirty(w->book));
+    adw_dialog_close(dialog);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -501,7 +631,8 @@ static void command_choice(void)
     IocWindow *w = show_book(ioc_notebook_open("docs/report.ipynb", NULL));
     ioc_editor_select_range(w, 1, 3);
     GtkWidget *entry = palette(w);
-    const char *queries[] = { "clear", "current output", "selected output", "clear all", "cut", "delete" };
+    const char *queries[] = { "clear", "current output", "selected output", "clear all", "cut", "delete",
+                              "remove cell", "change cell type", "run selection", "repeat last selection" };
     for (guint i = 0; i < G_N_ELEMENTS(queries); i++) {
         gtk_editable_set_text(GTK_EDITABLE(entry), queries[i]);
         g_signal_emit_by_name(entry, "activate");
@@ -730,6 +861,7 @@ static void command_keys(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_setenv("GTK_A11Y", "test", TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
@@ -743,9 +875,11 @@ int main(int argc, char **argv)
     g_test_add_func("/cell-menu/source", source);
     g_test_add_func("/cell-menu/first-focus", first_focus);
     g_test_add_func("/cell-menu/safe-areas", safe_areas);
+    g_test_add_func("/cell-menu/hover-scope", hover_scope);
     g_test_add_func("/cell-menu/reading", reading);
     g_test_add_func("/cell-menu/lifetime", lifetime);
     g_test_add_func("/commands/search", command_search);
+    g_test_add_func("/commands/phrases", command_phrases);
     g_test_add_func("/commands/output", command_output);
     g_test_add_func("/commands/choice", command_choice);
     if (g_getenv("IOC_CELL_POINTER"))

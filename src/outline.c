@@ -30,7 +30,7 @@ struct IocOutline {
     GtkSearchEntry *search;
     GtkScrolledWindow *scroll;
     GtkListView *list;
-    GtkStringFilter *filter;
+    GtkStringFilter *filter; /* Borrowed from the current list's model. */
     GtkBox *bar;
     GtkLabel *title, *count;
     GtkWidget *empty, *go, *toggle, *run;
@@ -322,18 +322,27 @@ static void toggle_section(IocWindow *self, guint index, GtkWidget *expand_butto
     Heading *heading = section_at(outline, index);
     if (!foldable(heading) || (expand_button && heading->first != index))
         return;
-    guint first = heading->first;
+    guint first = heading->first, end = heading->end;
     IocNotebook *book = self->book;
     guint64 revision = outline->revision;
     IocCell *cell = ioc_notebook_cell(book, first);
     gtk_menu_button_popdown(outline->button);
     if (self->outline != outline || !outline->ready || self->book != book || ioc_notebook_revision(book) != revision)
         return;
-    /* Clear any cell range and move focus out of the body BEFORE hiding it.
-     * Focus may build rows and synchronously update the window. */
-    ioc_editor_focus(self, first);
+    /* A local toggle or a fold hiding selected cells needs a safe heading.
+     * A distant outline action must not visit it, even across a sparse range. */
+    gboolean local = expand_button || self->selected == first ||
+                     gtk_bitset_get_size_in_range(self->selection, first + 1, end - 1);
+    guint target = local ? first : self->selected;
+    if (local) {
+        ioc_editor_focus(self, first);
+    } else {
+        ioc_editor_ensure(self, first);
+        ioc_editor_refocus_in_place(self);
+        ioc_editor_anchor_page(self);
+    }
     if (self->outline != outline || !outline->ready || self->book != book || ioc_notebook_revision(book) != revision ||
-        self->selected != first || first >= self->rows->len || cell != ioc_notebook_cell(book, first))
+        self->selected != target || first >= self->rows->len || cell != ioc_notebook_cell(book, first))
         return;
     heading = section_at(outline, first);
     GtkWidget *card = g_ptr_array_index(self->rows, first);
@@ -380,6 +389,7 @@ static void unfold_all(GSimpleAction *action, GVariant *parameter, gpointer data
     if (!outline || !outline->ready)
         return;
     gtk_menu_button_popdown(outline->button);
+    ioc_editor_anchor_page(self);
     for (guint i = 0; i < self->rows->len; i++) {
         GtkWidget *card = g_ptr_array_index(self->rows, i);
         if (marker(card))
@@ -395,11 +405,19 @@ static void setup_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpo
     (void)factory;
     (void)data;
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(labels, TRUE);
+    gtk_box_append(GTK_BOX(row), labels);
     GtkWidget *title = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(title), 0);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_hexpand(title, TRUE);
-    gtk_box_append(GTK_BOX(row), title);
+    gtk_box_append(GTK_BOX(labels), title);
+    GtkWidget *context = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(context), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(context), PANGO_ELLIPSIZE_START);
+    gtk_widget_add_css_class(context, "dim-label");
+    gtk_widget_add_css_class(context, "caption");
+    gtk_box_append(GTK_BOX(labels), context);
     GtkWidget *position = gtk_label_new(NULL);
     gtk_widget_add_css_class(position, "dim-label");
     gtk_widget_add_css_class(position, "caption");
@@ -420,7 +438,11 @@ static void bind_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpoi
     const char *status = g_object_get_data(object, "folded") ? "Folded · " : "";
     g_autofree char *position = g_strdup_printf("%sCell %u", status, index + 1);
     gtk_widget_set_margin_start(row, depth * 16);
-    gtk_label_set_text(GTK_LABEL(gtk_widget_get_first_child(row)), gtk_string_object_get_string(GTK_STRING_OBJECT(object)));
+    GtkWidget *labels = gtk_widget_get_first_child(row);
+    GtkWidget *context = gtk_widget_get_last_child(labels);
+    gtk_label_set_text(GTK_LABEL(gtk_widget_get_first_child(labels)), g_object_get_data(object, "title"));
+    gtk_label_set_text(GTK_LABEL(context), g_object_get_data(object, "context"));
+    gtk_widget_set_visible(context, depth != 0);
     gtk_label_set_text(GTK_LABEL(gtk_widget_get_last_child(row)), position);
 }
 
@@ -511,7 +533,7 @@ static void show_target(IocWindow *self)
     g_autofree char *title = NULL, *count = NULL;
     if (item) {
         guint index = GPOINTER_TO_UINT(g_object_get_data(item, "index"));
-        title = g_strdup_printf("Cell %u · %s", index + 1, gtk_string_object_get_string(GTK_STRING_OBJECT(item)));
+        title = g_strdup_printf("Cell %u · %s", index + 1, (const char *)g_object_get_data(item, "title"));
         if (heading && !outline->loading) {
             n = ioc_execution_runnable_count(self, heading->first, heading->end);
             count = g_strdup_printf("%u code %s", n, n == 1 ? "cell" : "cells");
@@ -520,7 +542,9 @@ static void show_target(IocWindow *self)
         }
     }
     gtk_label_set_text(outline->title, title ? title : "");
-    gtk_widget_set_tooltip_text(GTK_WIDGET(outline->title), title);
+    const char *context = item ? g_object_get_data(item, "context") : NULL;
+    g_autofree char *tooltip = context ? g_strconcat(title, "\n", context, NULL) : NULL;
+    gtk_widget_set_tooltip_text(GTK_WIDGET(outline->title), tooltip ? tooltip : title);
     gtk_label_set_text(outline->count, count ? count : "");
     gtk_widget_set_sensitive(outline->go, item != NULL);
 
@@ -556,14 +580,17 @@ static void search_changed(GtkEditable *entry, IocWindow *self)
     IocOutline *outline = self->outline;
     if (!outline || !outline->list)
         return;
+    GtkSingleSelection *model = GTK_SINGLE_SELECTION(gtk_list_view_get_model(outline->list));
+    GObject *previous = gtk_single_selection_get_selected_item(model);
     gtk_string_filter_set_search(outline->filter, gtk_editable_get_text(entry));
-    GtkSelectionModel *model = gtk_list_view_get_model(outline->list);
     gboolean any = g_list_model_get_n_items(G_LIST_MODEL(model)) != 0;
     gtk_widget_set_visible(outline->empty, !any);
     gtk_widget_set_visible(GTK_WIDGET(outline->scroll), any);
     if (any) {
-        gtk_single_selection_set_selected(GTK_SINGLE_SELECTION(model), 0);
-        gtk_list_view_scroll_to(outline->list, 0, GTK_LIST_SCROLL_FOCUS, NULL);
+        /* GtkSingleSelection tracks a surviving item across position changes. */
+        if (gtk_single_selection_get_selected_item(model) != previous)
+            gtk_single_selection_set_selected(model, 0);
+        gtk_list_view_scroll_to(outline->list, gtk_single_selection_get_selected(model), GTK_LIST_SCROLL_FOCUS, NULL);
     }
 }
 
@@ -577,6 +604,23 @@ static void search_activate(GtkWidget *entry, IocWindow *self)
     navigate(outline->list, gtk_single_selection_get_selected(GTK_SINGLE_SELECTION(model)), self);
 }
 
+static GtkStringObject *heading_item(Heading *heading)
+{
+    /* Markdown has at most six levels. Keep the path searchable as plain
+     * words, but distinguish the ancestors in the caption. */
+    char *path[7] = { NULL };
+    for (Heading *p = heading; p; p = p->parent)
+        path[p->depth] = p->title;
+    g_autofree char *key = g_strjoinv(" ", path);
+    GtkStringObject *item = gtk_string_object_new(key);
+    g_object_set_data_full(G_OBJECT(item), "title", g_strdup(heading->title), g_free);
+    if (heading->depth) {
+        path[heading->depth] = NULL;
+        g_object_set_data_full(G_OBJECT(item), "context", g_strjoinv(" › ", path), g_free);
+    }
+    return item;
+}
+
 static void show_list(IocWindow *self)
 {
     IocOutline *outline = self->outline;
@@ -587,7 +631,7 @@ static void show_list(IocWindow *self)
         Page *page = &g_array_index(outline->pages, Page, i);
         for (guint j = 0; page->headings && j < page->headings->len; j++) {
             Heading *h = g_ptr_array_index(page->headings, j);
-            g_autoptr(GtkStringObject) item = gtk_string_object_new(h->title);
+            g_autoptr(GtkStringObject) item = heading_item(h);
             g_object_set_data(G_OBJECT(item), "index", GUINT_TO_POINTER(i));
             g_object_set_data(G_OBJECT(item), "depth", GUINT_TO_POINTER(h->depth));
             if (h == page->section)
@@ -602,8 +646,12 @@ static void show_list(IocWindow *self)
     }
     /* A replaced list cannot activate a position in a newer document or
      * revision. Its filter and rows hold no borrowed Heading pointers. */
-    GtkFilterListModel *filtered = gtk_filter_list_model_new(G_LIST_MODEL(titles), GTK_FILTER(g_object_ref(outline->filter)));
+    GtkExpression *text = gtk_property_expression_new(GTK_TYPE_STRING_OBJECT, NULL, "string");
+    outline->filter = gtk_string_filter_new(text);
+    gtk_string_filter_set_ignore_case(outline->filter, TRUE);
+    GtkFilterListModel *filtered = gtk_filter_list_model_new(G_LIST_MODEL(titles), GTK_FILTER(outline->filter));
     GtkSingleSelection *selection = gtk_single_selection_new(G_LIST_MODEL(filtered));
+    gtk_single_selection_set_selected(selection, selected);
     GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
     g_signal_connect(factory, "setup", G_CALLBACK(setup_item), NULL);
     g_signal_connect(factory, "bind", G_CALLBACK(bind_item), NULL);
@@ -617,10 +665,6 @@ static void show_list(IocWindow *self)
     gtk_scrolled_window_set_child(outline->scroll, list);
     outline->refresh = FALSE;
     search_changed(GTK_EDITABLE(outline->search), self);
-    if (current && !*gtk_editable_get_text(GTK_EDITABLE(outline->search))) {
-        gtk_single_selection_set_selected(selection, selected);
-        gtk_list_view_scroll_to(outline->list, selected, GTK_LIST_SCROLL_FOCUS, NULL);
-    }
     g_signal_connect_object(selection, "notify::selected-item", G_CALLBACK(target_changed), self, 0);
     show_target(self);
 }
@@ -703,9 +747,9 @@ GtkWidget *ioc_outline_setup(IocWindow *self)
     GtkBox *box = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
     gtk_popover_set_child(outline->popup, GTK_WIDGET(box));
     outline->search = GTK_SEARCH_ENTRY(gtk_search_entry_new());
-    gtk_search_entry_set_placeholder_text(outline->search, "Find a heading");
+    gtk_search_entry_set_placeholder_text(outline->search, "Find a heading or parent");
     gtk_accessible_update_property(GTK_ACCESSIBLE(outline->search), GTK_ACCESSIBLE_PROPERTY_LABEL, "Find a heading",
-                                   GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Press Enter to go to the selected heading", -1);
+                                   GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Search by heading or parent title. Press Enter to go to the selected heading", -1);
     GtkBox *search = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
     gtk_widget_set_hexpand(GTK_WIDGET(outline->search), TRUE);
     gtk_box_append(search, GTK_WIDGET(outline->search));
@@ -713,9 +757,6 @@ GtkWidget *ioc_outline_setup(IocWindow *self)
     g_signal_connect_object(outline->go, "clicked", G_CALLBACK(search_activate), self, 0);
     gtk_box_append(search, outline->go);
     gtk_box_append(box, GTK_WIDGET(search));
-    GtkExpression *text = gtk_property_expression_new(GTK_TYPE_STRING_OBJECT, NULL, "string");
-    outline->filter = gtk_string_filter_new(text);
-    gtk_string_filter_set_ignore_case(outline->filter, TRUE);
     outline->scroll = GTK_SCROLLED_WINDOW(gtk_scrolled_window_new());
     gtk_scrolled_window_set_policy(outline->scroll, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_min_content_width(outline->scroll, 304);
@@ -758,6 +799,7 @@ void ioc_outline_reset(IocWindow *self)
     outline->ready = FALSE;
     gtk_menu_button_popdown(outline->button);
     outline->list = NULL;
+    outline->filter = NULL;
     gtk_scrolled_window_set_child(outline->scroll, NULL);
     outline->book = NULL;
     g_array_set_size(outline->pages, 0);
@@ -770,6 +812,5 @@ void ioc_outline_free(IocWindow *self)
     if (!outline)
         return;
     g_array_unref(outline->pages);
-    g_object_unref(outline->filter);
     g_free(outline);
 }

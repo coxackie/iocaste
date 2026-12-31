@@ -2,8 +2,10 @@
 
 /* Only names and search labels live here. Shortcuts, availability and the
  * operation itself (including any confirmation) belong to the window. */
-static const struct { const char *action, *title; } commands[] = {
-    { "go-cell", "Go to Cell by Number…" },
+static const char membership[] = "Add to Selection · Add Range · Remove from Selection";
+enum { ACTION, TITLE, ALIAS, N_FIELDS };
+static const char *const commands[][N_FIELDS] = {
+    { "go-cell", "Go to Cell by Number…", membership },
     { "outline", "Notebook Outline…" },
     { "go-back", "Back to Previous Location" },
     { "go-edit", "Go to Last Edit" },
@@ -27,16 +29,16 @@ static const struct { const char *action, *title; } commands[] = {
     { "extend-up", "Extend Selection Up" },
     { "extend-down", "Extend Selection Down" },
     { "select-cells", "Select All Cells" },
-    { "cell-actions", "Cell Actions…" },
-    { "insert::code", "Insert Code Below" },
-    { "insert::markdown", "Insert Markdown Below" },
-    { "insert::raw", "Insert Raw Cell Below" },
-    { "insert-above::code", "Insert Code Above" },
-    { "insert-above::markdown", "Insert Markdown Above" },
-    { "insert-above::raw", "Insert Raw Cell Above" },
-    { "convert::code", "Convert to Code" },
-    { "convert::markdown", "Convert to Markdown" },
-    { "convert::raw", "Convert to Raw" },
+    { "cell-actions", "Cell Actions (Context Menu)" },
+    { "insert::code", "Insert Code Cell Below", "Add Code Cell Below" },
+    { "insert::markdown", "Insert Markdown Cell Below", "Add Markdown Cell Below" },
+    { "insert::raw", "Insert Raw Cell Below", "Add Raw Cell Below" },
+    { "insert-above::code", "Insert Code Cell Above", "Add Code Cell Above" },
+    { "insert-above::markdown", "Insert Markdown Cell Above", "Add Markdown Cell Above" },
+    { "insert-above::raw", "Insert Raw Cell Above", "Add Raw Cell Above" },
+    { "convert::code", "Convert to Code", "Change Cell Type to Code" },
+    { "convert::markdown", "Convert to Markdown", "Change Cell Type to Markdown" },
+    { "convert::raw", "Convert to Raw", "Change Cell Type to Raw" },
     { "copy-cells", "Copy Cells" },
     { "cut-cells", "Cut Cells" },
     { "paste-cells", "Paste Cells Below" },
@@ -45,7 +47,7 @@ static const struct { const char *action, *title; } commands[] = {
     { "move-down", "Move Cells Down" },
     { "split", "Split at Cursor" },
     { "merge", "Merge Selected Cells" },
-    { "delete", "Delete Cells…" },
+    { "delete", "Delete Cells…", "Remove Cells" },
     { "undo-cells", "Undo Cell Operation" },
     { "redo-cells", "Redo Cell Operation" },
     { "output-options", "Output Options…" },
@@ -56,8 +58,8 @@ static const struct { const char *action, *title; } commands[] = {
     { "run", "Run Active Cell or Preview Markdown" },
     { "run-next", "Run or Preview and Advance" },
     { "run-insert", "Run or Preview and Insert Below" },
-    { "run-selected", "Run Selected Cells" },
-    { "repeat-selected", "Repeat Last Run of Selected Cells" },
+    { "run-selected", "Run Selected Cells", "Run Selection" },
+    { "repeat-selected", "Repeat Last Selection", "Repeat Last Run of Selected Cells" },
     { "run-section", "Run Section" },
     { "run-above", "Run Cells Above" },
     { "run-below", "Run from Here to End" },
@@ -177,9 +179,10 @@ static GtkWidget *add_command(IocWindow *self, GtkListBox *list, Scope *scope, c
     g_auto(GStrv) keys = gtk_application_get_accels_for_action(app, full);
     if (keys[0])
         gtk_box_append(GTK_BOX(box), gtk_shortcut_label_new(keys[0]));
-    if (g_str_equal(detailed, "clear") || g_str_equal(detailed, "clear-selected")) {
+    gboolean go = g_str_equal(detailed, "go-cell");
+    if (go || g_str_equal(detailed, "clear") || g_str_equal(detailed, "clear-selected")) {
         GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-        GtkWidget *detail = gtk_label_new(NULL);
+        GtkWidget *detail = gtk_label_new(go ? membership : NULL);
         gtk_widget_add_css_class(detail, "caption");
         gtk_label_set_xalign(GTK_LABEL(detail), 0);
         gtk_label_set_ellipsize(GTK_LABEL(detail), PANGO_ELLIPSIZE_END);
@@ -188,7 +191,7 @@ static GtkWidget *add_command(IocWindow *self, GtkListBox *list, Scope *scope, c
         box = column;
         if (g_str_equal(detailed, "clear"))
             scope->current = GTK_LABEL(detail);
-        else
+        else if (!go)
             scope->selected = GTK_LABEL(detail);
     }
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
@@ -199,7 +202,10 @@ static GtkWidget *add_command(IocWindow *self, GtkListBox *list, Scope *scope, c
 static gboolean matches(GtkListBoxRow *row, gpointer data)
 {
     const char *query = gtk_editable_get_text(data);
-    return !*query || g_str_match_string(query, commands[gtk_list_box_row_get_index(row)].title, TRUE);
+    const char *const *command = commands[gtk_list_box_row_get_index(row)];
+    /* Match separately: “remove cell” is not “remove from selection”. */
+    return !*query || g_str_match_string(query, command[TITLE], TRUE) ||
+           (command[ALIAS] && g_str_match_string(query, command[ALIAS], TRUE));
 }
 
 static gboolean available(GtkWidget *row)
@@ -324,7 +330,7 @@ static GtkPopover *create_palette(IocWindow *self)
     Scope *scope = g_new0(Scope, 1);
     g_object_set_data_full(G_OBJECT(popup), "scope", scope, scope_free);
     for (guint i = 0; i < G_N_ELEMENTS(commands); i++) {
-        GtkWidget *row = add_command(self, list, scope, commands[i].action, commands[i].title);
+        GtkWidget *row = add_command(self, list, scope, commands[i][ACTION], commands[i][TITLE]);
         g_signal_connect_object(row, "notify::sensitive", G_CALLBACK(sensitivity), search, 0);
     }
     gtk_list_box_set_filter_func(list, matches, search, NULL);

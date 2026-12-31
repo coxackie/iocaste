@@ -478,7 +478,10 @@ static void toggle_markdown(GtkButton *button, GtkWidget *card)
     if (!self || self->reading)
         return;
     markdown_mode(card, ioc_notebook_cell(self->book, index), !gtk_widget_get_visible(preview_for(card)));
-    ioc_editor_focus(self, index);
+    if (index == self->selected)
+        ioc_editor_select_set(self, self->selection, self->anchor, index);
+    else
+        ioc_editor_focus(self, index);
 }
 
 void ioc_editor_preview(IocWindow *self)
@@ -488,7 +491,6 @@ void ioc_editor_preview(IocWindow *self)
     GtkWidget *preview = preview_for(card);
     if (preview && !gtk_widget_get_visible(preview))
         markdown_mode(card, ioc_notebook_cell(self->book, index), TRUE);
-    ioc_editor_focus(self, index);
 }
 
 static void toggle_cell(IocWindow *self, guint index, gboolean extend, gboolean reveal)
@@ -510,16 +512,22 @@ static void toggle_cell(IocWindow *self, guint index, gboolean extend, gboolean 
         if (index == anchor)
             anchor = last;
     }
-    select_set(self, set, anchor, last, VISIT_SELECT);
-    if (reveal)
-        ioc_editor_refocus(self);
-    else
+    if (reveal) {
+        ioc_editor_select_set(self, set, anchor, last);
+    } else {
+        select_set(self, set, anchor, last, VISIT_SELECT);
         focus_without_scroll(self, focus_target(self, last));
+    }
 }
 
 void ioc_editor_toggle_member(IocWindow *self, guint index)
 {
     toggle_cell(self, index, FALSE, TRUE);
+}
+
+void ioc_editor_add_range(IocWindow *self, guint index)
+{
+    toggle_cell(self, index, TRUE, TRUE);
 }
 
 static void cell_clicked(GtkGestureClick *gesture, int presses, double x, double y, GtkWidget *card)
@@ -711,9 +719,11 @@ static gboolean editor_key(GtkEventControllerKey *key, guint keyval, guint keyco
         toggle_markdown(NULL, gtk_widget_get_parent(input));
         return TRUE;
     }
-    if (state != GDK_CONTROL_MASK && state != GDK_SHIFT_MASK && state != GDK_ALT_MASK)
+    const char *action = state == GDK_CONTROL_MASK ? "win.run" :
+                         state == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) ? "win.run-selected" :
+                         state == GDK_ALT_MASK ? "win.run-insert" : state == GDK_SHIFT_MASK ? "win.run-next" : NULL;
+    if (!action)
         return FALSE;
-    const char *action = state == GDK_CONTROL_MASK ? "win.run" : state == GDK_ALT_MASK ? "win.run-insert" : "win.run-next";
     gtk_widget_activate_action(input, action, NULL);
     return TRUE;
 }

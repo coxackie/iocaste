@@ -1926,13 +1926,16 @@ static void markdown_preview(void)
     g_assert_false(ioc_notebook_is_dirty(window->book));
     g_assert_cmpint(window->phase, ==, IOC_OFF);
 
+    g_assert_false(enabled(window, "split"));
     g_assert_true(press_on(box, GDK_KEY_Return, 0));
     check_markdown(window, 0, FALSE);
+    g_assert_true(enabled(window, "split"));
     g_assert_false(press(window, GDK_KEY_Return, 0));
     gtk_text_buffer_insert_at_cursor(text, "Note\n\n", -1);
     g_assert_true(ioc_notebook_is_dirty(window->book));
     g_assert_true(press(window, GDK_KEY_Return, GDK_CONTROL_MASK));
     check_markdown(window, 0, TRUE);
+    g_assert_false(enabled(window, "split"));
     g_assert_cmpint(window->phase, ==, IOC_OFF);
     click_preview(box, 1);
     check_markdown(window, 0, TRUE);

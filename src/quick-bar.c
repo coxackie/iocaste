@@ -6,9 +6,9 @@
 static const struct {
     const char *icon, *label, *tip, *action, *kind;
 } actions[] = {
-    { NULL, "+ Code", "Insert Code Below", "insert", "code" },
-    { NULL, "+ Markdown", "Insert Markdown Below", "insert", "markdown" },
-    { "edit-copy-symbolic", NULL, "Duplicate", "duplicate", NULL },
+    { NULL, "+ Code", "Insert Code Cell Below", "insert", "code" },
+    { NULL, "+ Markdown", "Insert Markdown Cell Below", "insert", "markdown" },
+    { "edit-copy-symbolic", NULL, "Duplicate Cell", "duplicate", NULL },
     { "go-up-symbolic", NULL, "Move Up", "move-up", NULL },
     { "go-down-symbolic", NULL, "Move Down", "move-down", NULL },
     { "view-more-symbolic", NULL, "Cell Actions (Ctrl+F10)", NULL, NULL },
@@ -48,12 +48,14 @@ void ioc_quick_bar_update(IocWindow *self, gboolean ready)
         return;
     }
     gboolean selected = gtk_bitset_contains(self->selection, index);
+    guint count = selected ? gtk_bitset_get_size(self->selection) : 1;
     for (GtkWidget *child = gtk_widget_get_first_child(self->quick_bar); child;
          child = gtk_widget_get_next_sibling(child)) {
         if (!GTK_IS_BUTTON(child))
             continue;
         guint i = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(child), "quick-action"));
         const char *name = actions[i].action;
+        gboolean deleting = g_strcmp0(name, "delete") == 0;
         gboolean enabled = TRUE;
         if (selected && name)
             enabled = g_action_group_get_action_enabled(G_ACTION_GROUP(self), name);
@@ -61,14 +63,13 @@ void ioc_quick_bar_update(IocWindow *self, gboolean ready)
             enabled = index > 0;
         else if (g_strcmp0(name, "move-down") == 0)
             enabled = index + 1 < ioc_notebook_count(self->book);
-        if (g_strcmp0(name, "delete") == 0) {
-            if (!selected)
-                enabled = ioc_cell_deletable(ioc_notebook_cell(self->book, index)) &&
-                          !ioc_execution_pending(self, self->hover_card);
-            guint count = selected ? gtk_bitset_get_size(self->selection) : 1;
+        else if (deleting)
+            enabled = ioc_cell_deletable(ioc_notebook_cell(self->book, index)) &&
+                      !ioc_execution_pending(self, self->hover_card);
+        if (deleting || g_strcmp0(name, "duplicate") == 0) {
             char tip[48];
             if (count > 1)
-                g_snprintf(tip, sizeof tip, "Delete %u Cells", count);
+                g_snprintf(tip, sizeof tip, "%s %u Cells", deleting ? "Delete" : "Duplicate", count);
             set_tip(child, count > 1 ? tip : actions[i].tip);
         }
         gtk_widget_set_sensitive(child, enabled);

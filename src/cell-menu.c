@@ -22,9 +22,10 @@ static void output_items(GMenu *menu)
     g_menu_append(menu, "Output Options…", "win.output-options");
 }
 
-static GMenu *build_menu(gboolean reading, gboolean many, gboolean gaps, gboolean code, gboolean markdown)
+static GMenu *build_menu(gboolean reading, guint count, gboolean gaps, gboolean code, gboolean markdown)
 {
     GMenu *menu = g_menu_new();
+    gboolean many = count > 1;
     const char *copy = many ? "_Copy Cells" : "_Copy Cell";
     if (reading) {
         g_menu_append(menu, copy, "win.copy-cells");
@@ -59,7 +60,8 @@ static GMenu *build_menu(gboolean reading, gboolean many, gboolean gaps, gboolea
     g_menu_append(edit, many ? "Cu_t Cells" : "Cu_t Cell", "win.cut-cells");
     g_menu_append(edit, copy, "win.copy-cells");
     g_menu_append(edit, "_Paste Cells Below", "win.paste-cells");
-    g_menu_append(edit, many ? "_Duplicate Cells" : "_Duplicate Cell", "win.duplicate");
+    g_autofree char *duplicate = many ? g_strdup_printf("_Duplicate %u Cells", count) : NULL;
+    g_menu_append(edit, many ? duplicate : "_Duplicate Cell", "win.duplicate");
     if (!gaps) {
         g_autoptr(GMenu) move = g_menu_new();
         g_menu_append(move, "Move _Up", "win.move-up");
@@ -81,35 +83,38 @@ static GMenu *build_menu(gboolean reading, gboolean many, gboolean gaps, gboolea
         g_menu_append(outputs, "_Clear Outputs", "win.clear");
         g_menu_append_submenu(last, "_Outputs", G_MENU_MODEL(outputs));
     }
-    g_menu_append(last, many ? "D_elete Cells…" : "D_elete Cell…", "win.delete");
+    g_autofree char *remove = many ? g_strdup_printf("D_elete %u Cells…", count) : NULL;
+    g_menu_append(last, many ? remove : "D_elete Cell…", "win.delete");
     g_menu_append_section(menu, NULL, G_MENU_MODEL(last));
     return menu;
 }
 
-/* Only the shape varies. GTK tracks sensitivity from the window actions. */
-static GMenuModel *model_for(IocWindow *self, GtkWidget *card, gboolean reading, gboolean many)
+/* Keep one model per shape, not one per possible selection size. GTK tracks sensitivity. */
+static GMenuModel *model_for(IocWindow *self, GtkWidget *card, gboolean reading, guint count)
 {
+    gboolean many = count > 1;
     gboolean code = g_object_get_data(G_OBJECT(card), "output") != NULL;
     gboolean markdown = g_object_get_data(G_OBJECT(card), "markdown-preview") != NULL;
-    gboolean gaps = many && gtk_bitset_get_size(self->selection) !=
-                           gtk_bitset_get_maximum(self->selection) - gtk_bitset_get_minimum(self->selection) + 1;
+    gboolean gaps = many && count !=
+        gtk_bitset_get_maximum(self->selection) - gtk_bitset_get_minimum(self->selection) + 1;
     const char *key = reading ? (many ? "read-cells-menu" : code ? "read-code-menu" : "read-cell-menu") :
                       gaps ? "disjoint-menu" : many ? "cells-menu" : code ? "code-menu" :
                       markdown ? "markdown-menu" : "raw-menu";
     GMenu *menu = g_object_get_data(G_OBJECT(self), key);
-    if (!menu) {
-        menu = build_menu(reading, many, gaps, code, markdown);
+    if (!menu || (!reading && many && GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(menu), "count")) != count)) {
+        menu = build_menu(reading, count, gaps, code, markdown);
+        g_object_set_data(G_OBJECT(menu), "count", GUINT_TO_POINTER(count));
         g_object_set_data_full(G_OBJECT(self), key, menu, g_object_unref);
     }
     return G_MENU_MODEL(menu);
 }
 
-static void source_menu(IocWindow *self, GtkWidget *card, gboolean reading, gboolean many)
+static void source_menu(IocWindow *self, GtkWidget *card, gboolean reading, guint count)
 {
     GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
     if (!GTK_IS_TEXT_VIEW(input))
         return;
-    GMenuModel *model = model_for(self, card, reading, many);
+    GMenuModel *model = model_for(self, card, reading, count);
     GMenuModel *previous = g_object_get_data(G_OBJECT(input), "cell-actions-model");
     if (previous == model)
         return;
@@ -133,7 +138,7 @@ void ioc_cell_menu_focus(IocWindow *self, GtkWidget *card)
 {
     /* Native menu activation can bypass both the key and pointer handlers.
      * Prepare the focused card, not every source view in a large notebook. */
-    source_menu(self, card, self->reading, gtk_bitset_get_size(self->selection) > 1);
+    source_menu(self, card, self->reading, gtk_bitset_get_size(self->selection));
 }
 
 static void reading_changed(IocWindow *self, const char *name, GVariant *state, gpointer data)
@@ -141,12 +146,12 @@ static void reading_changed(IocWindow *self, const char *name, GVariant *state, 
     (void)name;
     (void)data;
     gboolean reading = g_variant_get_boolean(state);
-    gboolean many = gtk_bitset_get_size(self->selection) > 1;
+    guint count = gtk_bitset_get_size(self->selection);
     for (guint i = 0; i < self->rows->len; i++) {
         GtkWidget *card = g_ptr_array_index(self->rows, i);
         GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
         if (g_object_get_data(G_OBJECT(input), "cell-actions-model"))
-            source_menu(self, card, reading, many && gtk_bitset_contains(self->selection, i));
+            source_menu(self, card, reading, gtk_bitset_contains(self->selection, i) ? count : 1);
     }
 }
 
@@ -211,7 +216,7 @@ void ioc_cell_menu_popup(IocWindow *self, GtkWidget *card, GtkWidget *relative_t
     graphene_point_t point;
     if (!gtk_widget_compute_point(relative_to, card, &GRAPHENE_POINT_INIT(x, y), &point) || !target(self, card))
         return;
-    GMenuModel *model = model_for(self, card, self->reading, gtk_bitset_get_size(self->selection) > 1);
+    GMenuModel *model = model_for(self, card, self->reading, gtk_bitset_get_size(self->selection));
     GtkWidget *menu = gtk_popover_menu_new_from_model(model);
     gtk_widget_set_parent(menu, card);
     gtk_popover_set_has_arrow(GTK_POPOVER(menu), FALSE);

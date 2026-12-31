@@ -304,7 +304,8 @@ void resize(int width, int height)
     XSync(display, False);
     g_usleep(450000);
     XWindowAttributes a = geometry();
-    CHECK(!a.x && !a.y && a.width == width && a.height == height);
+    if (a.x || a.y || a.width != width || a.height != height)
+        fail("requested %dx%d at origin, got %dx%d at (%d,%d)", width, height, a.width, a.height, a.x, a.y);
 }
 
 XImage *capture(const char *name)

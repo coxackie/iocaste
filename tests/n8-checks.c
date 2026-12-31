@@ -67,7 +67,7 @@ static void toolbar(Node *bar)
 {
     Rect area = bounds(bar);
     g_autoptr(GPtrArray) nodes = tree(bar);
-    const char *required[] = { "Insert Code Below", "Insert Cell Below", "Cell Actions", "Interrupt Kernel" };
+    const char *required[] = { "Insert Code Cell Below", "Insert Cell Below", "Cell Actions", "Interrupt Kernel" };
     for (guint i = 0; i < G_N_ELEMENTS(required); i++)
         if (!find(nodes, required[i], "button"))
             fail("missing toolbar button '%s'", required[i]);
@@ -98,10 +98,10 @@ static void menus(void)
     notebook("menus", "large", NORMAL);
     resize(640, 600);
     focused(FIRST, "grouping", "Enter");
-    press("F6", "Insert Code Below", "button", NULL);
+    press("F6", "Insert Code Cell Below", "button", NULL);
     press("Tab", "Insert Cell Below", "toggle button", NULL);
-    press("space", "Insert Code Below", "menu item", NULL);
-    expect("Insert Markdown Below", "menu item");
+    press("space", "Insert Code Cell Below", "menu item", NULL);
+    expect("Insert Markdown Cell Below", "menu item");
     shot("insert");
     press("Escape", "Insert Cell Below", NULL, NULL);
     press("Tab", "Edit", NULL, "Markdown");
@@ -182,7 +182,20 @@ static void navigation(void)
     press("Alt+Shift+Down", FOURTH, NULL, NULL);
     expect("Cells 2–4 of 6", "label");
     shot("selection");
-    press("F6", "Insert Code Below", NULL, NULL);
+    resize(486, 600);
+    focused(FOURTH, NULL, NULL);
+    toolbar(expect("Notebook", "tool bar"));
+    expect("Cells 2–4 of 6", "label");
+    expect("a-long-saved-kernel-identifier", "toggle button");
+    shot("compact-selection");
+    press("Return", "Markdown cell 4 of 6", "text", NULL);
+    resize(486, 600);
+    toolbar(expect("Notebook", "tool bar"));
+    shot("compact-edit");
+    press("Ctrl+Return", FOURTH, NULL, NULL);
+    press("F6", "Insert Code Cell Below", NULL, NULL);
+    resize(640, 600);
+    focused("Insert Code Cell Below", "button", NULL);
     press("F6", FOURTH, NULL, NULL);
     expect("Cells 2–4 of 6", "label");
     press("Alt+Shift+Up", RAW, NULL, NULL);
@@ -198,11 +211,22 @@ static void navigation(void)
     key("4");
     press("Alt+a", FOURTH, NULL, NULL);
     expect("2 of 6 selected", "label");
-    press("F6", "Insert Code Below", NULL, NULL);
+    press("F6", "Insert Code Cell Below", NULL, NULL);
     key("Ctrl+F10");
     expect("Copy Cells", "menu item");
+    expect("Duplicate 2 Cells", "menu item");
+    expect("Delete 2 Cells…", "menu item");
     press("Escape", FOURTH, NULL, NULL);
     expect("2 of 6 selected", "label");
+    press("Return", "Markdown cell 4 of 6", "text", NULL);
+    press("Ctrl+Shift+Return", "Markdown cell 4 of 6", "text", NULL);
+    press("Ctrl+Return", FOURTH, NULL, NULL);
+    expect("2 of 6 selected", "label");
+    press("Ctrl+g", "Cell number", NULL, NULL);
+    key("5");
+    expect("Add Cells 4 to 5", "button");
+    press("Alt+t", "Code cell 5 of 6", "text", NULL);
+    expect("3 of 6 selected", "label");
     close_book();
 }
 
@@ -215,7 +239,7 @@ static void quick_actions(void)
     Node *preview = expect(FOURTH, "grouping");
     Rect before = bounds(raw);
     pointer(source, 0, 0);
-    Node *duplicate = expect("Duplicate", "button");
+    Node *duplicate = expect("Duplicate Cell", "button");
     expect("Run Cell", "button");
     Rect card = bounds(expect(SECOND, "grouping")), button = bounds(duplicate), after = bounds(raw);
     CHECK(card.y + card.height <= button.y && button.y + button.height <= after.y);
@@ -239,7 +263,7 @@ static void quick_actions(void)
     key("Escape");
     expect("2 of 6 selected", "label");
     pointer(source, 0, 0);
-    pointer(expect("Duplicate", "button"), 1, 0);
+    pointer(expect("Duplicate 2 Cells", "button"), 1, 0);
     expect("Cells 5–6 of 8", "label");
     key("Ctrl+Alt+z");
     expect("2 of 6 selected", "label");
@@ -258,7 +282,8 @@ static void quick_actions(void)
     expect("Exit Reading Mode", "label");
     pointer(expect("Raw", "label"), 0, 0);
     g_autoptr(GPtrArray) reading = tree(NULL);
-    CHECK(!find(reading, "Duplicate", "button"));
+    CHECK(!find(reading, "Duplicate Cell", "button"));
+    CHECK(!find(reading, "Duplicate 3 Cells", "button"));
     close_book();
 }
 
@@ -506,7 +531,7 @@ static void reading(void)
     const char *locked = "Code cell 2 of 2, read-only";
     Node *source = press("Escape", locked, "text", NULL);
     CHECK(!state(source, ATSPI_STATE_EDITABLE));
-    const char *blocked[] = { "x", "Ctrl+h", "Shift+Return", "Ctrl+z", "Ctrl+Shift+d", "Ctrl+Shift+i" };
+    const char *blocked[] = { "x", "Ctrl+h", "Shift+Return", "Ctrl+Shift+Return", "Ctrl+z", "Ctrl+Shift+d", "Ctrl+Shift+i" };
     for (guint i = 0; i < G_N_ELEMENTS(blocked); i++)
         press(blocked[i], locked, "text", NULL);
     check_text(source, "needle = 7", FALSE);

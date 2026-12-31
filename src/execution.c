@@ -386,6 +386,20 @@ static IocCell *runnable_cell(IocWindow *self, guint i, gboolean single)
     return single || strspn(source->str, " \t\n\r\f\v") != source->len ? cell : NULL;
 }
 
+static gboolean has_runnable_selection(IocWindow *self)
+{
+    if (gtk_bitset_get_maximum(self->selection) >= self->rows->len)
+        return FALSE;
+    /* Edits refresh actions synchronously. Visit only members, not the gaps. */
+    GtkBitsetIter iter;
+    guint i;
+    for (gboolean valid = gtk_bitset_iter_init_first(&iter, self->selection, &i); valid;
+         valid = gtk_bitset_iter_next(&iter, &i))
+        if (runnable_cell(self, i, FALSE))
+            return TRUE;
+    return FALSE;
+}
+
 guint ioc_execution_runnable_count(IocWindow *self, guint first, guint end)
 {
     if (first >= end || end > self->rows->len)
@@ -483,7 +497,7 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     ioc_window_enable(self, "run-all", ranges);
     ioc_window_enable(self, "restart-run-all", restart_run);
     ioc_window_enable(self, "restart-run-through", restart_run && selected);
-    ioc_window_enable(self, "run-selected", ranges && selected && !gtk_bitset_is_empty(self->selection));
+    ioc_window_enable(self, "run-selected", ranges && selected && has_runnable_selection(self));
     ioc_window_enable(self, "run-above", ranges && selected && self->selected > 0);
     ioc_window_enable(self, "run-below", ranges && selected);
     ioc_window_enable(self, "run-section", ranges && selected && ioc_outline_section(self, self->selected, NULL, NULL));
@@ -496,10 +510,13 @@ void ioc_execution_update(IocWindow *self, gboolean ready)
     GAction *kernel = g_action_map_lookup_action(G_ACTION_MAP(self), "kernel");
     g_simple_action_set_state(G_SIMPLE_ACTION(kernel), g_variant_new_string(id ? id : ""));
     const char *title = spec ? g_hash_table_lookup(exec->titles, spec) : id;
-    gtk_label_set_text(exec->label, title ? title : "Select Kernel");
-    if (spec != exec->shown_spec) {
+    if (!title)
+        title = "Select Kernel";
+    if (spec != exec->shown_spec || g_strcmp0(gtk_label_get_text(exec->label), title)) {
         exec->shown_spec = spec;
-        g_autofree char *tip = spec ? g_strdup_printf("%s · %s\n%s", cyllene_spec_display_name(spec), id, kernel_hint) : NULL;
+        gtk_label_set_text(exec->label, title);
+        g_autofree char *tip = spec ? g_strdup_printf("%s · %s\n%s", cyllene_spec_display_name(spec), id, kernel_hint) :
+                               id ? g_strdup_printf("%s\n%s", id, kernel_hint) : NULL;
         gtk_widget_set_tooltip_text(self->kernel_button, tip ? tip : kernel_hint);
     }
     gtk_widget_set_visible(exec->kernel_spinner, self->phase == IOC_STARTING || (stopping && exec->restart));
@@ -1069,18 +1086,20 @@ static void submit(IocWindow *self, const char *name)
         return;
     }
 
-    if (single && !g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, first)), "code")) {
+    if (single && !g_str_equal(ioc_cell_kind(ioc_notebook_cell(self->book, first)), "code"))
         ioc_editor_preview(self);
-    } else {
-        if (!submit_cells(self, first, end, scope))
-            return;
-        if (single && !advance)
-            ioc_editor_focus(self, first);
-    }
-    if (advance)
+    else if (!submit_cells(self, first, end, scope))
+        return;
+    if (advance) {
         ioc_editor_advance(self);
-    else if (insert)
+    } else if (insert) {
+        /* Alt+Enter inserts after the active cell, not the entire selection. */
+        ioc_editor_focus(self, first);
         gtk_widget_activate_action(GTK_WIDGET(self), "win.insert", "s", "code");
+    } else if (single) {
+        /* Preview changes which editor actions are available, not membership. */
+        ioc_editor_select_set(self, self->selection, self->anchor, first);
+    }
 }
 
 static void restart_response(AdwAlertDialog *dialog, const char *response, IocWindow *self)
@@ -1257,7 +1276,7 @@ GtkWidget *ioc_execution_setup(IocWindow *self)
     exec->label = GTK_LABEL(gtk_label_new(NULL));
     gtk_label_set_single_line_mode(exec->label, TRUE);
     gtk_label_set_max_width_chars(exec->label, 24);
-    gtk_label_set_ellipsize(exec->label, PANGO_ELLIPSIZE_END);
+    gtk_label_set_ellipsize(exec->label, PANGO_ELLIPSIZE_MIDDLE);
     GtkWidget *selector = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *slot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_size_request(slot, 16, 16);

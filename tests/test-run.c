@@ -147,12 +147,13 @@ static void local_insert(void)
     insert(w, "raw", "1 / 0");
     insert(w, "code", "leave me here");
     IocCell *following = cell(w, 2);
-    ioc_editor_focus(w, 1);
+    ioc_editor_select_range(w, 2, 1);
     action(w, "run-insert");
     check_insert(w, 2, following);
     insert(w, "markdown", "# Preview");
     GtkWidget *preview = g_object_get_data(G_OBJECT(card(w, 3)), "markdown-preview");
     g_assert_false(gtk_widget_get_visible(preview));
+    ioc_editor_select_range(w, 4, 3);
     action(w, "run-insert");
     g_assert_true(gtk_widget_get_visible(preview));
     check_insert(w, 4, following);
@@ -223,6 +224,7 @@ static void range_eligibility(void)
     g_assert_cmpuint(ioc_execution_runnable_count(w, 0, 13), ==, 0);  /* No partial scope while loading. */
     WAIT(!w->build_source);
     g_assert_cmpuint(ioc_execution_runnable_count(w, 0, 13), ==, 6);
+    g_assert_false(enabled(w, "run-selected"));  /* Runnable code but no kernel selected. */
     g_assert_cmpuint(ioc_execution_runnable_count(w, 5, 7), ==, 0);  /* Raw and blank. */
     g_assert_cmpuint(ioc_execution_runnable_count(w, 10, 11), ==, 0);  /* Embedded NUL. */
     g_assert_cmpuint(ioc_execution_runnable_count(w, 4, 4), ==, 0);
@@ -241,6 +243,76 @@ static void range_eligibility(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void selected_eligibility(gconstpointer data)
+{
+    g_autofree char *kernels = g_build_filename(data, "kernels", NULL);
+    g_autofree char *folder = g_build_filename(kernels, "ioc-run", NULL);
+    g_autofree char *spec = g_build_filename(folder, "kernel.json", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(folder, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(spec, "{\"argv\":[\"not-started\"],\"language\":\"test\","
+                                         "\"display_name\":\"Run\"}", -1, NULL));
+    IocWindow *w = range_window();
+    g_remove(spec);
+    g_rmdir(folder);
+    g_rmdir(kernels);
+
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.kernel", "s", "ioc-run"));
+    g_assert_true(enabled(w, "start"));
+    g_assert_false(enabled(w, "run-selected"));  /* Still loading. */
+    WAIT(!w->build_source);
+    g_assert_true(enabled(w, "run-selected"));
+    ioc_editor_focus(w, 6);
+    g_assert_true(enabled(w, "run"));  /* Single-cell execution accepts blank code. */
+    g_assert_false(enabled(w, "run-selected"));
+    ioc_editor_focus(w, 10);
+    g_assert_false(enabled(w, "run-selected"));  /* Embedded NUL. */
+
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 1);
+    gtk_bitset_add(set, 3);
+    ioc_editor_select_set(w, set, 1, 3);
+    g_assert_true(enabled(w, "run"));  /* Markdown preview. */
+    g_assert_false(enabled(w, "run-selected"));  /* Only the gap has code. */
+    gtk_bitset_add(set, 5);  /* Raw. */
+    gtk_bitset_add(set, 6);
+    gtk_bitset_add(set, 10);
+    ioc_editor_select_set(w, set, 10, 3);
+    g_assert_false(enabled(w, "run-selected"));
+    edit(w, 6, "42");  /* Non-active member, without a selection or focus change. */
+    g_assert_true(enabled(w, "run-selected"));
+    edit(w, 6, "");
+    g_assert_false(enabled(w, "run-selected"));
+    edit(w, 4, "43");
+    g_assert_false(enabled(w, "run-selected"));
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+
+    gtk_bitset_add(set, 2);  /* Protected code still runs. */
+    ioc_editor_select_set(w, set, 10, 3);
+    g_assert_true(enabled(w, "run-selected"));
+    gtk_bitset_add(set, 7);  /* Hidden source also belongs in the snapshot. */
+    ioc_editor_select_set(w, set, 10, 3);
+    g_assert_true(enabled(w, "run-selected"));
+    action(w, "reading");
+    g_assert_false(enabled(w, "run-selected"));
+    action(w, "reading");
+    w->phase = IOC_STARTING;  /* Queue the real snapshot without starting a kernel. */
+    ioc_editor_select_set(w, set, 10, 2);
+    action(w, "run");
+    g_assert_true(gtk_bitset_equals(w->selection, set));
+    g_assert_cmpuint(w->anchor, ==, 10);
+    g_assert_cmpuint(w->selected, ==, 2);
+    g_assert_true(ioc_execution_pending(w, card(w, 2)));
+    g_assert_false(ioc_execution_pending(w, card(w, 7)));
+    g_assert_false(enabled(w, "repeat-selected"));
+    action(w, "run-selected");
+    g_assert_true(enabled(w, "repeat-selected"));
+    g_assert_true(enabled(w, "run-selected"));  /* Pending blocks Clear, not another Run. */
+    g_assert_false(enabled(w, "clear-selected"));
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_cmpint(ioc_execution_pending(w, card(w, i)), ==, i == 2 || i == 7);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void ranges(void)
 {
     IocWindow *w = range_window();
@@ -252,7 +324,7 @@ static void ranges(void)
     g_assert_false(enabled(w, "run-above"));
     g_assert_false(enabled(w, "run-section"));
     ioc_editor_focus(w, 6);
-    action(w, "run-selected");
+    g_assert_false(enabled(w, "run-selected"));
     g_assert_false(enabled(w, "repeat-selected"));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     ioc_editor_focus(w, 10);
@@ -781,6 +853,13 @@ static void failed_restart(gconstpointer name)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_autofree char *data = NULL;
+    if (!g_getenv("IOC_LIVE_KERNEL")) {
+        data = g_dir_make_tmp("iocaste-run-XXXXXX", NULL);
+        g_assert_nonnull(data);
+        g_setenv("JUPYTER_PATH", data, TRUE);
+        g_test_add_data_func("/run/selected-eligibility", data, selected_eligibility);
+    }
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
@@ -804,5 +883,8 @@ int main(int argc, char **argv)
         g_test_add_data_func("/run/python-failed-restart", "restart-run-all", failed_restart);
         g_test_add_data_func("/run/python-failed-through", "restart-run-through", failed_restart);
     }
-    return g_test_run();
+    int result = g_test_run();
+    if (data)
+        g_rmdir(data);
+    return result;
 }

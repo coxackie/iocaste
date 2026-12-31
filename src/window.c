@@ -21,7 +21,7 @@ G_DEFINE_FINAL_TYPE(IocWindow, ioc_window, ADW_TYPE_APPLICATION_WINDOW)
 static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { .title = "Navigation" },
     { "win.outline", "<Control><Shift>o", "Notebook Outline", NULL },
-    { "win.go-cell", "<Control>g", "Go to Cell by Number", "Add a cell to the selection or remove a selected cell by number." },
+    { "win.go-cell", "<Control>g", "Go to Cell by Number", "Alt+A adds a cell, Alt+R removes it, Alt+T adds a range." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
     { "win.zoom-in", "<Control>plus", "Zoom In", "Or Ctrl+=. Ctrl+scroll in either side margin zooms the notebook." },
@@ -38,15 +38,15 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.find-next", "F3", "Next Match", NULL },
     { "win.find-previous", "<Shift>F3", "Previous Match", NULL },
     { .title = "Selecting and Moving Cells" },
-    { "win.extend-up", "<Alt><Shift>Up", "Extend Selection Up", NULL },
-    { "win.extend-down", "<Alt><Shift>Down", "Extend Selection Down", "Or Shift-click in another cell’s editor or prompt." },
+    { "win.extend-up", "<Alt><Shift>Up", "Extend Selection Up", "Replace the selection with one range. Use Ctrl+G to add a range instead." },
+    { "win.extend-down", "<Alt><Shift>Down", "Extend Selection Down", "Like Shift-click, this selects one range from the starting cell." },
     { NULL, "Escape", "Return to a Single Cell", "Ctrl-click toggles individual cells. Ctrl+Shift-click adds a range." },
     { "win.move-up", "<Control><Alt>Up", "Move Cells Up", NULL },
     { "win.move-down", "<Control><Alt>Down", "Move Cells Down", NULL },
     { .title = "Editing Cells" },
-    { "win.cell-actions", "<Control>F10", "Cell Actions", "Or right-click a cell prompt. Shift+F10 opens the editor menu in source text." },
-    { "win.insert::code", "<Control><Alt>c", "Insert Code Below", NULL },
-    { "win.insert::markdown", "<Control><Alt>m", "Insert Markdown Below", NULL },
+    { "win.cell-actions", "<Control>F10", "Cell Actions (Context Menu)", "Or right-click a cell prompt. Shift+F10 opens the editor menu in source text." },
+    { "win.insert::code", "<Control><Alt>c", "Insert Code Cell Below", NULL },
+    { "win.insert::markdown", "<Control><Alt>m", "Insert Markdown Cell Below", NULL },
     { "win.insert::raw", "<Control><Alt>r", "Insert Raw Cell Below", NULL },
     { "win.copy-cells", "<Control><Shift>c", "Copy Cells", NULL },
     { "win.cut-cells", "<Control><Shift>x", "Cut Cells", NULL },
@@ -55,7 +55,8 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.undo-cells", "<Control><Alt>z", "Undo Cell Operation", "Use Ctrl+Z inside an editor to undo typing." },
     { "win.redo-cells", "<Control><Alt><Shift>z", "Redo Cell Operation", NULL },
     { .title = "Running and Previewing" },
-    { "win.run", "<Control>Return", "Run or Preview Active Cell", "Use Run Selected to run all selected code cells." },
+    { "win.run", "<Control>Return", "Run or Preview Active Cell", "Keep the selection but act on the active cell only." },
+    { "win.run-selected", "<Control><Shift>Return", "Run Selected Cells", "Run selected nonblank code cells in notebook order, skipping gaps." },
     { "win.run-next", "<Shift>Return", "Run or Preview and Advance", NULL },
     { "win.run-insert", "<Alt>Return", "Run or Preview and Insert Below", NULL },
     { NULL, "Return", "Edit a Markdown Preview", NULL },
@@ -145,8 +146,9 @@ void ioc_window_setup(GtkApplication *app)
         ".notebook-cell .cell-rail { min-width: 36px; padding-top: 9px; font-weight: 600;"
         "                            color: alpha(currentColor, 0.82); }"
         ".notebook-cell .output-rail { min-width: 64px; }"
+        ".notebook-title label { padding: 0; }"
         ".notebook-title .subtitle { opacity: 0.82; }"
-        "button.zoom-reset { min-width: 3em; padding: 0 4px; font-variant-numeric: tabular-nums; }"
+        "button.zoom-reset { min-width: 3em; padding: 0; font-variant-numeric: tabular-nums; }"
         ".notebook-cell .cell-state { padding: 6px 12px; }"
         ".notebook-cell .result-row { border-top: 1px solid var(--border-color); }"
         ".notebook-cell .output, .notebook-cell .read-only { padding: 9px 12px; }"
@@ -161,6 +163,7 @@ void ioc_window_setup(GtkApplication *app)
         ".markdown-quote { border-left: 3px solid alpha(currentColor, 0.25); padding-left: 12px; }"
         ".markdown-table-cell { padding: 5px 8px; border-bottom: 1px solid alpha(currentColor, 0.15); }"
         ".markdown-table-cell.heading { background: alpha(currentColor, 0.055); }"
+        ".cell-actions button.text-button { padding: 0 8px; }"
         ".cell-toolbar { padding: 2px 10px 6px; }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -611,9 +614,11 @@ static void status_clicked(GtkGestureClick *gesture, int presses, double x, doub
         g_action_group_activate_action(G_ACTION_GROUP(self), "go-running", NULL);
 }
 
-static GtkWidget *zoom_controls(IocWindow *self)
+static GtkWidget *header_start(IocWindow *self)
 {
     GtkBox *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
+    gtk_box_append(row, button("document-open-symbolic", "Open Notebook (Ctrl+O)", "win.open"));
+    gtk_box_append(row, ioc_outline_setup(self));
     GtkWidget *reset = gtk_button_new_with_label("100%");
     self->zoom_reset = GTK_BUTTON(reset);
     gtk_widget_set_tooltip_text(reset, "Reset Zoom (Ctrl+0)");
@@ -637,9 +642,7 @@ static GtkWidget *header(IocWindow *self)
     g_signal_connect_object(click, "released", G_CALLBACK(status_clicked), self, 0);
     gtk_widget_add_controller(GTK_WIDGET(self->title), GTK_EVENT_CONTROLLER(click));
     adw_header_bar_set_title_widget(bar, GTK_WIDGET(self->title));
-    adw_header_bar_pack_start(bar, button("document-open-symbolic", "Open Notebook (Ctrl+O)", "win.open"));
-    adw_header_bar_pack_start(bar, ioc_outline_setup(self));
-    adw_header_bar_pack_start(bar, zoom_controls(self));
+    adw_header_bar_pack_start(bar, header_start(self));
 
     g_autoptr(GMenu) menu = g_menu_new();
     g_menu_append(menu, "_New Notebook", "win.new");
@@ -676,10 +679,12 @@ static GtkWidget *header(IocWindow *self)
 
     gtk_menu_button_set_primary(GTK_MENU_BUTTON(options), TRUE);
     gtk_widget_set_tooltip_text(options, "Main Menu (F10)");
-    adw_header_bar_pack_end(bar, options);
-    adw_header_bar_pack_end(bar, button("document-save-symbolic", "Save Notebook (Ctrl+S)", "win.save"));
+    GtkBox *end = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
     self->spinner = GTK_SPINNER(gtk_spinner_new());
-    adw_header_bar_pack_end(bar, GTK_WIDGET(self->spinner));
+    gtk_box_append(end, GTK_WIDGET(self->spinner));
+    gtk_box_append(end, button("document-save-symbolic", "Save Notebook (Ctrl+S)", "win.save"));
+    gtk_box_append(end, options);
+    adw_header_bar_pack_end(bar, GTK_WIDGET(end));
     return GTK_WIDGET(bar);
 }
 
@@ -748,7 +753,7 @@ static void update_toolbar(IocWindow *self)
     if (g_strcmp0(gtk_actionable_get_action_name(GTK_ACTIONABLE(self->run_button)), run)) {
         gtk_actionable_set_action_name(GTK_ACTIONABLE(self->run_button), run);
         gtk_button_set_label(GTK_BUTTON(self->run_button), many ? "Run Selected" : "Run");
-        gtk_widget_set_tooltip_text(self->run_button, many ? "Run selected code cells in notebook order · Ctrl+Enter runs only the active cell" :
+        gtk_widget_set_tooltip_text(self->run_button, many ? "Run Selected Cells (Ctrl+Shift+Enter) · Ctrl+Enter acts on the active cell only" :
                                                            "Run Code (Ctrl+Enter)");
     }
     gtk_widget_set_visible(self->run_button, code || many);
@@ -766,7 +771,7 @@ static void update_toolbar(IocWindow *self)
     gtk_menu_button_set_child(self->run_menu, child);
     g_autoptr(GMenu) menu = g_menu_new();
     g_menu_append(menu, code ? "Run and _Advance" : toggle ? "Preview and _Advance" : "_Advance", "win.run-next");
-    g_menu_append(menu, code ? "Run and _Insert Below" : toggle ? "Preview and _Insert Below" : "_Insert Code Below", "win.run-insert");
+    g_menu_append(menu, code ? "Run and _Insert Below" : toggle ? "Preview and _Insert Below" : "_Insert Code Cell Below", "win.run-insert");
     g_autoptr(GMenu) ranges = g_menu_new();
     if (code)
         g_menu_append(ranges, "Run _Active Cell", "win.run");
@@ -793,29 +798,35 @@ static void interrupted(GtkButton *button, IocWindow *self)
 
 static GtkWidget *cell_toolbar(IocWindow *self)
 {
-    GtkBox *bar = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
-    g_object_set(bar, "accessible-role", GTK_ACCESSIBLE_ROLE_TOOLBAR, NULL);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(bar), GTK_ACCESSIBLE_PROPERTY_LABEL, "Notebook",
+    /* Wrap whole groups at their natural widths, without replacing focused controls. */
+    GtkWidget *toolbar = adw_wrap_box_new();
+    g_object_set(toolbar, "accessible-role", GTK_ACCESSIBLE_ROLE_TOOLBAR, NULL);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(toolbar), GTK_ACCESSIBLE_PROPERTY_LABEL, "Notebook",
                                    GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "F6", -1);
-    gtk_widget_add_css_class(GTK_WIDGET(bar), "cell-toolbar");
+    gtk_widget_add_css_class(toolbar, "cell-toolbar");
+
+    adw_wrap_box_set_child_spacing(ADW_WRAP_BOX(toolbar), 8);
+    adw_wrap_box_set_line_spacing(ADW_WRAP_BOX(toolbar), 2);
+    GtkBox *bar = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+    gtk_widget_add_css_class(GTK_WIDGET(bar), "cell-actions");
+    adw_wrap_box_append(ADW_WRAP_BOX(toolbar), GTK_WIDGET(bar));
     GtkWidget *selector = self->kernel_button = ioc_execution_setup(self);
     self->exit_reading = gtk_button_new_with_label("Exit Reading Mode");
     gtk_widget_set_tooltip_text(self->exit_reading, "Return to editing (Ctrl+Shift+R)");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(self->exit_reading), "win.reading");
     gtk_box_append(bar, self->exit_reading);
     g_autoptr(GMenu) add = g_menu_new();
-    g_menu_append(add, "Insert _Code Below", "win.insert::code");
-    g_menu_append(add, "Insert _Markdown Below", "win.insert::markdown");
-    g_menu_append(add, "Insert _Raw Below", "win.insert::raw");
+    g_menu_append(add, "Insert _Code Cell Below", "win.insert::code");
+    g_menu_append(add, "Insert _Markdown Cell Below", "win.insert::markdown");
+    g_menu_append(add, "Insert _Raw Cell Below", "win.insert::raw");
     GtkWidget *insert = gtk_button_new();
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
-    GtkWidget *code = gtk_label_new("Code");
     gtk_box_append(GTK_BOX(content), gtk_image_new_from_icon_name("list-add-symbolic"));
-    gtk_box_append(GTK_BOX(content), code);
+    gtk_box_append(GTK_BOX(content), gtk_label_new("Code"));
     gtk_widget_set_halign(content, GTK_ALIGN_CENTER);
     gtk_button_set_child(GTK_BUTTON(insert), content);
-    gtk_widget_set_tooltip_text(insert, "Insert Code Below (Ctrl+Alt+C)");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(insert), GTK_ACCESSIBLE_PROPERTY_LABEL, "Insert Code Below", -1);
+    gtk_widget_set_tooltip_text(insert, "Insert Code Cell Below (Ctrl+Alt+C)");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(insert), GTK_ACCESSIBLE_PROPERTY_LABEL, "Insert Code Cell Below", -1);
     gtk_actionable_set_detailed_action_name(GTK_ACTIONABLE(insert), "win.insert::code");
     split(bar, insert, menu_button("Insert Cell Below", add));
     self->insert_group = gtk_widget_get_parent(insert);
@@ -877,27 +888,20 @@ static GtkWidget *cell_toolbar(IocWindow *self)
     g_menu_append_section(cell, NULL, G_MENU_MODEL(history));
     GtkWidget *position = menu_button("Cell Actions", cell);
     self->cell_menu = GTK_MENU_BUTTON(position);
-    gtk_widget_set_tooltip_text(position, "Cell Actions · Ctrl+F10 opens the cell menu; F6 switches to the notebook");
+    gtk_widget_set_tooltip_text(position, "Cell Actions, Navigation and Undo · Ctrl+F10 opens the cell context menu");
     self->position = GTK_LABEL(gtk_label_new(NULL));
-    gtk_label_set_ellipsize(self->position, PANGO_ELLIPSIZE_END);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(position), GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, self->position, NULL, -1);
     gtk_menu_button_set_child(GTK_MENU_BUTTON(position), GTK_WIDGET(self->position));
     gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(position), TRUE);
     gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(position), FALSE);
     gtk_widget_set_hexpand(position, TRUE);
     gtk_widget_set_halign(position, GTK_ALIGN_END);
-    gtk_box_append(bar, position);
     gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(selector), FALSE);
-    gtk_box_append(bar, selector);
-
-    AdwBreakpoint *compact = adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 720sp"));
-    adw_breakpoint_add_setters(compact, G_OBJECT(code), "visible", FALSE,
-                               G_OBJECT(bar), "spacing", 4, NULL);
-    /* A breakpoint on the window would temporarily unmap the focused editor. */
-    GtkWidget *bin = adw_breakpoint_bin_new();
-    gtk_widget_set_size_request(bin, 480, 42);
-    adw_breakpoint_bin_set_child(ADW_BREAKPOINT_BIN(bin), GTK_WIDGET(bar));
-    adw_breakpoint_bin_add_breakpoint(ADW_BREAKPOINT_BIN(bin), compact);
-    return bin;
+    GtkBox *status = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+    gtk_box_append(status, position);
+    gtk_box_append(status, selector);
+    adw_wrap_box_append(ADW_WRAP_BOX(toolbar), GTK_WIDGET(status));
+    return toolbar;
 }
 
 /* Disabled Duplicate and Inspect shortcuts must not fall through to
@@ -1048,6 +1052,13 @@ static void number_changed(GtkEditable *entry, AdwAlertDialog *alert)
     gboolean remove = valid && gtk_bitset_contains(members, n - 1);
     adw_alert_dialog_set_response_label(alert, "add", remove ? "_Remove from Selection" : "_Add to Selection");
     adw_alert_dialog_set_response_enabled(alert, "add", valid && (!remove || gtk_bitset_get_size(members) > 1));
+    guint anchor = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(alert), "anchor"));
+    guint target = valid ? (guint)n - 1 : anchor;
+    guint first = MIN(anchor, target), last = MAX(anchor, target);
+    g_autofree char *range = valid ? g_strdup_printf("Add Cells %u _to %u", anchor + 1, target + 1) : NULL;
+    adw_alert_dialog_set_response_label(alert, "range", range ? range : "Add Range _to Selection");
+    adw_alert_dialog_set_response_enabled(alert, "range", valid &&
+        gtk_bitset_get_size_in_range(members, first, last) < last - first + 1);
     g_object_set_data(G_OBJECT(alert), "number", GUINT_TO_POINTER(valid ? (guint)n : 0));
 }
 
@@ -1059,10 +1070,15 @@ static void go_response(AdwAlertDialog *alert, const char *response, IocWindow *
         return;
     if (g_str_equal(response, "go"))
         ioc_editor_jump(self, n - 1);
-    else if (g_str_equal(response, "add") && adw_alert_dialog_get_response_enabled(alert, "add") &&
+    else if ((g_str_equal(response, "add") || g_str_equal(response, "range")) &&
+             adw_alert_dialog_get_response_enabled(alert, response) &&
+             self->anchor == GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(alert), "anchor")) &&
              gtk_bitset_equals(self->selection, g_object_get_data(G_OBJECT(alert), "members")) &&
-             !ioc_editor_defer_jump(self, n - 1, ioc_editor_toggle_member))
-        ioc_editor_toggle_member(self, n - 1);
+             n <= ioc_notebook_count(self->book)) {
+        IocJumpReady select = g_str_equal(response, "range") ? ioc_editor_add_range : ioc_editor_toggle_member;
+        if (!ioc_editor_defer_jump(self, n - 1, select))
+            select(self, n - 1);
+    }
 }
 
 static void go_cell(GSimpleAction *action, GVariant *parameter, gpointer data)
@@ -1078,7 +1094,9 @@ static void go_cell(GSimpleAction *action, GVariant *parameter, gpointer data)
     g_object_set_data(G_OBJECT(alert), "count", GUINT_TO_POINTER(count));
     g_object_set_data_full(G_OBJECT(alert), "members", gtk_bitset_copy(self->selection), (GDestroyNotify)gtk_bitset_unref);
     g_object_set_data(G_OBJECT(alert), "book", self->book);
-    adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "add", "_Add to Selection", "go", "_Go", NULL);
+    g_object_set_data(G_OBJECT(alert), "anchor", GUINT_TO_POINTER(self->anchor));
+    adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "range", "Add Range _to Selection",
+                                   "add", "_Add to Selection", "go", "_Go", NULL);
     adw_alert_dialog_set_close_response(alert, "cancel");
     adw_alert_dialog_set_default_response(alert, "go");
     adw_alert_dialog_set_response_appearance(alert, "go", ADW_RESPONSE_SUGGESTED);

@@ -135,6 +135,7 @@ static void go_add(void)
         gtk_editable_set_text(GTK_EDITABLE(field), invalid[i]);
         g_assert_false(adw_alert_dialog_get_response_enabled(alert, "go"));
         g_assert_false(adw_alert_dialog_get_response_enabled(alert, "add"));
+        g_assert_false(adw_alert_dialog_get_response_enabled(alert, "range"));
     }
     gtk_editable_set_text(GTK_EDITABLE(field), "96");
     g_assert_true(adw_alert_dialog_get_response_enabled(alert, "go"));
@@ -172,6 +173,61 @@ static void go_add(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void add_range(IocWindow *w, guint number)
+{
+    action(w, "win.go-cell");
+    AdwApplicationWindow *window = ADW_APPLICATION_WINDOW(w);
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(adw_application_window_get_visible_dialog(window));
+    GtkWidget *field = adw_alert_dialog_get_extra_child(alert);
+    WAIT(gtk_widget_get_mapped(field));
+    g_autofree char *text = g_strdup_printf("%u", number);
+    gtk_editable_set_text(GTK_EDITABLE(field), text);
+    g_autofree char *label = g_strdup_printf("Add Cells %u _to %u", w->anchor + 1, number);
+    g_assert_cmpstr(adw_alert_dialog_get_response_label(alert, "range"), ==, label);
+    GtkWidget *button = lookup(GTK_WIDGET(alert), label);
+    g_assert_true(GTK_IS_BUTTON(button) && gtk_widget_is_sensitive(button));
+    g_signal_emit_by_name(button, "clicked");
+    WAIT(!adw_application_window_get_visible_dialog(window));
+}
+
+static void go_range(void)
+{
+    IocWindow *w = open_book(notebook(128));
+    ioc_editor_stop(w);
+    guint64 revision = ioc_notebook_revision(w->book);
+    g_autoptr(GtkBitset) members = gtk_bitset_new_empty();
+    gtk_bitset_add(members, 1);
+    gtk_bitset_add(members, 3);
+    ioc_editor_select_set(w, members, 3, 3);
+    add_range(w, 5);  /* Nearby but not built yet. */
+    gtk_bitset_add(members, 4);
+    g_assert_true(gtk_bitset_equals(w->selection, members));
+    g_assert_cmpuint(w->anchor, ==, 3);
+    g_assert_cmpuint(w->selected, ==, 4);
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 4)));
+    add_range(w, 96);
+    g_assert_cmpuint(w->rows->len, <, 96);
+    g_assert_true(gtk_bitset_equals(w->selection, members));
+    WAIT(w->selected == 95);
+    gtk_bitset_add_range_closed(members, 3, 95);
+    g_assert_true(gtk_bitset_equals(w->selection, members));
+    WAIT(!w->build_source);
+    add_range(w, 2);  /* Both endpoints are members, but the gap is not. */
+    gtk_bitset_add(members, 2);
+    g_assert_true(gtk_bitset_equals(w->selection, members));
+    g_assert_cmpuint(w->selected, ==, 1);
+    g_assert_cmpuint(w->anchor, ==, 3);
+    press(w, GDK_KEY_Down, GDK_ALT_MASK | GDK_SHIFT_MASK);
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 2);
+    g_assert_cmpuint(w->selected, ==, 2);
+    press(w, GDK_KEY_Down, GDK_ALT_MASK | GDK_SHIFT_MASK);
+    focused(w, 3);
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 1);
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void go_remove(void)
 {
     IocWindow *w = open_book(notebook(8));
@@ -195,6 +251,8 @@ static void go_remove(void)
         gtk_editable_set_text(GTK_EDITABLE(field), number);
         g_assert_cmpstr(adw_alert_dialog_get_response_label(alert, "add"), ==, "_Remove from Selection");
         g_assert_cmpint(adw_alert_dialog_get_response_enabled(alert, "add"), ==, !last);
+        if (last)
+            g_assert_false(adw_alert_dialog_get_response_enabled(alert, "range"));
         GtkWidget *button = lookup(GTK_WIDGET(alert), last ? "_Cancel" : "_Remove from Selection");
         g_assert_nonnull(button);
         g_signal_emit_by_name(button, "clicked");
@@ -207,6 +265,39 @@ static void go_remove(void)
         WAIT(gtk_widget_is_focus(ioc_editor_input(w, active[i])));
     }
     g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void preview_selection(void)
+{
+    IocNotebook *book = notebook(1);
+    append(book, "markdown", "# Notes");
+    append(book, "raw", "ignored");
+    append(book, "code", "42");
+    IocWindow *w = open_book(book);
+    WAIT(!w->build_source);
+    guint64 revision = ioc_notebook_revision(book);
+    g_autoptr(GtkBitset) members = gtk_bitset_new_empty();
+    gtk_bitset_add(members, 1);
+    gtk_bitset_add(members, 3);
+    ioc_editor_select_set(w, members, 3, 1);
+    GtkWidget *preview = gtk_window_get_focus(GTK_WINDOW(w));
+    press(w, GDK_KEY_Return, 0);
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 1)));
+    /* Without a kernel the group binding must not preview or insert text. */
+    press(w, GDK_KEY_Return, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+    press(w, GDK_KEY_KP_Enter, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 1)));
+    press(w, GDK_KEY_Return, GDK_CONTROL_MASK);
+    g_assert_true(gtk_widget_is_focus(preview));
+    g_assert_true(gtk_bitset_equals(w->selection, members));
+    g_assert_cmpuint(w->anchor, ==, 3);
+    g_assert_cmpuint(w->selected, ==, 1);
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    press(w, GDK_KEY_Return, GDK_SHIFT_MASK);
+    focused(w, 2);
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 1);
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     gtk_window_destroy(GTK_WINDOW(w));
 }
@@ -558,6 +649,74 @@ static void settle(IocWindow *w)
     WAIT(!left && !w->scroll_tick);
 }
 
+
+static void resize_toolbar(IocWindow *w, int width)
+{
+    gtk_window_set_default_size(GTK_WINDOW(w), width, 600);
+    WAIT(gtk_widget_get_width(GTK_WIDGET(w)) == width);
+    settle(w);
+    g_assert_cmpint(gtk_widget_get_width(GTK_WIDGET(w)), ==, width);
+}
+
+static void toolbar(void)
+{
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
+        g_test_skip("Needs compositor-driven window resizing");
+        return;
+    }
+    const char *id = "a-long-saved-kernel-identifier";
+    IocNotebook *book = notebook(2);
+    append(book, "markdown", "# Heading");
+    append(book, "code", "42");
+    g_assert_true(ioc_notebook_set_kernel(book, id, "Not installed", "example", NULL));
+    IocWindow *w = open_book(book);
+    WAIT(!w->build_source);
+    settle(w);
+    GtkWidget *selector = gtk_menu_button_get_child(GTK_MENU_BUTTON(w->kernel_button));
+    GtkWidget *kernel = gtk_widget_get_last_child(selector);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(kernel)), ==, id);
+    g_assert_cmpint(gtk_label_get_ellipsize(GTK_LABEL(kernel)), ==, PANGO_ELLIPSIZE_MIDDLE);
+    g_assert_nonnull(strstr(gtk_widget_get_tooltip_text(w->kernel_button), id));
+    const int widths[] = { 486, 560, 640, 720, 721, 920 };
+    const guint ranges[][2] = { {0, 0}, {2, 2}, {2, 0}, {0, 2} };
+    GtkSettings *settings = gtk_settings_get_default();
+    g_autofree char *font = NULL;
+    g_object_get(settings, "gtk-font-name", &font, NULL);
+    for (int large = 0; large <= 1; large++) {
+        if (large)
+            g_object_set(settings, "gtk-font-name", "Adwaita Sans 14", NULL);
+        for (guint i = 0; i < G_N_ELEMENTS(ranges); i++) {
+            ioc_editor_select_range(w, ranges[i][0], ranges[i][1]);
+            GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
+            g_assert_nonnull(focus);
+            int previous = 0;
+            for (guint j = 0; j < G_N_ELEMENTS(widths); j++) {
+                resize_toolbar(w, widths[j]);
+                g_assert_true(gtk_window_get_focus(GTK_WINDOW(w)) == focus);
+                g_assert_false(pango_layout_is_ellipsized(gtk_label_get_layout(w->position)));
+                int width = gtk_widget_get_width(kernel), natural;
+                gtk_widget_measure(kernel, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &natural, NULL, NULL);
+                g_assert_cmpint(width, >=, natural / 2);
+                g_assert_cmpint(width, >=, previous);
+                previous = width;
+            }
+        }
+    }
+    press(w, GDK_KEY_Return, 0);
+    resize_toolbar(w, widths[0]);
+    g_assert_nonnull(lookup(w->toolbar, "Preview"));
+    g_assert_true(gtk_widget_is_focus(ioc_editor_input(w, 2)));
+    w->busy = TRUE;
+    ioc_window_update(w);
+    settle(w);
+    g_assert_true(gtk_widget_get_mapped(GTK_WIDGET(w->spinner)));
+    g_assert_cmpint(gtk_widget_get_width(GTK_WIDGET(w)), ==, widths[0]);
+    w->busy = FALSE;
+    ioc_window_update(w);
+    g_object_set(settings, "gtk-font-name", font, NULL);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void scroll(void)
 {
     if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway")) {
@@ -845,6 +1004,8 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/navigation/jump", jump);
     g_test_add_func("/navigation/go-add", go_add);
+    g_test_add_func("/navigation/go-range", go_range);
+    g_test_add_func("/navigation/preview-selection", preview_selection);
     g_test_add_func("/navigation/go-remove", go_remove);
     g_test_add_func("/navigation/cancel", cancel);
     g_test_add_func("/navigation/outline", outline);
@@ -857,6 +1018,7 @@ int main(int argc, char **argv)
     g_test_add_func("/navigation/find-cancel", find_cancel);
     g_test_add_func("/navigation/scope", scoped);
     g_test_add_func("/navigation/line-numbers", line_numbers);
+    g_test_add_func("/navigation/toolbar", toolbar);
     g_test_add_func("/navigation/scroll", scroll);
     g_test_add_func("/navigation/edit-scroll", edit_scroll);
     g_test_add_func("/navigation/scaled-edit-scroll", scaled_edit_scroll);
