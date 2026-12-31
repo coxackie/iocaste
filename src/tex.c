@@ -1,5 +1,6 @@
 #include "tex.h"
 #include "render-dir.h"
+#include "text-attrs.h"
 
 #include <math.h>
 #include <string.h>
@@ -153,12 +154,6 @@ GtkWidget *ioc_tex_overlay(GtkLabel *label)
     return overlay;
 }
 
-static void insert(PangoAttrList *attrs, PangoAttribute *attr, guint start, guint end)
-{
-    attr->start_index = start;
-    attr->end_index = end;
-    pango_attr_list_insert(attrs, attr);
-}
 
 static void theme(AdwStyleManager *manager, GParamSpec *spec, GtkWidget *picture)
 {
@@ -316,9 +311,9 @@ void ioc_tex_show(GtkWidget *slot, GdkTexture *texture, const char *tex, char *p
     g_autoptr(PangoAttrList) attrs = old ? pango_attr_list_copy(old) : pango_attr_list_new();
     PangoRectangle empty = {0};
     PangoRectangle box = { 0, -(int)size.baseline * PANGO_SCALE, size.width * PANGO_SCALE, size.height * PANGO_SCALE };
-    insert(attrs, pango_attr_shape_new(&empty, &box), start, start + 1);
-    insert(attrs, pango_attr_shape_new(&empty, &empty), start + 1, end);
-    insert(attrs, pango_attr_allow_breaks_new(FALSE), start, end);
+    ioc_add_attr(attrs, start, start + 1, pango_attr_shape_new(&empty, &box));
+    ioc_add_attr(attrs, start + 1, end, pango_attr_shape_new(&empty, &empty));
+    ioc_add_attr(attrs, start, end, pango_attr_allow_breaks_new(FALSE));
     gtk_label_set_attributes(label, attrs);
     gtk_widget_set_can_target(picture, FALSE);
     g_object_set_data(G_OBJECT(picture), "tex-offset", GUINT_TO_POINTER(start));

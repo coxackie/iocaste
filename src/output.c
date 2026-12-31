@@ -840,14 +840,30 @@ static IocBlock *flush(Preview *p, yyjson_val *data, yyjson_val *metadata, guint
     return block;
 }
 
+char *ioc_output_notice(yyjson_val *data, const char *reason)
+{
+    GString *message = g_string_new("[");
+    g_string_append(message, reason);
+    size_t i, n;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(data, i, n, key, value) {
+        if (i == 5) {
+            g_string_append(message, ", …");
+            break;
+        }
+        g_string_append(message, i ? ", " : ": ");
+        const char *name = yyjson_get_str(key);
+        gsize len = yyjson_get_len(key);
+        g_string_append(message, len && len <= 128 && !memchr(name, 0, len) ? name : "?");
+    }
+    g_string_append_c(message, ']');
+    return g_string_free(message, FALSE);
+}
+
 char *ioc_output_copy_plain(yyjson_val *data)
 {
-    yyjson_val *value = yyjson_obj_get(data, "text/plain");
-    if (yyjson_arr_size(value) > COPY_LIMIT || !fits_text(value, COPY_LIMIT))
-        return NULL;
-    g_autoptr(GString) text = g_string_new(NULL);
-    append_text(text, value);
-    if (!text->len || !g_utf8_validate(text->str, text->len, NULL))
+    g_autoptr(GString) text = join_payload(yyjson_obj_get(data, "text/plain"), COPY_LIMIT, COPY_LIMIT);
+    if (!text || !text->len || !g_utf8_validate(text->str, text->len, NULL))
         return NULL;
     return g_string_free(g_steal_pointer(&text), FALSE);
 }

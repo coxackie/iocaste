@@ -281,6 +281,7 @@ static void insert_cell(GSimpleAction *action, GVariant *parameter, gpointer dat
     change->live = 1;
     change->edit_on_redo = TRUE;
     ioc_editor_splice(self, at, 0, 1, TRUE);
+    ioc_editor_renumber(self);
     record(self, change);
 }
 
@@ -346,6 +347,8 @@ static gboolean exchange(IocWindow *self, Change *change, gboolean edit)
         ioc_window_error(self, "Cannot Change Cells", error->message);
         return FALSE;
     }
+    if (change->live != n)
+        ioc_editor_renumber(self);
     change->live = n;
     for (guint i = 0; restore && i < n; i++) {
         char *source = g_steal_pointer(&g_ptr_array_index(restore, i));

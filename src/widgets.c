@@ -80,12 +80,6 @@ static gboolean version(yyjson_val *v, guint expected)
     return unsigned_field(v, &n) && n == expected;
 }
 
-static gboolean matches(yyjson_val *state, const char *key, const char *expected)
-{
-    yyjson_val *v = yyjson_obj_get(state, key);
-    return !v || yyjson_equals_str(v, expected);
-}
-
 static gboolean bounded(yyjson_val *v, unsigned depth)
 {
     if (depth > 48)
@@ -463,11 +457,7 @@ static void display_output(GtkWidget *box, Model *m)
     for (guint i = 0; i < blocks->len; i++) {
         GtkWidget *next = old ? gtk_widget_get_next_sibling(old) : NULL;
         IocBlock *block = blocks->pdata[i];
-        gboolean same = old && block->revision && !block->truncated &&
-                        GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(old), "revision")) == block->revision;
-        GtkWidget *widget = same ? old : ioc_result_render(block, old);
-        if (block->truncated)
-            g_object_set_data(G_OBJECT(widget), "revision", NULL);
+        GtkWidget *widget = ioc_result_matches(old, block) ? old : ioc_result_render(block, old);
         if (widget != old) {
             gtk_box_insert_child_after(GTK_BOX(box), widget, old ? gtk_widget_get_prev_sibling(old) :
                                        gtk_widget_get_last_child(box));
@@ -495,7 +485,7 @@ static GtkWidget *build(Panel *panel, const char *id, guint depth)
     GtkWidget *widget;
     if (hbox || yyjson_equals_str(name, "VBoxModel")) {
         yyjson_val *children = yyjson_obj_get(state, "children");
-        if (!matches(state, "_view_name", hbox ? "HBoxView" : "VBoxView") || !yyjson_is_arr(children))
+        if (!ioc_optional_trait(state, "_view_name", hbox ? "HBoxView" : "VBoxView") || !yyjson_is_arr(children))
             return NULL;
         widget = gtk_box_new(hbox ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL, 8);
         g_object_set_data(G_OBJECT(widget), "widget-box", GINT_TO_POINTER(1));
@@ -787,11 +777,11 @@ static gboolean apply_state(IocWidgets *w, Model *m, yyjson_val *patch, const Cy
     const char *ver = output ? "1.0.0" : "2.0.0";
     if (!identifier(name) || !yyjson_equals_str(yyjson_obj_get(state, "_model_module"), module) ||
         !yyjson_equals_str(yyjson_obj_get(state, "_model_module_version"), ver) ||
-        !matches(state, "_view_module", module) || !matches(state, "_view_module_version", ver))
+        !ioc_optional_trait(state, "_view_module", module) || !ioc_optional_trait(state, "_view_module_version", ver))
         return FALSE;
     if (output) {
         yyjson_val *msg = yyjson_obj_get(patch, "msg_id");
-        if (!matches(state, "_view_name", "OutputView") || (msg && !yyjson_is_str(msg)))
+        if (!ioc_optional_trait(state, "_view_name", "OutputView") || (msg && !yyjson_is_str(msg)))
             return FALSE;
         gboolean start = same_parent(w, event) && yyjson_equals_str(msg, w->parent);
         GList *link = start ? capture(w, m->id) : NULL;

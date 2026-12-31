@@ -90,13 +90,13 @@ static const char *const commands[][N_FIELDS] = {
     { "close", "Close Window" },
 };
 
-/* A search match isn't consent to discard cells, results or kernel state,
+/* A match isn't consent to discard cells, drafts, results or kernel state,
  * or to execute code. Keep these rows available for direct activation. */
 static gboolean can_default(GtkListBoxRow *row)
 {
     const char *name = g_object_get_data(G_OBJECT(row), "command");
     static const char *const explicit[] = {
-        "cut-cells", "delete", "merge", "convert", "repeat-selected", "start", "interrupt", "shutdown", "close", NULL
+        "cut-cells", "delete", "merge", "convert", "repeat-selected", "start", "interrupt", "shutdown", "drafts", "close", NULL
     };
     return !g_str_has_prefix(name, "clear") && !g_str_has_prefix(name, "run") &&
            !g_str_has_prefix(name, "restart") && !g_strv_contains(explicit, name);

@@ -751,6 +751,7 @@ static void malformed(void)
     const char *bad[] = {
         "null", "[]", "{}", "{\"_model_name\":\"IntSliderModel\"}",
         "{" MODEL("SelectionRangeSlider") "}", "{" MODEL("Button") ",\"_model_module_version\":\"3.0.0\"}",
+        "{" MODEL("Button") ",\"_view_module\":null}", "{" MODEL("Button") ",\"_view_module_version\":2}",
         "{" MODEL("Checkbox") ",\"value\":1}", "{" MODEL("Button") ",\"description\":\"x\\u0000y\"}",
         "{" MODEL("Button") ",\"disabled\":null}", "{" MODEL("IntSlider") ",\"max\":9007199254740993}",
         "{" MODEL("IntSlider") ",\"min\":-9007199254740992}", "{" MODEL("IntSlider") ",\"value\":1.0}",

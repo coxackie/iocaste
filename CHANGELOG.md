@@ -2,12 +2,16 @@
 
 ## Unreleased
 
+- Speed up deleting, cutting and restoring many nonadjacent cells.
+- Refresh automatic output previews when an earlier result changes how much text fits. Keep explicitly selected formats on unchanged outputs.
+- Preserve unexpected output fields on Markdown and raw cells without treating them as code results during editing.
+
 - Add a range to a selection with **Ctrl+G → Alt+T**. **Ctrl+Enter** keeps the selection while running or previewing the active cell. **Ctrl+Shift+Enter** runs the selected code cells.
 - Find commands by phrases such as `add cell` and `change cell type`. See how many cells Duplicate and Delete affect before using them.
 - Search the outline by parent heading as well as title. Keep your place when folding unrelated sections.
 - Keep the cell selection and kernel readable in narrow windows by moving both menus to a second row when needed.
 
-- Require an explicit command choice before clearing results or executing code from Search Commands. Show which cells the clear actions affect.
+- Require an explicit command choice before clearing results, toggling recovery drafts or executing code from Search Commands. Show which cells the clear actions affect.
 - Preserve your place and selection when closing Find without navigating. Continue from the same match after using the output reader. Back and Reading Mode now account for scrolling and tall cells.
 
 - Keep [wide equations](docs/OUTPUTS.md#mathematics) readable when zooming. Scroll an equation sideways without moving the notebook.

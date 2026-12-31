@@ -107,7 +107,7 @@ gboolean ioc_cell_set_source(IocCell *cell, const char *text, gssize length, GEr
 gboolean ioc_cell_execution_count(const IocCell *cell, guint64 *count);
 guint ioc_cell_output_count(const IocCell *cell);
 /* Borrowed read-only array (possibly NULL), invalidated by execution edits
- * and saves. Render directly without copying large opaque MIME values. */
+ * and saves. Non-code cells' extra fields are opaque, not results. */
 yyjson_val *ioc_cell_outputs(const IocCell *cell);
 /* Borrowed read-only attachment map (possibly NULL), invalidated by saves. */
 yyjson_val *ioc_cell_attachments(const IocCell *cell);

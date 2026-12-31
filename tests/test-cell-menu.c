@@ -1,8 +1,10 @@
 /* Offline: build/broadway build/test-cell-menu */
 #include "cell-menu.h"
 #include "gui-wait.h"
+#include "recovery.h"
 #include "test-tools.h"
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 static GtkApplication *app;
@@ -687,6 +689,58 @@ static void command_choice(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static gboolean drafts_on(IocWindow *w)
+{
+    g_autoptr(GVariant) state = g_action_group_get_action_state(G_ACTION_GROUP(w), "drafts");
+    return g_variant_get_boolean(state);
+}
+
+static char *draft_record(const char *root)
+{
+    g_autoptr(GDir) dir = g_dir_open(root, 0, NULL);
+    g_assert_nonnull(dir);
+    const char *id = g_dir_read_name(dir);
+    return id ? g_build_filename(root, id, "record", NULL) : NULL;
+}
+
+static void command_drafts(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("iocaste-commands-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    g_assert_nonnull(store);
+    IocWindow *w = open_book();
+    ioc_recovery_start(app, store);
+    WAIT_UNTIL(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "drafts"));
+    g_assert_true(drafts_on(w));
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ioc_editor_input(w, 1)));
+    gtk_text_buffer_insert_at_cursor(buffer, "draft only", -1);
+    g_autofree char *record = NULL;
+    WAIT_UNTIL((record = draft_record(root)) != NULL);
+    WAIT_UNTIL(g_file_test(record, G_FILE_TEST_IS_REGULAR));
+
+    GtkWidget *entry = palette(w);
+    gtk_editable_set_text(GTK_EDITABLE(entry), "recovery");
+    GtkWidget *row = command_row(entry, "Toggle Recovery Drafts", "drafts");
+    g_assert_true(gtk_widget_is_sensitive(row));
+    g_signal_emit_by_name(entry, "activate");
+    g_assert_true(drafts_on(w));
+    g_assert_true(g_file_test(record, G_FILE_TEST_IS_REGULAR));
+    g_assert_true(gtk_widget_get_mapped(entry));
+    g_assert_false(gtk_list_box_row_is_selected(GTK_LIST_BOX_ROW(row)));
+
+    g_assert_true(gtk_widget_activate(row));
+    g_assert_false(drafts_on(w));
+    WAIT_UNTIL(ioc_recovery_can_reuse(w));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+    g_assert_true(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void command_refine(void)
 {
     IocWindow *w = open_book();
@@ -882,6 +936,7 @@ int main(int argc, char **argv)
     g_test_add_func("/commands/phrases", command_phrases);
     g_test_add_func("/commands/output", command_output);
     g_test_add_func("/commands/choice", command_choice);
+    g_test_add_func("/commands/drafts", command_drafts);
     if (g_getenv("IOC_CELL_POINTER"))
         g_test_add_func("/commands/keys", command_keys);
     g_test_add_func("/commands/activation", command_activation);

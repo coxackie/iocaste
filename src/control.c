@@ -84,12 +84,6 @@ static void control_free(gpointer data)
     g_free(c);
 }
 
-static gboolean matches(yyjson_val *state, const char *key, const char *expected)
-{
-    yyjson_val *v = yyjson_obj_get(state, key);
-    return !v || yyjson_equals_str(v, expected);
-}
-
 static const char *text(yyjson_val *value, const char *fallback)
 {
     if (!value)
@@ -245,8 +239,9 @@ static gboolean parse_state(yyjson_val *state, State *out)
         }
     }
     if (!out->model || !yyjson_equals_str(yyjson_obj_get(state, "_model_module"), MODULE) ||
-        !matches(state, "_model_module_version", "2.0.0") || !matches(state, "_view_module", MODULE) ||
-        !matches(state, "_view_module_version", "2.0.0") || !matches(state, "_view_name", out->model->view))
+        !ioc_optional_trait(state, "_model_module_version", "2.0.0") || !ioc_optional_trait(state, "_view_module", MODULE) ||
+        !ioc_optional_trait(state, "_view_module_version", "2.0.0") ||
+        !ioc_optional_trait(state, "_view_name", out->model->view))
         return FALSE;
     out->description = text(yyjson_obj_get(state, "description"), "");
     yyjson_val *tip = yyjson_obj_get(state, "tooltip");

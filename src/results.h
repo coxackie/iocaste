@@ -12,6 +12,8 @@ void ioc_results_patch(GObject *card, IocCell *cell, const GArray *ordinals);
 gboolean ioc_results_choice(GtkWidget *card, guint ordinal, const char **mime);
 gboolean ioc_results_present(GtkWidget *card, IocCell *cell, guint ordinal, const char *mime, const char *text);
 
+/* Compare live revisions only within the same request or Output model. */
+gboolean ioc_result_matches(GtkWidget *slot, const IocBlock *block);
 /* Pass old only for a replacement in the same result slot. It remains
  * interactive through decoding; a live 3D swap inherits its view at ready. */
 GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old);

@@ -47,9 +47,10 @@ static GtkSelectionModel *rows(View *v)
 
 static char *preview(const char *text, guint limit)
 {
-    if (g_utf8_strlen(text, -1) <= limit)
-        return g_strdup(text);
-    return g_strdup_printf("%.*s…", (int)(g_utf8_offset_to_pointer(text, limit) - text), text);
+    const char *end = text;
+    for (guint i = 0; i < limit && *end; i++)
+        end = g_utf8_next_char(end);
+    return *end ? g_strdup_printf("%.*s…", (int)(end - text), text) : g_memdup2(text, end - text + 1);
 }
 
 static const char *display(const IocTable *table, const IocTableCell *cell)

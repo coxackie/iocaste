@@ -102,8 +102,9 @@ void ioc_editor_context(IocWindow *self, guint index);
 void ioc_editor_ensure(IocWindow *self, guint index);
 void ioc_editor_show_source(IocWindow *self, guint index);
 void ioc_editor_show_outputs(IocWindow *self, guint index);
-/* Mirror a successful model edit before updating the selection. */
+/* Mirror each changed run, then renumber once if the total changed. */
 void ioc_editor_splice(IocWindow *self, guint first, guint remove, guint insert, gboolean edit);
+void ioc_editor_renumber(IocWindow *self);
 void ioc_editor_reorder(IocWindow *self, guint from, guint to);
 void ioc_editor_update_prompt(GtkWidget *card, IocCell *cell);
 void ioc_editor_focus(IocWindow *self, guint index);

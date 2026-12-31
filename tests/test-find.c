@@ -555,13 +555,17 @@ static void disjoint_find(void)
 static void disjoint_replace_all(void)
 {
     Search s = disjoint_search();
+    action(&s, "win.find-previous");
+    selection(&s, 5, 0, 3);
+    action(&s, "win.duplicate");  /* Appending another hit neither invalidates nor widens the frozen set. */
+    g_assert_cmpuint(s.window->rows->len, ==, 7);
     ioc_editor_focus(s.window, 2);  /* Focus a gap without changing the frozen set. */
     toggle(&s, "Outputs");
     wait_count(&s, "6 matches");
     g_signal_emit_by_name(s.all, "clicked");
     wait_count(&s, "3 matches");
     g_assert_false(gtk_widget_is_sensitive(s.all));
-    for (guint i = 0; i < 6; i++) {
+    for (guint i = 0; i < 7; i++) {
         IocCell *cell = ioc_notebook_cell(s.window->book, i);
         g_assert_cmpstr(ioc_cell_source(cell)->str, ==, i % 2 ? "done" : "hit");
         g_autofree char *outputs = ioc_cell_outputs_json(cell);

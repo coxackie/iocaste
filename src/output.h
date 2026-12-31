@@ -71,6 +71,8 @@ GPtrArray *ioc_output_report_blocks(yyjson_val *outputs);
 char *ioc_output_plain_text(yyjson_val *value);
 /* Exact, bounded text/plain sibling for clipboard use, or NULL. */
 char *ioc_output_copy_plain(yyjson_val *data);
+/* Plain text, not markup: the caller escapes it for the destination. */
+char *ioc_output_notice(yyjson_val *data, const char *reason);
 
 /* Owned, terminal-filtered text or indented JSON for one original output.
  * Pass NULL for streams/errors. Never returns a truncated representation. */

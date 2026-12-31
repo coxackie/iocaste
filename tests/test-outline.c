@@ -377,6 +377,23 @@ static void navigator(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+static void replaced_heading(void)
+{
+    IocNotebook *book = nested();
+    IocWindow *window = open_book(book);
+    section(window, 3, 2, 6);
+    /* Replace an unbuilt heading between queries. Its address may be reused. */
+    g_assert_cmpuint(window->rows->len, ==, 1);
+    guint64 revision = ioc_cell_revision(ioc_notebook_cell(book, 2));
+    g_assert_true(ioc_notebook_remove(book, 2));
+    IocCell *blank = ioc_notebook_insert(book, 2, "markdown");
+    g_assert_nonnull(blank);
+    g_assert_cmpuint(ioc_cell_revision(blank), ==, revision);
+    section(window, 3, 0, 8);
+    WAIT_UNTIL(!window->build_source);
+    gtk_window_destroy(GTK_WINDOW(window));
+}
+
 static void revisions(void)
 {
     IocWindow *window = open_book(nested());
@@ -846,6 +863,7 @@ int main(int argc, char **argv)
     g_test_add_func("/outline/keyboard", keyboard);
     g_test_add_func("/outline/stale-target", stale_target);
     g_test_add_func("/outline/revisions", revisions);
+    g_test_add_func("/outline/replaced-heading", replaced_heading);
     g_test_add_func("/outline/removal", removal);
     g_test_add_func("/outline/stale", stale);
     int result = g_test_run();

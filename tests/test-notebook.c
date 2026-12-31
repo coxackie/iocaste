@@ -952,8 +952,12 @@ static void revisions(void)
     g_assert_true(ioc_notebook_set_kernel(book, NULL, NULL, NULL, NULL));
     g_assert_false(ioc_notebook_set_kernel(book, "!", "R", "R", NULL));
     g_assert_cmpuint(ioc_notebook_revision(book), ==, rev);
+    g_assert_false(ioc_notebook_is_dirty(book));
+    g_autoptr(IocNotebook) pristine = ioc_notebook_snapshot(book);
 
     g_assert_true(ioc_cell_set_source(cell, "a\0b", 3, NULL));
+    g_assert_true(ioc_notebook_is_dirty(book));
+    g_assert_false(ioc_notebook_is_dirty(pristine));
     g_assert_true(ioc_cell_set_source(cell, "a\0b", 3, NULL));
     g_assert_cmpuint(ioc_notebook_revision(book), ==, rev + 1);
     g_assert_true(ioc_cell_set_source(cell, "a\0c", 3, NULL));

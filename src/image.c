@@ -69,12 +69,6 @@ static gint retained, non_evictable, waiting_for_pixels;
 
 static void restore_nearby(void);
 
-static GString *payload(yyjson_val *value, gsize limit)
-{
-    g_autoptr(GString) text = join_payload(value, limit, limit);
-    return text && text->len ? g_steal_pointer(&text) : NULL;
-}
-
 static guint hint(yyjson_val *size, const char *key)
 {
     guint64 n;
@@ -192,7 +186,7 @@ GBytes *ioc_image_bytes(yyjson_val *data, const char *type)
     for (guint i = PNG; i <= JPEG; i++) {
         if (g_strcmp0(type, mime[i]))
             continue;
-        g_autoptr(GString) text = payload(yyjson_obj_get(data, type), MAX_ENCODED);
+        g_autoptr(GString) text = join_payload(yyjson_obj_get(data, type), MAX_ENCODED, MAX_ENCODED);
         Source source = { .format = i };
         if (!text || !validate(&source, text))
             return NULL;
@@ -905,39 +899,38 @@ void ioc_inline_math(GtkOverlay *overlay, guint start, guint len)
 static GtkWidget *image_new(const IocBlock *block, const char *fallback, const char *plain,
                             gboolean notice, IocImageMode mode, const char *only)
 {
-    yyjson_val *data = block->data, *metadata = block->metadata;
     GArray *spans = block->spans;
-    g_autofree Job *job = g_new0(Job, 1);
-    job->notice = notice;
-    if (mode == IOC_IMAGE_RESULT && !block->revision)
-        job->kind = SAVED_RESULT;
-    job->cost = sizeof *job + strlen(fallback) + 1;
-    if (spans)
-        job->cost += sizeof(GArray) + spans->len * sizeof(IocSpan);
-    gboolean found = FALSE;
+    g_autofree Job *job = NULL;
     for (guint i = 0; i < G_N_ELEMENTS(mime); i++) {
         if (i == TEX && mode == IOC_IMAGE_ATTACHMENT)
             break;
         if (only && (i < PNG || i > JPEG || !g_str_equal(only, mime[i])))
             continue;
-        yyjson_val *value = yyjson_obj_get(data, mime[i]);
+        yyjson_val *value = yyjson_obj_get(block->data, mime[i]);
         if (!value)
             continue;
-        found = TRUE;
+        if (!job) {
+            job = g_new0(Job, 1);
+            job->notice = notice;
+            job->kind = mode == IOC_IMAGE_RESULT && !block->revision ? SAVED_RESULT : DECODE;
+            job->cost = sizeof *job + strlen(fallback) + 1;
+            if (spans)
+                job->cost += sizeof(GArray) + spans->len * sizeof(IocSpan);
+        }
         if (pending.length >= MAX_PENDING || job->cost + sizeof(GString) >= MAX_BUFFERED - buffered)
-            continue;
+            break;
         gsize room = MAX_BUFFERED - buffered - job->cost - sizeof(GString);
-        g_autoptr(GString) text = payload(value, MIN(room, i == TEX ? IOC_TEX_LIMIT : MAX_ENCODED));
-        if (!text || text->allocated_len > room)
+        gsize limit = MIN(room, i == TEX ? IOC_TEX_LIMIT : MAX_ENCODED);
+        g_autoptr(GString) text = join_payload(value, limit, limit);
+        if (!text || !text->len || text->allocated_len > room)
             continue;
         job->cost += sizeof(GString) + text->allocated_len;
-        yyjson_val *size = yyjson_obj_get(metadata, mime[i]);
+        yyjson_val *size = yyjson_obj_get(block->metadata, mime[i]);
         job->sources[job->count++] = (Source){
             .format = i, .encoded = g_steal_pointer(&text), .width = hint(size, "width"), .height = hint(size, "height")
         };
-
     }
-    if (!found)
+    if (!job)
         return NULL;
 
     GtkWidget *slot = display_slot();
