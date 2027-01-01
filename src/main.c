@@ -3,6 +3,7 @@
 #ifdef IOC_DESKTOP
 #include "window.h"
 #include "recovery.h"
+#include "slide-settings.h"
 
 static void activate(GtkApplication *app)
 {
@@ -28,7 +29,9 @@ static int desktop(int argc, char **argv)
     g_signal_connect(app, "startup", G_CALLBACK(ioc_recovery_start), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
     g_signal_connect(app, "open", G_CALLBACK(open_files), NULL);
-    return g_application_run(G_APPLICATION(app), argc, argv);
+    int status = g_application_run(G_APPLICATION(app), argc, argv);
+    ioc_slide_settings_save();
+    return status;
 }
 #endif
 

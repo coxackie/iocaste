@@ -11,6 +11,7 @@
 #include "navigation.h"
 #include "presentation.h"
 #include "report-ui.h"
+#include "slide-settings.h"
 
 #include <string.h>
 
@@ -24,7 +25,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.go-cell", "<Control>g", "Go to Cell by Number", "Alt+A adds a cell, Alt+R removes it, Alt+T adds a range." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
-    { "win.present", "F5", "Present from Start", "Use headings as slide breaks. Escape ends the presentation." },
+    { "win.present", "F5", "Present from Start", "Use slide markers or, if none, Markdown headings. Escape ends the presentation." },
     { "win.present-here", "<Shift>F5", "Present from Current Cell", NULL },
     { "win.zoom-in", "<Control>plus", "Zoom In", "Or Ctrl+=. Ctrl+scroll in either side margin zooms the notebook." },
     { "win.zoom-out", "<Control>minus", "Zoom Out", NULL },
@@ -46,7 +47,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.move-up", "<Control><Alt>Up", "Move Cells Up", NULL },
     { "win.move-down", "<Control><Alt>Down", "Move Cells Down", NULL },
     { .title = "Editing Cells" },
-    { "win.cell-actions", "<Control>F10", "Cell Actions (Context Menu)", "Or right-click a cell prompt. Shift+F10 opens the editor menu in source text." },
+    { "win.cell-actions", "<Control>F10", "Cell Actions (Context Menu)", "Or right-click either margin beside a cell. Shift+F10 opens the editor menu in source text." },
     { "win.insert::code", "<Control><Alt>c", "Insert Code Cell Below", NULL },
     { "win.insert::markdown", "<Control><Alt>m", "Insert Markdown Cell Below", NULL },
     { "win.insert::raw", "<Control><Alt>r", "Insert Raw Cell Below", NULL },
@@ -129,6 +130,12 @@ void ioc_window_setup(GtkApplication *app)
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
     gtk_css_provider_load_from_string(css,
         ".notebook-cell { border-radius: 8px; }"
+        "button.slide-marker { min-width: 26px; min-height: 26px; padding: 0; margin-top: 4px; }"
+        ".slide-marker.slide ~ .notebook-cell { border-top: 3px solid var(--accent-color); }"
+        ".slide-marker.subslide ~ .notebook-cell { border-top: 2px solid alpha(var(--accent-color), 0.65); }"
+        ".slide-marker.fragment ~ .notebook-cell { border-top: 1px dashed var(--accent-color); }"
+        ".slide-marker.notes ~ .notebook-cell { background-color: alpha(var(--accent-bg-color), 0.07); }"
+        ".slide-marker.skip ~ .notebook-cell { background-color: alpha(currentColor, 0.05); }"
         ".notebook-cell.selected:dir(ltr) { box-shadow: -4px 0 var(--accent-color); }"
         ".notebook-cell.selected:dir(rtl) { box-shadow: 4px 0 var(--accent-color); }"
         ".notebook-cell.selected:not(.active-cell) { background: color-mix(in srgb, var(--accent-bg-color) 10%, var(--card-bg-color)); }"
@@ -246,6 +253,8 @@ void ioc_window_update(IocWindow *self)
     ioc_window_enable(self, "reading", ready);
     ioc_window_enable(self, "present", ready && self->rows->len);
     ioc_window_enable(self, "present-here", ready && card);
+    ioc_window_enable(self, "present-headings", ready && self->rows->len);
+    ioc_window_enable(self, "slide-markers", ready && !self->reading);
     ioc_window_enable(self, "shortcuts", ready);
     ioc_window_enable(self, "about", ready);
     ioc_window_enable(self, "toggle-source", ready && self->reading && self->rows->len);
@@ -675,7 +684,9 @@ static GtkWidget *header(IocWindow *self)
     g_autoptr(GMenu) slides = g_menu_new();
     g_menu_append(slides, "From _Start", "win.present");
     g_menu_append(slides, "From _Current Cell", "win.present-here");
-    g_menu_append_submenu(search, "_Present by Headings", G_MENU_MODEL(slides));
+    g_menu_append(slides, "Present by _Headings", "win.present-headings");
+    g_menu_append(slides, "Show Presentation _Markers", "win.slide-markers");
+    g_menu_append_submenu(search, "_Presentation", G_MENU_MODEL(slides));
 
     g_menu_append_section(menu, NULL, G_MENU_MODEL(search));
     ioc_assist_setup(self, menu);
@@ -997,7 +1008,25 @@ static void present(GSimpleAction *action, GVariant *parameter, gpointer data)
     (void)parameter;
     IocWindow *self = data;
     ioc_editor_flush(self);
-    ioc_slides_present(self, g_str_equal(g_action_get_name(G_ACTION(action)), "present-here") ? self->selected : 0);
+    const char *name = g_action_get_name(G_ACTION(action));
+    ioc_slides_present(self, g_str_equal(name, "present-here") ? self->selected : 0,
+                       g_str_equal(name, "present-headings"));
+}
+
+static void markers_changed(GSimpleAction *action, GVariant *state, gpointer data)
+{
+    (void)action;
+    gboolean show = g_variant_get_boolean(state);
+    ioc_slide_settings()->markers = show;
+    GtkApplication *app = gtk_window_get_application(GTK_WINDOW(data));
+    for (GList *l = gtk_application_get_windows(app); l; l = l->next) {
+        if (!IOC_IS_WINDOW(l->data))
+            continue;
+        IocWindow *window = l->data;
+        GAction *markers = g_action_map_lookup_action(G_ACTION_MAP(window), "slide-markers");
+        g_simple_action_set_state(G_SIMPLE_ACTION(markers), state);
+        ioc_editor_slide_markers(window, show);
+    }
 }
 
 static void reading_changed(GSimpleAction *action, GVariant *state, gpointer data)
@@ -1141,6 +1170,8 @@ static void ioc_window_init(IocWindow *self)
         { .name = "about", .activate = about },
         { .name = "reading", .state = "false", .change_state = reading_changed },
         { .name = "present", .activate = present }, { .name = "present-here", .activate = present },
+        { .name = "present-headings", .activate = present },
+        { .name = "slide-markers", .state = "false", .change_state = markers_changed },
         { .name = "toggle-source", .activate = toggle_source },
         { .name = "toggle-outputs", .activate = toggle_outputs },
         { .name = "go-cell", .activate = go_cell },
@@ -1159,6 +1190,11 @@ static void ioc_window_init(IocWindow *self)
     self->rows = g_ptr_array_new();
     self->selection = gtk_bitset_new_empty();
     g_action_map_add_action_entries(G_ACTION_MAP(self), actions, G_N_ELEMENTS(actions), self);
+    self->slide_markers = ioc_slide_settings()->markers;
+    if (self->slide_markers) {
+        GAction *markers = g_action_map_lookup_action(G_ACTION_MAP(self), "slide-markers");
+        g_simple_action_set_state(G_SIMPLE_ACTION(markers), g_variant_new_boolean(TRUE));
+    }
     ioc_structure_setup(self);
     ioc_interaction_setup(self);
     ioc_presentation_setup(self);

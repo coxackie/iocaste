@@ -2,7 +2,7 @@
 
 [Iocaste](../README.md) · [Installation](INSTALL.md) · [Markdown, math and results](OUTPUTS.md) · [Development](DEVELOPMENT.md)
 
-- **Read and edit:** [Shortcuts](#keyboard-shortcuts) · [Reading Mode](#reading-without-editing) · [Present](#present-by-headings) · [Find and navigate](#finding-and-navigating) · [Edit cells](#editing-cells) · [Save and recover](#saving-and-recovery)
+- **Read and edit:** [Shortcuts](#keyboard-shortcuts) · [Reading Mode](#reading-without-editing) · [Present](#presenting-a-notebook) · [Find and navigate](#finding-and-navigating) · [Edit cells](#editing-cells) · [Save and recover](#saving-and-recovery)
 - **Run code:** [Choose a kernel](#running-code) · [Code assistance](#code-assistance) · [Live controls](OUTPUTS.md#live-controls) · [Export a report](OUTPUTS.md#export-a-report)
 
 ## Quick start
@@ -20,6 +20,7 @@ These examples use the uninstalled desktop and notebooks in the source tree:
 ```sh
 build/iocaste                              # untitled notebook
 build/iocaste docs/report.ipynb           # F10 → Export Report… for a plot, equations and a table
+build/iocaste docs/slides.ipynb           # F5 for a five-slide sonar lesson
 build/iocaste tests/fixtures/wave-6.ipynb # navigation, outputs, reports and optional Python exercises
 build/iocaste tests/fixtures/markdown.ipynb  # native preview with an embedded SVG
 build/iocaste tests/fixtures/math.ipynb    # inline, display and saved math
@@ -55,7 +56,7 @@ Use **Save As** to experiment without modifying a fixture. Open accepts multiple
 | Go to cell number / Back | Ctrl+G / Alt+Left |
 | Add or remove a cell by number | Ctrl+G → enter number → Alt+A (add) or Alt+R (remove) |
 | Add a range to the selection | Ctrl+G → enter the other end → Alt+T, or Ctrl+Shift+click |
-| Open the cell context menu | Ctrl+F10 or right-click a cell prompt |
+| Open the cell context menu | Ctrl+F10 or right-click either margin beside a cell |
 | Insert code / Markdown / raw below selection | Ctrl+Alt+C / M / R |
 | Focus previous / next visible cell | Alt+Up / Down |
 | Extend or shrink a single range | Alt+Shift+Up / Down, or Shift+click another cell’s editor, prompt or Markdown preview |
@@ -86,15 +87,43 @@ Reading Mode belongs to one window. It does not start a kernel, change notebook 
 
 **Keyboard:** Alt+Up/Down moves by visible cell. From an editor, Ctrl+Tab moves on without indenting. F6 moves between the notebook and toolbar. After dismissing a header or toolbar popover, press Escape or F6 to return to the selected cell. Use Tab to reach selectable output, playback and plot controls, and Shift+F10 or Menu for available context menus.
 
-## Present by headings
+## Presenting a notebook
 
-Try **F5** on [Free fall, frame by frame](report.ipynb). The title and two sections become three fullscreen slides. **Shift+F5** starts on the slide containing the active cell. Both are in **F10 → Present by Headings**. Press **Escape** to return to the notebook.
+Open [How tall is the wreck?](slides.ipynb) and press **F5**. Advance through five fullscreen slides, revealing the equations one step at a time. **Shift+F5** starts at the active cell’s step. For notes or skipped cells, that’s the preceding step, or the first if none precedes it. **Escape** returns to the notebook.
 
-- **Space**, **Page Down** or **Right** goes forward. **Shift+Space**, **Page Up** or **Left** goes back. **Up** and **Down** scroll within a tall slide and stop at its edges. **Home** and **End** jump to the first and last slides. Use the arrows at the bottom when a focused control needs the keyboard. **B** or **W** blanks the screen to black or white; press the key again or click to resume.
-- **Auto** sets one zoom level for the whole presentation based on the window width. Short slides stay centered; long ones scroll. Use **−** and **+** or **Ctrl+−** and **Ctrl++** to adjust all slides (50–400%). Click the percentage or press **Ctrl+0** to return to Auto. Presenting never changes the notebook zoom.
-- **H1–2** starts a slide at each level 1 or 2 Markdown heading. Choose **H1** for fewer breaks or include deeper headings for more. The first visible content starts a slide even without a heading. Each cell stays together. The current slide stays on screen while the next one prepares its images and equations.
-- Presenting takes a read-only snapshot, including unsaved edits and committed results. It does not run code, write slide markers, reconnect widgets or follow later updates. It shows Markdown, raw text and results instead of the code that produced them. Code without results can appear as source. Images, math and small Data Resource or CSV tables can appear directly. Other results use saved alternatives or a notice, not live controls or an interactive 3D view.
-- **Review your deck before projecting.** Editor folds and temporary visibility choices are not slide exclusions. The viewer respects saved hidden sources and outputs and omits cells marked `notes` or `skip` in `metadata.slideshow.slide_type`. Skipping a heading does not skip its section. Explicit slide breaks, fragments or unrecognized markers stop presentation rather than silently changing the order. Structural edits such as splitting notes can leave unmarked text. Notes are ordinary file contents, not confidential, and these exclusions do not apply to ordinary report export.
+| Action | Keys |
+|---|---|
+| Advance / go back one step | Right / Left, Page Down / Page Up, Space / Shift+Space |
+| Next / previous main slide | Ctrl+Right / Ctrl+Left |
+| Down / up the current stack of subslides | Ctrl+Down / Ctrl+Up |
+| Scroll within a tall slide | Down / Up or the wheel |
+| First / last step | Home / End |
+| Blank to black / white | B / W; press again or click to resume |
+
+Slides reserve space for later reveals. A new step scrolls into view if needed; going back restores your earlier position. The arrows at the bottom work even when another control has keyboard focus. **Auto** uses one zoom for the whole presentation based on window width. Use **Ctrl++** and **Ctrl+−** to adjust it (50–400%) or **Ctrl+0** to return to Auto. Notebook zoom is independent.
+
+**With markers**, F5 uses the notebook’s slides, subslides and fragments and shows code with its results. **Without those markers**, it groups cells by Markdown headings and shows results without code. Try [Free fall, frame by frame](report.ipynb): the default **H1–2** starts a slide at each level 1 or 2 heading. Choose **H1** for fewer breaks. **F10 → Presentation → Present by Headings** also works on a marked notebook, without changing its markers.
+
+**Show Code** applies only to this presentation. If a notebook contains only code with no results, mark its first cell **Slide** to present the source. Iocaste remembers slide zoom, heading depth and marker visibility locally, not the current step.
+
+### Marking cells
+
+Right-click either margin beside a single editable cell and choose **Slide Role**, or press **Ctrl+F10** on the active cell. For frequent changes, turn on **F10 → Presentation → Show Presentation Markers**. Click or right-click a marker to open its role menu directly.
+
+| Role | What the audience sees |
+|---|---|
+| Continue | More content in the current step. |
+| Slide | A new main slide. |
+| Subslide | A new slide below the current one. |
+| Fragment | A new step revealing this cell and following continuations together. |
+| Speaker notes | Nothing. Notes belong to the preceding step, or the first step for leading notes. |
+| Skip | Nothing. Skipping a heading excludes only that cell. |
+
+A leading fragment is visible immediately. To start blank, mark an empty cell **Slide** before it. Explicit empty steps are kept, but a presentation must have something to show. Save roles in the notebook with **Ctrl+S**. They use Jupyter’s `metadata.slideshow.slide_type`. **Undo Cell Operation** reverses role changes. Splitting keeps the boundary on the first half and exclusions on both. Copying a whole cell copies its role. Merging cannot discard another boundary or combine different exclusions or visibility flags.
+
+**Review before projecting.** Presenting takes a read-only snapshot of unsaved edits and committed results. It never starts a kernel, reconnects widgets or follows later updates. Images, math and small Data Resource or CSV tables can appear directly; other results use saved alternatives or a notice. Untyped and `text/plain` raw cells appear literally; target-specific raw content is omitted. Use embedded images rather than HTML references to external files.
+
+Saved hidden sources and outputs stay hidden in either mode; temporary editor folds don’t count. Malformed markers or ambiguous visibility stop playback and identify the cell. **These are not privacy controls.** Notes and excluded material remain in the file and can appear in other viewers or ordinary report exports.
 
 ## Finding and navigating
 
@@ -114,7 +143,7 @@ Output matches are read-only. Find searches committed previews (up to 32 KiB of 
 
 ## Editing cells
 
-**Cell actions.** Right-click a prompt (`[ ]`, `[5]`, `↳` or **Raw**), a free cell margin or blank space in a Markdown preview. **Ctrl+F10** opens the same menu for the active cell. In source text, right-click or **Shift+F10** keeps the editor menu with a **Cell Actions** submenu. Results and live controls keep their own menus. The toolbar’s **Cell … of …** menu also has navigation and cell undo/redo. When space is tight, this menu and the kernel selector move together to a second row.
+**Cell actions.** Right-click either margin beside a cell, its number or prompt, or unselected text in a Markdown preview. **Ctrl+F10** opens the same menu for the active cell. Source editors, selected text, links, equations, tables, results and live controls keep their own menus. In source text, **Shift+F10** opens the editor menu. The toolbar’s **Cell … of …** menu also has navigation and cell undo/redo. When space is tight, this menu and the kernel selector move together to a second row.
 
 **Hover** over a cell to see **+ Code**, **+ Markdown**, Duplicate, Move Up/Down, **⋮** and a trash icon below it. Hovering alone never changes the selection. Using the bar or opening the cell menu on a selected cell keeps the group; on an unselected cell it targets that cell alone. For a group, the Duplicate and Delete tooltips and context menu show how many cells they affect. Delete asks for confirmation and is disabled if any target is running, queued or protected from deletion.
 
@@ -129,7 +158,7 @@ As you type, the notebook scrolls as needed to keep the caret visible, even when
 - **Copy Cells** puts plain source on the system clipboard. While Iocaste owns that clipboard, **Paste Cells Below** works across its windows with metadata, attachments and committed results. Paste and Duplicate assign fresh IDs where used. Cut is immediate; Delete asks first. No clipboard operation runs code.
 - **Split at Cursor** works in a visible editor. **Merge Selected Cells** joins like types with a newline. Conversion, splitting and merging ask before dropping code results or counts. Operations that cannot preserve attachments, extra fields or later cells’ metadata are refused.
 - **Changing cell type** leaves cells already of that type alone. They keep their caret, text history and later edits even when you undo or redo the conversion.
-- **Undo Cell Operation** is separate from text undo. It covers insertion, movement, cut, deletion, paste, duplication, split, merge and conversion, not execution or clearing outputs. Unaffected editors retain their text history. Restored cells get new editors, not live display associations. Redoing a Markdown insertion puts the cell back in edit mode. Removing newer edits or results by undo/redo asks first. A new cell operation clears redo. History survives Save As, not closing or replacing the document. It keeps up to 64 operations with a 64 MiB estimated retention budget; the nearest inverse is kept even if larger.
+- **Undo Cell Operation** is separate from text undo. It covers insertion, movement, cut, deletion, paste, duplication, split, merge, conversion and presentation roles, not execution or clearing outputs. Unaffected editors retain their text history. Restored cells get new editors, not live display associations. Redoing a Markdown insertion puts the cell back in edit mode. Removing newer edits or results by undo/redo asks first. A new cell operation clears redo. History survives Save As, not closing or replacing the document. It keeps up to 64 operations with a 64 MiB estimated retention budget; the nearest inverse is kept even if larger.
 - **Metadata:** `editable: false` blocks source edits and transforms; `deletable: false` blocks deletion, cut and merging the cell away. Neither forbids execution. `jupyter.source_hidden` and `jupyter.outputs_hidden` initially hide source and results; use **Show Source**, **Show Outputs**, Markdown **Edit**, or Find to reveal them without changing metadata. These are presentation hints, not security controls. Unknown types and sources that cannot safely be shown as GTK text (including embedded NULs) stay read-only.
 
 ## Running code

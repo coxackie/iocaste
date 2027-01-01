@@ -526,7 +526,9 @@ static void clipboard(void)
     g_assert_true(ioc_cell_set_source(code, "λ\0b", 4, NULL));
     IocCell *extra = ioc_notebook_insert(src, 3, "markdown");
     g_assert_true(ioc_cell_set_source(extra, "# inserted", -1, NULL));
+    g_assert_true(ioc_cell_set_slide_type(extra, "fragment", NULL, NULL));
     g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(src);
+    g_assert_true(ioc_cell_set_slide_type(extra, "notes", NULL, NULL));
     g_autofree char *json = ioc_notebook_copy_cells(snapshot, 0, 4, NULL);
     g_assert_nonnull(strstr(json, "\"source\":{\"nodes\":[1,2]},\"custom_cell\":true"));
     g_assert_nonnull(strstr(json, result));
@@ -566,6 +568,8 @@ static void clipboard(void)
     g_autofree char *saved = ioc_notebook_serialize(book, NULL);
     g_autoptr(IocNotebook) check = parse(saved);
     g_assert_cmpuint(ioc_notebook_count(check), ==, 9);
+    g_assert_cmpstr(ioc_cell_slide_type(ioc_notebook_cell(check, 3)), ==, "fragment");
+    g_assert_cmpstr(ioc_cell_slide_type(ioc_notebook_cell(check, 8)), ==, "fragment");
     g_assert_null(ioc_notebook_kernel(check));
     g_assert_cmpstr(ioc_cell_id(ioc_notebook_cell(check, 0)), ==, ioc_cell_id(code));
     g_assert_cmpstr(ioc_cell_id(ioc_notebook_cell(check, 5)), !=, ioc_cell_id(code));
@@ -683,6 +687,164 @@ static void split_merge(void)
     g_assert_cmpstr(restored, ==, before);
 }
 
+#define ROLE(type) "\"slideshow\":{\"slide_type\":\"" type "\"}"
+#define HIDDEN "\"jupyter\":{\"source_hidden\":true,\"outputs_hidden\":true}"
+#define LATEX "\"raw_mimetype\":\"text/latex\""
+
+static void slide_markers(void)
+{
+    const struct { const char *meta, *role; } cases[] = {
+        { "", "-" }, { "\"slideshow\":{\"owner\":42}", "-" }, { ROLE(""), "-" }, { ROLE("-"), "-" },
+        { ROLE("slide"), "slide" }, { ROLE("subslide"), "subslide" }, { ROLE("fragment"), "fragment" },
+        { ROLE("n\\u006ftes"), "notes" }, { ROLE("skip"), "skip" },
+        { ROLE("Notes"), NULL }, { ROLE(" skip "), NULL }, { ROLE("future"), NULL },
+        { ROLE("notes\\u0000"), NULL }, { "\"slideshow\":[]", NULL }, { "\"slideshow\":false", NULL },
+        { "\"slideshow\":{\"slide_type\":null}", NULL }, { "\"slideshow\":{\"slide_type\":[\"skip\"]}", NULL },
+        { "\"slideshow\":{\"slide_type\":\"\",\"slide_\\u0074ype\":\"notes\"}", NULL },
+        { "\"slides\\u0068ow\":{}," ROLE("skip"), NULL },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree char *json = g_strdup_printf(V4("{\"cell_type\":\"markdown\",\"metadata\":{%s},\"source\":[]}"), cases[i].meta);
+        g_autoptr(IocNotebook) book = parse(json);
+        IocCell *cell = ioc_notebook_cell(book, 0);
+        g_assert_cmpstr(ioc_cell_slide_type(cell), ==, cases[i].role);
+        g_assert_false(ioc_cell_raw_plain(cell));
+        g_autoptr(IocSlideEdit) edit = NULL;
+        g_autoptr(GError) error = NULL;
+        if (cases[i].role) {
+            g_assert_true(ioc_cell_set_slide_type(cell, cases[i].role, &edit, &error));
+            if (g_str_equal(cases[i].role, "-"))
+                g_assert_true(ioc_cell_set_slide_type(cell, "", &edit, &error));
+            g_assert_no_error(error);
+        } else {
+            g_assert_false(ioc_cell_set_slide_type(cell, "slide", &edit, &error));
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+            g_clear_error(&error);
+            g_assert_null(ioc_cells_transform(book, 0, 1, "split", 0, &error));
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+        }
+        g_assert_null(edit);
+        g_assert_cmpuint(ioc_notebook_revision(book), ==, 0);
+        g_autofree char *after = ioc_notebook_serialize(book, NULL);
+        g_assert_cmpstr(after, ==, json);
+    }
+}
+
+static void raw_targets(void)
+{
+    const struct { const char *meta; gboolean plain, splittable; } cases[] = {
+        { "", TRUE, TRUE }, { "\"raw_mimetype\":\"\"", TRUE, TRUE },
+        { "\"raw_mimetype\":\"text/plain\"", TRUE, TRUE }, { LATEX, FALSE, TRUE },
+        { "\"raw_mimetype\":\"text/html\"", FALSE, TRUE },
+        { "\"raw_mimetype\":\"text/plain\\u0000\"", FALSE, FALSE },
+        { "\"raw_mimetype\":null", FALSE, FALSE },
+        { "\"raw_mime\\u0074ype\":\"\"," LATEX, FALSE, FALSE },
+        { "\"jupyter\":{\"source_hidden\":false,\"source_hidden\":true}", TRUE, FALSE },
+        { "\"jupyter\":{\"outputs_hidden\":1}", TRUE, FALSE },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree char *json = g_strdup_printf(V4("{\"cell_type\":\"raw\",\"metadata\":{%s},\"source\":\"ab\"}"), cases[i].meta);
+        g_autoptr(IocNotebook) book = parse(json);
+        g_assert_cmpint(ioc_cell_raw_plain(ioc_notebook_cell(book, 0)), ==, cases[i].plain);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(IocCells) split = ioc_cells_transform(book, 0, 1, "split", 1, &error);
+        if (!cases[i].splittable) {
+            g_assert_null(split);
+            g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+            g_assert_false(ioc_notebook_is_dirty(book));
+            continue;
+        }
+        g_assert_no_error(error);
+        g_assert_cmpuint(ioc_cells_count(split), ==, 2);
+        g_assert_true(ioc_notebook_exchange(book, 0, 1, &split, NULL));
+        g_assert_cmpint(ioc_cell_raw_plain(ioc_notebook_cell(book, 1)), ==, cases[i].plain);
+    }
+}
+
+static void slide_split(void)
+{
+    const char *roles[] = { "notes", "skip", "slide", "subslide", "fragment", "-", "" };
+    for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
+        g_autofree char *before = g_strdup_printf(V4("{\"cell_type\":\"raw\",\"id\":\"keep\",\"source\":\"ab\","
+            "\"metadata\":{" LATEX "," HIDDEN ",\"slideshow\":{\"owner\":1.200e400,\"slide_type\":\"%s\"},\"extra\":1}}"), roles[i]);
+        g_autoptr(IocNotebook) book = parse(before);
+        IocCell *original = ioc_notebook_cell(book, 0);
+        g_autoptr(IocCells) split = ioc_cells_transform(book, 0, 1, "split", 1, NULL);
+        g_assert_cmpuint(ioc_cells_count(split), ==, 2);
+        g_assert_true(ioc_notebook_exchange(book, 0, 1, &split, NULL));
+        g_autofree char *json = ioc_notebook_serialize(book, NULL);
+        g_autoptr(IocNotebook) copy = parse(json);
+        IocCell *a = ioc_notebook_cell(copy, 0), *b = ioc_notebook_cell(copy, 1);
+        g_assert_cmpstr(ioc_cell_id(a), ==, "keep");
+        g_assert_true(g_uuid_string_is_valid(ioc_cell_id(b)));
+        g_assert_cmpstr(ioc_cell_slide_type(a), ==, ioc_cell_slide_type(original));
+        g_assert_cmpstr(ioc_cell_slide_type(b), ==, i < 2 ? roles[i] : "-");
+        g_assert_true(ioc_cell_source_hidden(a) && ioc_cell_source_hidden(b));
+        g_assert_true(ioc_cell_outputs_hidden(a) && ioc_cell_outputs_hidden(b));
+        g_autofree char *tail = ioc_notebook_copy_cells(copy, 1, 1, NULL);
+        g_assert_nonnull(strstr(tail, LATEX));
+        g_assert_null(strstr(tail, "owner"));
+        g_assert_null(strstr(tail, "extra"));
+        g_autoptr(IocCells) merge = ioc_cells_transform(copy, 0, 2, "merge", 0, NULL);
+        g_assert_cmpuint(ioc_cells_count(merge), ==, 1);
+        g_assert_true(ioc_notebook_exchange(copy, 0, 2, &merge, NULL));
+        IocCell *joined = ioc_notebook_cell(copy, 0);
+        g_assert_cmpstr(ioc_cell_source(joined)->str, ==, "a\nb");
+        g_assert_cmpstr(ioc_cell_slide_type(joined), ==, ioc_cell_slide_type(original));
+        g_autofree char *after = ioc_notebook_serialize(copy, NULL);
+        g_assert_nonnull(strstr(after, "\"owner\":1.200e400"));
+        g_assert_true(ioc_notebook_exchange(book, 0, 2, &split, NULL));
+        g_assert_true(ioc_notebook_cell(book, 0) == original);
+        g_assert_false(ioc_notebook_is_dirty(book));
+    }
+}
+
+static void slide_merge(void)
+{
+    const struct { const char *a, *b, *problem; } pairs[] = {
+        { ROLE("slide"), ROLE(""), NULL }, { ROLE("fragment"), ROLE("-"), NULL },
+        { ROLE("subslide"), "", NULL }, { ROLE("notes"), ROLE("notes"), NULL },
+        { ROLE("skip"), ROLE("skip"), NULL }, { HIDDEN, HIDDEN, NULL },
+        { "\"deletable\":false", "", NULL },
+        { "", ROLE("slide"), "slide" }, { "", ROLE("subslide"), "subslide" },
+        { ROLE("fragment"), ROLE("fragment"), "fragment" },
+        { "", ROLE("skip"), "skip" }, { ROLE("skip"), "", "skip" },
+        { ROLE("notes"), ROLE("skip"), "notes" }, { ROLE("skip"), ROLE("notes"), "notes" },
+        { ROLE("notes"), ROLE("-"), "notes" }, { ROLE("-"), ROLE("notes"), "notes" },
+        { HIDDEN, "", "visibility" }, { "", HIDDEN, "visibility" },
+        { "\"jupyter\":{\"outputs_hidden\":true}", "", "visibility" },
+        { "", "\"jupyter\":{\"source_hidden\":true}", "visibility" },
+        { "", "\"jupyter\":{\"source_hidden\":false}", "visibility" },
+        { "", "\"jupyter\":{\"outputs_hidden\":false}", "visibility" },
+        { "\"jupyter\":{\"source_hidden\":false}", "\"jupyter\":{\"source_hidden\":false}", NULL },
+        { LATEX, "", "raw" }, { "", LATEX, "raw" },
+        { LATEX, "\"raw_mimetype\":\"text/html\"", "raw" },
+        { "", "\"slideshow\":{\"slide_type\":\"\",\"owner\":42}", "metadata" },
+        { "", "\"jupyter\":{\"other\":null}", "metadata" },
+        { "", ROLE("-") ",\"tags\":[]", "metadata" },
+        { ROLE("future"), "", "slide" }, { "", "\"slideshow\":null", "slide" },
+        { "\"editable\":false", "", "editable" }, { "", "\"editable\":false", "editable" },
+        { "", "\"deletable\":false", "delet" },
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(pairs); i++) {
+        g_autofree char *input = g_strdup_printf(V4("{\"cell_type\":\"raw\",\"metadata\":{%s},\"source\":\"a\"},"
+            "{\"cell_type\":\"raw\",\"metadata\":{%s},\"source\":\"b\"}"), pairs[i].a, pairs[i].b);
+        g_autoptr(IocNotebook) book = parse(input);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(IocCells) merge = ioc_cells_transform(book, 0, 2, "merge", 0, &error);
+        if (pairs[i].problem) {
+            g_assert_null(merge);
+            g_assert_nonnull(error);
+            g_assert_nonnull(strstr(error->message, pairs[i].problem));
+        } else {
+            g_assert_no_error(error);
+            g_assert_cmpuint(ioc_cells_count(merge), ==, 1);
+        }
+        g_assert_cmpuint(ioc_notebook_revision(book), ==, 0);
+        g_assert_false(ioc_notebook_is_dirty(book));
+    }
+}
+
 static void attachments(void)
 {
     g_autoptr(IocNotebook) book = open_book("tests/fixtures/mixed.ipynb");
@@ -714,6 +876,7 @@ static void legacy_ranges(void)
 {
     g_autoptr(IocNotebook) book = parse("{\"nbformat\":4,\"nbformat_minor\":2,\"metadata\":{},\"cells\":["
         "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":[ \"a\", \"\\u0062\" ]}]}");
+    g_assert_true(ioc_cell_set_slide_type(ioc_notebook_cell(book, 0), "notes", NULL, NULL));
     g_autoptr(IocCells) split = ioc_cells_transform(book, 0, 1, "split", 2, NULL);
     g_assert_cmpuint(ioc_cells_count(split), ==, 2);
     g_assert_true(ioc_notebook_exchange(book, 0, 1, &split, NULL));
@@ -725,11 +888,14 @@ static void legacy_ranges(void)
     g_assert_true(ioc_notebook_exchange(book, 2, 0, &paste, NULL));
     g_assert_null(ioc_cell_id(ioc_notebook_cell(book, 2)));
     g_assert_null(ioc_cell_id(ioc_notebook_cell(book, 3)));
+    for (guint i = 0; i < 4; i++)
+        g_assert_cmpstr(ioc_cell_slide_type(ioc_notebook_cell(book, i)), ==, "notes");
     g_autoptr(IocNotebook) modern = ioc_notebook_new();
     paste = ioc_cells_paste(modern, copy, NULL);
     g_assert_true(ioc_notebook_exchange(modern, 1, 0, &paste, NULL));
     g_assert_true(g_uuid_string_is_valid(ioc_cell_id(ioc_notebook_cell(modern, 1))));
     g_assert_true(g_uuid_string_is_valid(ioc_cell_id(ioc_notebook_cell(modern, 2))));
+    g_assert_cmpstr(ioc_cell_slide_type(ioc_notebook_cell(modern, 2)), ==, "notes");
     IocCell *added = ioc_notebook_insert(modern, 0, "markdown");
     g_assert_true(ioc_cell_set_source(added, "first\nsecond", -1, NULL));
     g_autoptr(IocCells) code = ioc_cells_transform(modern, 0, 1, "code", 0, NULL);
@@ -1066,6 +1232,153 @@ static gpointer save_worker(gpointer data)
     g_assert_no_error(error);
     g_assert_true(ok);
     return NULL;
+}
+
+static void slide_saves(void)
+{
+    const char *before = V4(
+        "{\"cell_type\":\"code\",\"id\":\"a\",\"metadata\":{  },\"source\":[\"\\u03bb\"],\"outputs\":[{\"n\":1e400}]},"
+        "{\"cell_type\":\"markdown\",\"metadata\":{\"slideshow\":{  },\"tags\":[1]},\"source\":[]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{\"slideshow\":{ \"owner\" : 1.200e400 }},\"source\":[]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{" ROLE("\\u002d") "},\"source\":[]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{" ROLE("") "},\"source\":[]},"
+        "{\"cell_type\":\"markdown\",\"metadata\":{\"slides\\u0068ow\":{\"slide_\\u0074ype\" : "
+        "\"\\u0066\\u0072\\u0061\\u0067\\u006d\\u0065\\u006e\\u0074\",\"future\":[ -0 ]}},\"source\":[]}");
+    const char *roles[] = { "slide", "subslide", "fragment", "notes", "skip", "-" };
+    IocSlideEdit *edits[G_N_ELEMENTS(roles)] = {0};
+    g_autoptr(IocNotebook) book = parse(before);
+    IocCell *code = ioc_notebook_cell(book, 0);
+    const GString *source = ioc_cell_source(code);
+    yyjson_val *outputs = ioc_cell_outputs(code);
+    for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
+        IocCell *cell = ioc_notebook_cell(book, i);
+        g_assert_true(ioc_cell_set_slide_type(cell, roles[i], &edits[i], NULL));
+        g_assert_nonnull(edits[i]);
+        g_assert_cmpstr(ioc_cell_slide_type(cell), ==, roles[i]);
+        g_assert_cmpuint(ioc_cell_revision(cell), ==, 0);
+        g_assert_cmpuint(ioc_notebook_revision(book), ==, i + 1);
+    }
+    g_assert_true(ioc_cell_source(code) == source && ioc_cell_outputs(code) == outputs);
+    g_assert_true(ioc_notebook_is_dirty(book));
+    g_autofree char *after = ioc_notebook_serialize(book, NULL);
+    g_assert_nonnull(strstr(after, "\"source\":[\"\\u03bb\"],\"outputs\":[{\"n\":1e400}]"));
+    g_assert_nonnull(strstr(after, "\"owner\" : 1.200e400,\"slide_type\":\"fragment\""));
+    g_assert_nonnull(strstr(after, "\"slide_\\u0074ype\" : \"\",\"future\":[ -0 ]"));
+    g_assert_false(ioc_notebook_snapshot_fits(book, strlen(after) - 1));
+    g_autofree char *dir = g_dir_make_tmp("iocaste-test-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "roles.ipynb", NULL);
+    g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+    g_assert_false(ioc_cell_set_slide_type(ioc_notebook_cell(snapshot, 0), "notes", NULL, NULL));
+    SaveJob job = { snapshot, path };
+    g_thread_join(g_thread_new("save", save_worker, &job));
+    g_assert_true(ioc_notebook_rebase(book, snapshot));
+    g_clear_pointer(&snapshot, ioc_notebook_free);
+    g_assert_false(ioc_notebook_is_dirty(book));
+    g_autoptr(IocNotebook) reopened = open_book(path);
+    for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
+        g_assert_cmpstr(ioc_cell_slide_type(ioc_notebook_cell(reopened, i)), ==, roles[i]);
+        g_assert_true(ioc_cell_swap_slide_type(ioc_notebook_cell(book, i), edits[i], NULL));
+    }
+    g_autofree char *undo = ioc_notebook_serialize(book, NULL);
+    g_assert_cmpstr(undo, ==, before);
+    g_assert_true(ioc_notebook_save(book, NULL));
+    g_autofree char *saved = read_file(path);
+    g_assert_cmpstr(saved, ==, before);
+    for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
+        g_assert_true(ioc_cell_swap_slide_type(ioc_notebook_cell(book, i), edits[i], NULL));
+        g_free(edits[i]);
+    }
+    g_autofree char *redo = ioc_notebook_serialize(book, NULL);
+    g_assert_cmpstr(redo, ==, after);
+    g_assert_true(ioc_notebook_cell(book, 0) == code && ioc_cell_source(code) == source);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void slide_history(void)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_new();
+    IocCell *cell = ioc_notebook_cell(book, 0);
+    g_autoptr(IocSlideEdit) mark = NULL, reset = NULL;
+    g_assert_true(ioc_cell_set_slide_type(cell, "slide", &mark, NULL));
+    g_assert_true(ioc_cell_swap_slide_type(cell, mark, NULL));
+    g_assert_false(ioc_notebook_is_dirty(book));
+    g_assert_true(ioc_cell_swap_slide_type(cell, mark, NULL));
+    g_autoptr(IocNotebook) snapshot = ioc_notebook_snapshot(book);
+    g_assert_true(ioc_cell_set_slide_type(cell, "", &reset, NULL));
+    g_assert_false(ioc_cell_swap_slide_type(cell, mark, NULL));
+    g_autofree char *json = ioc_notebook_serialize(book, NULL);
+    g_assert_nonnull(strstr(json, ROLE("")));
+    g_autofree char *dir = g_dir_make_tmp("iocaste-test-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "stale.ipynb", NULL);
+    g_assert_true(ioc_notebook_save_as(snapshot, path, NULL));
+    g_assert_false(ioc_notebook_rebase(book, snapshot));
+    g_assert_false(ioc_notebook_save_as(book, path, NULL));
+    g_assert_null(ioc_notebook_path(book));
+    g_assert_true(ioc_cell_swap_slide_type(cell, reset, NULL));
+    g_clear_pointer(&snapshot, ioc_notebook_free);
+    snapshot = ioc_notebook_snapshot(book);
+    g_assert_true(ioc_cell_set_execution(cell, NULL, "[{\"new\":true}]", NULL));
+    yyjson_val *outputs = ioc_cell_outputs(cell);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_true(ioc_notebook_save_as(snapshot, path, NULL));
+    g_assert_true(ioc_notebook_rebase(book, snapshot));
+    g_assert_true(ioc_cell_set_source(cell, "new", -1, NULL));
+    const GString *source = ioc_cell_source(cell);
+    guint64 rev = ioc_cell_revision(cell);
+    g_assert_true(ioc_cell_swap_slide_type(cell, mark, NULL));
+    g_assert_cmpstr(ioc_cell_slide_type(cell), ==, "-");
+    g_assert_true(ioc_cell_source(cell) == source && ioc_cell_outputs(cell) == outputs);
+    g_assert_cmpuint(ioc_cell_revision(cell), ==, rev);
+    g_assert_true(ioc_cell_swap_slide_type(cell, mark, NULL));
+    g_assert_true(ioc_cell_source(cell) == source && ioc_cell_outputs(cell) == outputs);
+    g_autofree char *copy = ioc_notebook_copy_cells(book, 0, 1, NULL);
+    g_autoptr(IocCells) paste = ioc_cells_paste(book, copy, NULL);
+    g_assert_true(ioc_notebook_exchange(book, 1, 0, &paste, NULL));
+    IocCell *other = ioc_notebook_cell(book, 1);
+    g_assert_cmpstr(ioc_cell_id(other), !=, ioc_cell_id(cell));
+    g_assert_cmpstr(ioc_cell_slide_type(other), ==, "slide");
+    g_assert_false(ioc_cell_swap_slide_type(other, mark, NULL));
+    g_assert_true(ioc_notebook_move(book, 0, 1));
+    g_assert_true(ioc_notebook_cell(book, 1) == cell);
+    g_assert_null(ioc_cells_transform(book, 0, 2, "merge", 0, NULL));
+    g_assert_true(ioc_cell_swap_slide_type(cell, reset, NULL));
+    g_autoptr(IocCells) merged = ioc_cells_transform(book, 0, 2, "merge", 0, NULL);
+    g_assert_cmpuint(ioc_cells_count(merged), ==, 1);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void slide_protection(void)
+{
+    g_autoptr(IocNotebook) book = parse(V4("{\"cell_type\":\"markdown\",\"metadata\":{\"editable\":false},\"source\":[]},"
+        "{\"cell_type\":\"unknown\",\"metadata\":{}},{" CODE "}"));
+    g_autoptr(IocSlideEdit) edit = NULL;
+    g_autoptr(GError) error = NULL;
+    g_assert_false(ioc_cell_set_slide_type(ioc_notebook_cell(book, 0), "skip", &edit, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_assert_null(ioc_cells_transform(book, 0, 1, "split", 0, NULL));
+    g_assert_null(ioc_cells_transform(book, 0, 1, "code", 0, NULL));
+    g_assert_false(ioc_cell_set_slide_type(ioc_notebook_cell(book, 1), "skip", &edit, NULL));
+    IocCell *cell = ioc_notebook_cell(book, 2);
+    g_assert_false(ioc_cell_set_slide_type(cell, "future", &edit, NULL));
+    g_assert_false(ioc_cell_set_slide_type(cell, NULL, &edit, NULL));
+    g_assert_null(edit);
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, 0);
+    g_autoptr(IocCells) detached = NULL;
+    g_assert_true(ioc_notebook_exchange(book, 2, 1, &detached, NULL));
+    g_assert_false(ioc_cell_set_slide_type(cell, "skip", &edit, NULL));
+    g_assert_true(ioc_notebook_exchange(book, 2, 0, &detached, NULL));
+    g_assert_false(ioc_notebook_is_dirty(book));
+
+    g_autoptr(IocNotebook) group = parse(V4("{" CODE "},{" CODE "},"
+        "{\"cell_type\":\"code\",\"metadata\":{\"deletable\":false},\"source\":[],\"outputs\":[]}"));
+    g_assert_true(ioc_cell_set_slide_type(ioc_notebook_cell(group, 0), "fragment", NULL, NULL));
+    g_clear_error(&error);
+    g_assert_null(ioc_cells_transform(group, 0, 3, "merge", 0, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
+    g_assert_cmpuint(ioc_notebook_count(group), ==, 3);
+    g_assert_cmpuint(ioc_notebook_revision(group), ==, 1);
 }
 
 static void exchange_rebase(void)
@@ -2167,6 +2480,13 @@ int main(int argc, char **argv)
     g_test_add_func("/cells/invalid-clipboard", invalid_clipboard);
     g_test_add_func("/cells/convert", convert_cells);
     g_test_add_func("/cells/split-merge", split_merge);
+    g_test_add_func("/cells/slide-markers", slide_markers);
+    g_test_add_func("/cells/slide-saves", slide_saves);
+    g_test_add_func("/cells/slide-history", slide_history);
+    g_test_add_func("/cells/slide-protection", slide_protection);
+    g_test_add_func("/cells/raw-targets", raw_targets);
+    g_test_add_func("/cells/slide-split", slide_split);
+    g_test_add_func("/cells/slide-merge", slide_merge);
     g_test_add_func("/cells/attachments", attachments);
     g_test_add_func("/cells/invalid-transform", invalid_transform);
     g_test_add_func("/cells/legacy-ranges", legacy_ranges);

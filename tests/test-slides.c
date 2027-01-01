@@ -1,4 +1,5 @@
 #include "window.h"
+#include "slide-settings.h"
 #include "broadway.h"
 #include "gui-wait.h"
 
@@ -47,6 +48,14 @@ static GtkWidget *presentation(IocWindow *w)
     return NULL;
 }
 
+static void next_frame(GtkWidget *screen)
+{
+    GdkFrameClock *clock = gtk_widget_get_frame_clock(screen);
+    gint64 frame = gdk_frame_clock_get_frame_counter(clock);
+    gtk_widget_queue_draw(screen);
+    WAIT(gdk_frame_clock_get_frame_counter(clock) > frame);
+}
+
 static GtkWidget *launch(IocWindow *w, const char *action)
 {
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), action, NULL));
@@ -55,8 +64,11 @@ static GtkWidget *launch(IocWindow *w, const char *action)
     /* Mapped alone can precede Wayland's first configure. Don't tear down
      * an unconfigured transient while the compositor is still placing it. */
     WAIT(gtk_widget_get_width(screen) > 0 && gtk_widget_get_mapped(screen));
-    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "wayland"))
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "wayland")) {
         WAIT(gtk_window_is_fullscreen(GTK_WINDOW(screen)));
+        /* The fullscreen notification can precede its allocation. */
+        next_frame(screen);
+    }
     WAIT(gtk_widget_get_opacity(adw_window_get_content(ADW_WINDOW(screen))) == 1);
     g_assert_true(gtk_window_get_modal(GTK_WINDOW(screen)));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
@@ -122,6 +134,43 @@ static void science(void)
 
 #define MD(meta, text) "{\"cell_type\":\"markdown\",\"metadata\":{" meta "},\"source\":\"" text "\"}"
 #define ROLE(role) "\"slideshow\":{\"slide_type\":\"" role "\"}"
+#define RAW(meta, text) "{\"cell_type\":\"raw\",\"metadata\":{" meta "},\"source\":\"" text "\"}"
+#define CODE(meta, text, out) "{\"cell_type\":\"code\",\"metadata\":{" meta "},\"source\":\"" text "\"," \
+                              "\"execution_count\":null,\"outputs\":[" out "]}"
+#define OUT(text) "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"" text "\"}"
+
+static GtkWidget *column(GtkWidget *screen)
+{
+    return adw_clamp_get_child(ADW_CLAMP(locate(screen, ADW_TYPE_CLAMP, NULL)));
+}
+
+static GtkWidget *row(GtkWidget *screen, const char *text)
+{
+    GtkWidget *parent = column(screen);
+    GtkWidget *item = locate(parent, GTK_TYPE_LABEL, text);
+    g_assert_nonnull(item);
+    while (gtk_widget_get_parent(item) != parent)
+        item = gtk_widget_get_parent(item);
+    return item;
+}
+
+static GtkToggleButton *code_toggle(GtkWidget *screen)
+{
+    GtkWidget *label = locate(screen, GTK_TYPE_LABEL, "Show Code");
+    g_assert_nonnull(label);
+    return GTK_TOGGLE_BUTTON(gtk_widget_get_ancestor(label, GTK_TYPE_TOGGLE_BUTTON));
+}
+
+static GtkWidget *hint(GtkWidget *screen, gboolean above)
+{
+    GtkWidget *scroll = locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL);
+    GtkWidget *icon = gtk_widget_get_next_sibling(scroll);
+    if (!above)
+        icon = gtk_widget_get_next_sibling(icon);
+    g_assert_true(GTK_IS_IMAGE(icon));
+    g_assert_cmpstr(gtk_image_get_icon_name(GTK_IMAGE(icon)), ==, above ? "pan-up-symbolic" : "pan-down-symbolic");
+    return icon;
+}
 
 static guint scale(GtkWidget *screen, const char *heading)
 {
@@ -170,9 +219,10 @@ static void zoom(void)
     GtkWidget *minus = gtk_widget_get_prev_sibling(reset), *plus = gtk_widget_get_next_sibling(reset);
     g_assert_true(press(screen, GDK_KEY_Right, 0));
     WAIT(scale(screen, "Tall") == automatic);
-    WAIT(gtk_widget_get_mapped(locate(screen, GTK_TYPE_LABEL, "Scroll for more")));
+    WAIT(gtk_widget_get_mapped(hint(screen, FALSE)));
     g_assert_true(press(screen, GDK_KEY_plus, GDK_CONTROL_MASK | GDK_SHIFT_MASK));
     WAIT(scale(screen, "Tall") == automatic + 10);
+    g_assert_cmpuint(ioc_slide_settings()->zoom, ==, automatic + 10);
     g_assert_true(press(screen, GDK_KEY_Left, 0));
     WAIT(scale(screen, "Short") == automatic + 10);
     g_autofree char *percent = g_strdup_printf("%u%%", automatic + 10);
@@ -203,6 +253,7 @@ static void zoom(void)
     g_assert_true(press(screen, GDK_KEY_Escape, 0));
     WAIT(!presentation(w));
     g_assert_cmpuint(w->zoom, ==, 110);
+    g_assert_cmpuint(ioc_slide_settings()->zoom, ==, 0);
     g_assert_false(ioc_window_needs_save(w));
     gtk_window_destroy(GTK_WINDOW(w));
 }
@@ -227,6 +278,7 @@ static void headings(void)
     g_assert_nonnull(choice);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(choice), 2);
     WAIT(has(screen, "Slide 2 of 4"));
+    g_assert_cmpuint(ioc_slide_settings()->depth, ==, 3);
     g_assert_false(has(screen, "Detail"));
     g_assert_true(press(screen, GDK_KEY_Page_Down, 0));
     WAIT(has(screen, "Detail"));
@@ -251,6 +303,14 @@ static void headings(void)
     gtk_window_set_focus(GTK_WINDOW(screen), choice);
     g_assert_false(press(screen, GDK_KEY_space, 0));
     g_assert_false(press(screen, GDK_KEY_Down, 0));
+    gtk_window_close(GTK_WINDOW(screen));
+    WAIT(!presentation(w));
+    screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 4"));
+    choice = locate(screen, GTK_TYPE_DROP_DOWN, NULL);
+    g_assert_cmpuint(gtk_drop_down_get_selected(GTK_DROP_DOWN(choice)), ==, 2);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(choice), 1);
+    WAIT(has(screen, "Slide 1 of 3"));
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     gtk_window_destroy(GTK_WINDOW(w));
     WAIT(!presentation(w));
@@ -260,20 +320,25 @@ static void rejected(void)
 {
     const char *cases[] = {
         MD(ROLE("notes"), "Private") "," MD(ROLE("skip"), "Private"),
-        MD("", "First") "," MD(ROLE("fragment"), "Later"),
-        MD(ROLE("slide"), "Explicit"), MD(ROLE("subslide"), "Vertical"),
+        CODE("", "Private source only", ""),
+        MD(ROLE("slide"), " ") "," RAW(ROLE("fragment") ",\"raw_mimetype\":\"text/html\"", "Private"),
         MD(ROLE("future"), "Unknown"), MD("\"slideshow\":true", "Broken"),
         MD("\"slideshow\":{\"slide_type\":\"-\",\"slide_type\":\"notes\"}", "Ambiguous"),
         MD(ROLE("-") "," ROLE("skip"), "Ambiguous"), MD(ROLE("-\\u0000"), "Invalid"),
     };
     for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
         IocWindow *w = cells(cases[i]);
-        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.present", NULL));
+        const char *action = i % 2 ? "win.present-headings" : "win.present";
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), action, NULL));
         g_assert_null(presentation(w));
         AdwDialog *alert = adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w));
         g_assert_true(ADW_IS_ALERT_DIALOG(alert));
         g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(alert)), ==,
-                        i ? "Cannot Present by Headings" : "Nothing to Present");
+                        i < 3 ? "Nothing to Present" : "Cannot Present");
+        const char *body = adw_alert_dialog_get_body(ADW_ALERT_DIALOG(alert));
+        g_assert_null(strstr(body, "Private"));
+        if (i >= 3)
+            g_assert_nonnull(strstr(body, "Cell 1"));
         g_assert_false(ioc_window_needs_save(w));
         adw_dialog_close(alert);
         WAIT(!adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(w)));
@@ -356,9 +421,9 @@ static void long_slide(void)
     GtkWidget *screen = launch(w, "win.present");
     WAIT(has(screen, "Slide 1 of 1"));
     g_assert_true(has(screen, "Last raw cell"));
-    GtkWidget *hint = locate(screen, GTK_TYPE_LABEL, "Scroll for more");
-    g_assert_nonnull(hint);
-    WAIT(gtk_widget_get_mapped(hint));
+    GtkWidget *below = hint(screen, FALSE), *above = hint(screen, TRUE);
+    WAIT(gtk_widget_get_mapped(below));
+    g_assert_false(gtk_widget_get_mapped(above));
     GtkWidget *scroll = locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL);
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
     double bottom = gtk_adjustment_get_upper(adj) - gtk_adjustment_get_page_size(adj);
@@ -367,12 +432,252 @@ static void long_slide(void)
     g_assert_true(press(screen, GDK_KEY_Down, 0));
     g_assert_cmpfloat(gtk_adjustment_get_value(adj), >, 0);
     gtk_adjustment_set_value(adj, bottom);
+    g_assert_true(gtk_widget_get_mapped(above));
+    g_assert_false(gtk_widget_get_mapped(below));
     g_assert_true(press(screen, GDK_KEY_Down, 0));
     g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, bottom);
     g_assert_true(press(screen, GDK_KEY_Up, 0));
     g_assert_cmpfloat(gtk_adjustment_get_value(adj), <, bottom);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(screen)) == scroll);
     g_assert_true(press(screen, GDK_KEY_Home, 0));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void demo(void)
+{
+    IocWindow *w = open_book(ioc_notebook_open("docs/slides.ipynb", NULL));
+    g_autofree char *before = ioc_notebook_serialize(w->book, NULL);
+    ioc_editor_focus(w, 6);  /* A continuation after a note, inside the first reveal. */
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 5"));
+    g_assert_true(has(screen, "How tall is the wreck?"));
+    g_assert_false(has(screen, "Ask for an estimate"));
+    GtkWidget *picture = locate(column(screen), GTK_TYPE_PICTURE, NULL);
+    g_assert_nonnull(picture);
+    g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(picture)));
+    g_assert_true(gtk_toggle_button_get_active(code_toggle(screen)));
+    g_assert_null(locate(screen, GTK_TYPE_DROP_DOWN, NULL));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    WAIT(has(screen, "Slide 2 of 5 · Step 1 of 3"));
+    g_assert_false(has(screen, "Where is the first pulse"));
+    GtkWidget *answer = row(screen, "pulse travels");
+    g_assert_false(gtk_widget_get_mapped(answer));
+    g_assert_true(press(screen, GDK_KEY_space, 0));
+    g_assert_true(gtk_widget_get_mapped(answer));
+    g_assert_true(press(screen, GDK_KEY_Page_Down, 0));
+    g_assert_true(has(screen, "Step 3 of 3"));
+    g_assert_true(press(screen, GDK_KEY_Down, GDK_CONTROL_MASK));
+    WAIT(has(screen, "Slide 3 of 5 · Step 1 of 2"));
+    g_assert_false(gtk_widget_get_mapped(row(screen, "30 m below")));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "t = 40 / 1000")));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "30 m below")));
+    gtk_toggle_button_set_active(code_toggle(screen), FALSE);
+    g_assert_false(has(screen, "t = 40 / 1000"));
+    WAIT(has(screen, "Slide 3 of 5 · Step 2 of 2"));
+    g_assert_false(has(screen, "t = 40 / 1000"));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "30 m below")));
+    g_assert_true(press(screen, GDK_KEY_Up, GDK_CONTROL_MASK));
+    WAIT(has(screen, "Slide 2 of 5 · Step 1 of 3"));
+    g_assert_true(press(screen, GDK_KEY_Right, GDK_CONTROL_MASK));
+    WAIT(has(screen, "Slide 4 of 5 · Step 1 of 2"));
+    g_assert_false(has(screen, "Cross-check"));
+    /* Change the requested reveal while the same physical slide is pending. */
+    g_assert_true(press(screen, GDK_KEY_End, 0));
+    g_assert_true(press(screen, GDK_KEY_Left, 0));
+    WAIT(has(screen, "Slide 5 of 5 · Step 1 of 2"));
+    g_assert_false(gtk_widget_get_mapped(row(screen, "The echoes now take")));
+    g_assert_true(press(screen, GDK_KEY_End, 0));
+    WAIT(has(screen, "Slide 5 of 5 · Step 2 of 2"));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "The echoes now take")));
+    g_assert_true(press(screen, GDK_KEY_Left, GDK_CONTROL_MASK));
+    WAIT(has(screen, "Slide 4 of 5 · Step 1 of 2"));
+    g_assert_true(press(screen, GDK_KEY_Page_Up, 0));
+    WAIT(has(screen, "Slide 3 of 5 · Step 2 of 2"));
+    gtk_window_close(GTK_WINDOW(screen));
+    WAIT(!presentation(w));
+
+    screen = launch(w, "win.present-here");
+    WAIT(has(screen, "Slide 2 of 5 · Step 2 of 3"));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "pulse travels")));
+    g_assert_true(gtk_toggle_button_get_active(code_toggle(screen)));
+    gtk_window_close(GTK_WINDOW(screen));
+    WAIT(!presentation(w));
+    screen = launch(w, "win.present-headings");
+    WAIT(has(screen, "Slide 1 of 5"));
+    g_assert_false(gtk_toggle_button_get_active(code_toggle(screen)));
+    g_assert_nonnull(locate(screen, GTK_TYPE_DROP_DOWN, NULL));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    WAIT(has(screen, "Slide 2 of 5"));
+    g_assert_false(has(screen, "Step 1 of"));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "pulse travels")));
+    g_assert_false(has(screen, "Where is the first pulse"));
+    g_autofree char *after = ioc_notebook_serialize(w->book, NULL);
+    g_assert_cmpstr(after, ==, before);
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void reveals(void)
+{
+    IocWindow *w = cells(MD(ROLE("slide"), "") "," MD(ROLE("fragment"), "First reveal") ","
+        MD(ROLE("fragment"), " \\n") "," MD(ROLE("fragment"), "Last reveal"));
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 1 · Step 1 of 4"));
+    GtkWidget *first = row(screen, "First reveal"), *last = row(screen, "Last reveal");
+    WAIT(gtk_widget_get_height(last) > 0);
+    g_assert_false(gtk_widget_get_mapped(first));
+    g_assert_false(gtk_widget_get_mapped(last));
+    g_assert_false(gtk_widget_get_can_target(last));
+    g_assert_false(gtk_widget_get_can_focus(last));
+    g_assert_false(gtk_widget_grab_focus(locate(last, GTK_TYPE_LABEL, "Last reveal")));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    g_assert_true(gtk_widget_get_mapped(first));
+    g_assert_false(gtk_widget_get_mapped(last));
+    graphene_rect_t before, after;
+    g_assert_true(gtk_widget_compute_bounds(first, screen, &before));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    g_assert_true(has(screen, "Step 3 of 4"));
+    g_assert_true(gtk_widget_get_mapped(first));
+    g_assert_false(gtk_widget_get_mapped(last));
+    g_assert_true(press(screen, GDK_KEY_space, 0));
+    g_assert_true(gtk_widget_get_mapped(last));
+    g_assert_true(gtk_widget_get_can_target(last));
+    g_assert_true(gtk_widget_get_can_focus(last));
+    next_frame(screen);
+    g_assert_true(gtk_widget_compute_bounds(first, screen, &after));
+    g_assert_true(graphene_rect_equal(&before, &after));
+    g_assert_true(press(screen, GDK_KEY_space, GDK_SHIFT_MASK));
+    g_assert_false(gtk_widget_get_mapped(last));
+    g_assert_true(press(screen, GDK_KEY_Home, 0));
+    g_assert_false(gtk_widget_get_mapped(first));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void visibility(void)
+{
+    IocWindow *w = cells(MD(ROLE("notes"), "Private notes") "," CODE(ROLE("skip"), "Private", OUT("Private")) ","
+        MD(ROLE("fragment"), "Opening") "," RAW("", "<b>literal</b>") ","
+        RAW("\"raw_mimetype\":\"text/plain\"", "Plain text") "," RAW("\"raw_mimetype\":\"text/html\"", "Private HTML") ","
+        RAW("\"raw_mimetype\":\"text/latex\"", "Private TeX") "," RAW("\"jupyter\":{\"source_hidden\":true}", "Private raw") ","
+        MD("\"jupyter\":{\"source_hidden\":true}", "Private Markdown") "," CODE("", "No outputs", "") ","
+        CODE("\"jupyter\":{\"source_hidden\":true}", "Private input", OUT("Visible result")) ","
+        CODE("\"jupyter\":{\"outputs_hidden\":true}", "Visible input", OUT("Private result")) ","
+        MD(ROLE("fragment"), "Later"));
+    ioc_editor_focus(w, 4);
+    GtkWidget *screen = launch(w, "win.present-here");
+    WAIT(has(screen, "Slide 1 of 1 · Step 1 of 2"));
+    g_assert_true(has(screen, "Opening"));
+    g_assert_true(has(screen, "<b>literal</b>"));
+    g_assert_true(has(screen, "Plain text"));
+    g_assert_true(has(screen, "No outputs"));
+    g_assert_true(has(screen, "Visible result"));
+    g_assert_true(has(screen, "Visible input"));
+    g_assert_false(has(screen, "Private"));
+    g_assert_false(gtk_widget_get_mapped(row(screen, "Later")));
+    GtkToggleButton *toggle = code_toggle(screen);
+    gtk_toggle_button_set_active(toggle, FALSE);
+    gtk_toggle_button_set_active(toggle, TRUE);
+    gtk_toggle_button_set_active(toggle, FALSE);
+    WAIT(has(screen, "Visible result"));
+    g_assert_false(has(screen, "No outputs"));
+    g_assert_false(has(screen, "Visible input"));
+    g_assert_false(has(screen, "Private"));
+    g_assert_true(has(screen, "Plain text"));
+    g_assert_false(gtk_widget_get_mapped(row(screen, "Later")));
+    gtk_window_destroy(GTK_WINDOW(w));
+
+    w = cells(CODE(ROLE("slide"), "Code only", "") "," MD(ROLE("notes"), "Private"));
+    screen = launch(w, "win.present");
+    WAIT(has(screen, "Code only"));
+    toggle = code_toggle(screen);
+    gtk_toggle_button_set_active(toggle, FALSE);
+    AdwDialog *dialog = adw_window_get_visible_dialog(ADW_WINDOW(screen));
+    g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
+    g_assert_cmpstr(adw_alert_dialog_get_heading(ADW_ALERT_DIALOG(dialog)), ==, "Nothing to Present");
+    g_assert_nonnull(strstr(adw_alert_dialog_get_body(ADW_ALERT_DIALOG(dialog)), "Results only"));
+    g_assert_true(gtk_toggle_button_get_active(toggle));
+    g_assert_false(has(screen, "Private"));
+    adw_dialog_close(dialog);
+    WAIT(!adw_window_get_visible_dialog(ADW_WINDOW(screen)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void wheel_at_bottom(GtkWidget *scroll)
+{
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_upper(adj));
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(scroll);
+    for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+        g_autoptr(GtkEventController) c = g_list_model_get_item(controllers, i);
+        if (!GTK_IS_EVENT_CONTROLLER_SCROLL(c) || gtk_event_controller_get_propagation_phase(c) != GTK_PHASE_BUBBLE)
+            continue;
+        gboolean handled = FALSE;
+        g_signal_emit_by_name(c, "scroll", 0., 1., &handled);
+        /* Exercise the return motion, not just the initial wheel event.
+         * The adjustment itself stays clamped until the reveal. */
+        GdkFrameClock *clock = gtk_widget_get_frame_clock(scroll);
+        gint64 frame = gdk_frame_clock_get_frame_counter(clock);
+        gdk_frame_clock_begin_updating(clock);
+        WAIT(gdk_frame_clock_get_frame_counter(clock) >= frame + 8);
+        gdk_frame_clock_end_updating(clock);
+        return;
+    }
+    g_error("Missing vertical scroll controller");
+}
+
+static void viewport(void)
+{
+    g_autoptr(GString) list = g_string_new(MD(ROLE("slide"), "Intro") ","
+        "{\"cell_type\":\"raw\",\"metadata\":{" ROLE("fragment") "},\"source\":\"Tall reveal");
+    for (guint i = 0; i < 75; i++)
+        g_string_append(list, "\\nLine");
+    g_string_append(list, "\"}," MD(ROLE("fragment"), "Short reveal") "," MD(ROLE("subslide"), "Next page"));
+    IocWindow *w = cells(list->str);
+    ioc_slide_settings()->zoom = 160;
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(scale(screen, "Intro") == 160);
+    g_assert_true(has(screen, "160%"));
+    GtkWidget *scroll = locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL);
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+    GtkWidget *above = hint(screen, TRUE), *below = hint(screen, FALSE);
+    GtkWidget *tall = row(screen, "Tall reveal"), *small = row(screen, "Short reveal");
+    g_assert_false(gtk_widget_get_mapped(below));
+    g_assert_true(press(screen, GDK_KEY_Down, 0));
+    g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, 0);
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    graphene_rect_t bounds;
+    WAIT(gtk_widget_compute_bounds(tall, scroll, &bounds) && ABS(bounds.origin.y) < 1.1);
+    g_assert_true(gtk_widget_get_mapped(above));
+    g_assert_true(gtk_widget_get_mapped(below));
+    gtk_adjustment_set_value(adj, 200);
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    double page = gtk_adjustment_get_page_size(adj);
+    WAIT(gtk_widget_compute_bounds(small, scroll, &bounds) && ABS(bounds.origin.y + bounds.size.height - page) < 1.1);
+    g_assert_false(gtk_widget_get_mapped(below));
+    double saved = gtk_adjustment_get_value(adj);
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    WAIT(has(screen, "Next page"));
+    g_assert_true(press(screen, GDK_KEY_Left, 0));
+    WAIT(has(screen, "Step 3 of 3") && gtk_adjustment_get_value(adj) == saved);
+    g_assert_true(press(screen, GDK_KEY_Left, 0));
+    g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, 200);
+
+    /* Viewerless Broadway doesn't provide a continuous kinetic frame clock. */
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "wayland")) {
+        wheel_at_bottom(scroll);
+        g_assert_true(press(screen, GDK_KEY_Right, 0));
+        next_frame(screen);
+        g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, saved);
+        g_assert_true(gtk_scrolled_window_get_kinetic_scrolling(GTK_SCROLLED_WINDOW(scroll)));
+        g_assert_true(press(screen, GDK_KEY_Left, 0));
+    }
+    g_assert_true(press(screen, GDK_KEY_Left, 0));
+    g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, 0);
+    g_assert_false(gtk_widget_get_mapped(above));
+    g_assert_false(gtk_widget_get_mapped(below));
+    g_assert_true(press(screen, GDK_KEY_0, GDK_CONTROL_MASK));
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -395,5 +700,9 @@ int main(int argc, char **argv)
     g_test_add_func("/slides/frozen", frozen);
     g_test_add_func("/slides/long", long_slide);
     g_test_add_func("/slides/staging", staging);
+    g_test_add_func("/slides/demo", demo);
+    g_test_add_func("/slides/reveals", reveals);
+    g_test_add_func("/slides/visibility", visibility);
+    g_test_add_func("/slides/viewport", viewport);
     return g_test_run();
 }

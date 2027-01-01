@@ -152,6 +152,7 @@ static void select_set(IocWindow *self, const GtkBitset *set, guint anchor, guin
     }
     if (destination)
         gtk_widget_add_css_class(destination, "active-cell");
+    ioc_cell_menu_selection(self);
     ioc_window_update(self);
 }
 
@@ -441,7 +442,6 @@ static void focus_enter(GtkEventControllerFocus *controller, GtkWidget *card)
         ioc_editor_cancel_jump(self);
     if (index != self->selected)
         select_cells(self, index, index, VISIT_SELECT);
-    ioc_cell_menu_focus(self, card);
 }
 
 
@@ -1074,10 +1074,45 @@ static void add_markdown(GtkWidget *card, IocCell *cell, gboolean inserted)
     markdown_mode(card, cell, !inserted);
 }
 
+/* Row order: optional presentation marker, optional number, then the card. */
+void ioc_editor_update_marker(IocWindow *self, guint index)
+{
+    GtkWidget *card = card_at(self, index);
+    if (!card)
+        return;
+    GtkBox *row = GTK_BOX(gtk_widget_get_parent(card));
+    GtkWidget *first = gtk_widget_get_first_child(GTK_WIDGET(row));
+    GtkWidget *button = GTK_IS_BUTTON(first) ? first : NULL;
+    if (!self->slide_markers || self->reading) {
+        if (button) {
+            gtk_box_remove(row, button);
+            gtk_box_set_spacing(row, 14);
+        }
+        return;
+    }
+    GtkWidget *marker = ioc_cell_menu_marker(card, button, ioc_notebook_cell(self->book, index), index);
+    if (!button) {
+        gtk_box_set_spacing(row, 8);
+        gtk_box_prepend(row, marker);
+    }
+}
+
+void ioc_editor_slide_markers(IocWindow *self, gboolean enabled)
+{
+    if (self->slide_markers == enabled)
+        return;
+    ioc_editor_anchor_page(self);
+    self->slide_markers = enabled;
+    for (guint i = 0; i < self->rows->len; i++)
+        ioc_editor_update_marker(self, i);
+}
+
 static void number_cell(IocWindow *self, GtkWidget *card, guint index, int digits)
 {
     GtkBox *row = GTK_BOX(gtk_widget_get_parent(card));
     GtkWidget *label = gtk_widget_get_prev_sibling(card);
+    if (!GTK_IS_LABEL(label))
+        label = NULL;
     if (!self->cell_numbers || self->reading) {
         if (label)
             gtk_box_remove(row, label);
@@ -1094,7 +1129,7 @@ static void number_cell(IocWindow *self, GtkWidget *card, guint index, int digit
         gtk_widget_set_margin_top(label, 10);
         gtk_label_set_xalign(GTK_LABEL(label), 1);
         select_on_click(label, card);
-        gtk_box_prepend(row, label);
+        gtk_box_insert_child_after(row, label, gtk_widget_get_prev_sibling(card));
     }
     char text[16];
     g_snprintf(text, sizeof text, "%u", index + 1);
@@ -1112,6 +1147,8 @@ static void name_cells(IocWindow *self, guint first, guint end)
         GtkWidget *input = ioc_editor_input(self, i);
         GtkWidget *preview = preview_for(card);
         number_cell(self, card, i, digits);
+        if (self->slide_markers)
+            ioc_editor_update_marker(self, i);
         const char *kind = ioc_cell_kind(ioc_notebook_cell(self->book, i));
         const char *type = g_str_equal(kind, "code") ? "Code" : g_str_equal(kind, "markdown") ? "Markdown" :
                            g_str_equal(kind, "raw") ? "Raw" : "Unknown";
@@ -1268,11 +1305,11 @@ static void build_row(IocWindow *self, guint index, gboolean inserted)
     if (!preview_for(card) && ioc_cell_source_hidden(cell))
         hide_part(card, input, FALSE);
 
-    GtkEventController *focus = gtk_event_controller_focus_new();
-    g_signal_connect_object(focus, "enter", G_CALLBACK(focus_enter), card, 0);
-    gtk_widget_add_controller(card, focus);
     GtkWidget *previous = index ? gtk_widget_get_parent(card_at(self, index - 1)) : NULL;
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    GtkEventController *focus = gtk_event_controller_focus_new();
+    g_signal_connect_object(focus, "enter", G_CALLBACK(focus_enter), card, 0);
+    gtk_widget_add_controller(row, focus);
     gtk_widget_set_hexpand(card, TRUE);
     gtk_box_append(GTK_BOX(row), card);
     g_object_bind_property(card, "visible", row, "visible", G_BINDING_SYNC_CREATE);
@@ -1281,7 +1318,6 @@ static void build_row(IocWindow *self, guint index, gboolean inserted)
         reading_row(self, index);
     name_cells(self, index, index + 1);
     gtk_box_insert_child_after(self->column, row, previous);
-    ioc_cell_menu_attach(self, card);
 }
 
 /* Use idle priority, not frame ticks: compositors may throttle even a mapped

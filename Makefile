@@ -11,7 +11,7 @@ APP_ID := io.github.coxackie.Iocaste
 DOCDIR := $(SHARE)/doc/iocaste
 DOCS := README.md CHANGELOG.md CONTRIBUTING.md
 GUIDES := docs/GUIDE.md docs/INSTALL.md docs/OUTPUTS.md docs/DEVELOPMENT.md \
-          docs/oscillations.ipynb docs/oscillations.webp docs/report.ipynb
+          docs/oscillations.ipynb docs/oscillations.webp docs/report.ipynb docs/slides.ipynb
 SERVICE := $(SHARE)/dbus-1/services/$(APP_ID).service
 
 PACKAGES := 'gio-2.0 >= 2.76' 'yyjson >= 0.13.0'
@@ -38,7 +38,7 @@ TABLE := $(BUILD)/table.o $(BUILD)/table-html.o $(BUILD)/html.o
 TABLE_TESTS := $(BUILD)/test-table $(BUILD)/test-table-html $(BUILD)/test-table-actions
 GUI := $(BUILD)/html-view.o $(BUILD)/table-view.o $(BUILD)/resources.o $(BUILD)/window.o $(BUILD)/page.o $(BUILD)/commands.o $(BUILD)/editor.o $(BUILD)/cell-menu.o $(BUILD)/quick-bar.o $(BUILD)/assist.o $(BUILD)/execution.o \
        $(BUILD)/control.o $(BUILD)/range-control.o $(BUILD)/widgets.o $(BUILD)/table-actions.o \
-       $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/slides.o $(BUILD)/report.o $(BUILD)/report-ui.o \
+       $(BUILD)/interaction.o $(BUILD)/presentation.o $(BUILD)/deck.o $(BUILD)/slide-settings.o $(BUILD)/slides.o $(BUILD)/report.o $(BUILD)/report-ui.o \
        $(BUILD)/report-media.o $(BUILD)/report-static.o $(BUILD)/pdf.o $(BUILD)/pdf-markdown.o $(BUILD)/pdf-table.o \
        $(BUILD)/find.o $(BUILD)/outline.o $(BUILD)/structure.o $(BUILD)/recovery.o $(BUILD)/draft.o $(BUILD)/displays.o \
        $(BUILD)/image.o $(BUILD)/animation.o $(BUILD)/viewer.o $(BUILD)/plot-export.o $(BUILD)/guides.o $(BUILD)/results.o $(BUILD)/markdown.o $(BUILD)/tex.o
@@ -52,6 +52,8 @@ KERNEL ?= python3
 APP := $(BUILD)/iocaste
 CLI := $(BUILD)/iocaste-cli
 TEST := $(BUILD)/test-notebook
+DECK_TEST := $(BUILD)/test-deck
+SLIDE_SETTINGS_TEST := $(BUILD)/test-slide-settings
 GUI_TEST := $(BUILD)/test-gui
 COPY_TEST := $(BUILD)/test-math-copy
 RUN_TEST := $(BUILD)/test-run
@@ -98,7 +100,7 @@ $(BUILD)/test-%.o: tests/test-%.c | $(BUILD)
 $(BUILD)/cli.o: src/main.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-DESKTOP_OBJECTS := $(BUILD)/main.o $(filter-out $(BUILD)/table-actions.o $(BUILD)/draft.o $(BUILD)/displays.o $(BUILD)/report-static.o,$(GUI)) $(BUILD)/test-table-live.o \
+DESKTOP_OBJECTS := $(BUILD)/main.o $(filter-out $(BUILD)/deck.o $(BUILD)/slide-settings.o $(BUILD)/table-actions.o $(BUILD)/draft.o $(BUILD)/displays.o $(BUILD)/report-static.o,$(GUI)) $(BUILD)/test-table-live.o \
                    $(addsuffix .o,$(GUI_TESTS)) $(BUILD)/test-control.o $(BUILD)/test-range-control.o $(BUILD)/m10-lifetime.o
 $(DESKTOP_OBJECTS): | check-cyllene
 $(DESKTOP_OBJECTS): CPPFLAGS += -DIOC_DESKTOP $(GUI_FLAGS)
@@ -209,6 +211,12 @@ check-live: $(LIVE_TESTS)
 $(CLI): $(BUILD)/cli.o $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(SLIDE_SETTINGS_TEST): $(BUILD)/test-slide-settings.o $(BUILD)/slide-settings.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+$(DECK_TEST): $(BUILD)/test-deck.o $(BUILD)/deck.o $(MODEL)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 $(TEST): $(BUILD)/test-notebook.o $(MODEL)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -235,10 +243,12 @@ $(DISPLAY_TEST): $(BUILD)/test-displays.o $(BUILD)/displays.o $(OUTPUT) $(MODEL)
 $(TABLE_TESTS): $(BUILD)/%: $(BUILD)/%.o $(TABLE) $(BUILD)/table-actions.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-check: $(TEST) $(OUTPUT_TEST) $(MESH_TEST) $(DRAFT_TEST) $(DISPLAY_TEST) $(TABLE_TESTS) $(STATIC_TEST) check-cli-version
+check: $(TEST) $(DECK_TEST) $(SLIDE_SETTINGS_TEST) $(OUTPUT_TEST) $(MESH_TEST) $(DRAFT_TEST) $(DISPLAY_TEST) $(TABLE_TESTS) $(STATIC_TEST) check-cli-version
 	$(STATIC_TEST)
 	set -e; for test in $(TABLE_TESTS); do "$$test"; done
 	$(TEST)
+	$(DECK_TEST)
+	$(SLIDE_SETTINGS_TEST)
 	$(DRAFT_TEST)
 	$(DISPLAY_TEST)
 	$(OUTPUT_TEST)
@@ -293,7 +303,7 @@ clean:
 -include $(addsuffix .d,$(DRIVERS)) $(BUILD)/n8-ui.d $(BUILD)/n8-checks.d $(BUILD)/w5-recovery.d
 -include $(addsuffix .d,$(TABLE_TESTS)) $(BUILD)/test-table-live.d $(STATIC_TEST).d
 -include $(BUILD)/m10-lifetime.d $(DRAFT_TEST).d $(DISPLAY_TEST).d $(MODEL:.o=.d) $(GUI:.o=.d) $(OUTPUT:.o=.d) $(BUILD)/main.d $(BUILD)/cli.d \
-         $(BUILD)/test-notebook.d $(addsuffix .d,$(GUI_TESTS)) $(BUILD)/test-control.d $(BUILD)/test-range-control.d $(BUILD)/test-output.d $(BUILD)/mesh.d $(BUILD)/test-mesh.d
+         $(BUILD)/test-notebook.d $(DECK_TEST).d $(SLIDE_SETTINGS_TEST).d $(addsuffix .d,$(GUI_TESTS)) $(BUILD)/test-control.d $(BUILD)/test-range-control.d $(BUILD)/test-output.d $(BUILD)/mesh.d $(BUILD)/test-mesh.d
 
 DIST_NAME := iocaste
 include packaging/release.mk

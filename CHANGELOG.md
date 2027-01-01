@@ -1,7 +1,10 @@
 # Changelog
 
 ## Unreleased
-- [Present by Headings](docs/GUIDE.md#present-by-headings) opens a fullscreen, read-only snapshot. Press **F5** from the start or **Shift+F5** from the active cell. Slides wait for images and equations before switching. Presentation zoom adapts to the screen width and stays consistent across slides. Use **Up/Down** to scroll and **Left/Right** to change slides. No kernel or slide authoring required.
+
+- Open [Cell Actions](docs/GUIDE.md#editing-cells) by right-clicking either margin beside a cell, its number or unselected Markdown preview text. Source editors and selected text keep their native menus without an extra submenu.
+- [Present a notebook](docs/GUIDE.md#presenting-a-notebook) offline with **F5** or start at the active cell with **Shift+F5**. Follow Jupyter slides, subslides and incremental reveals, or use Markdown headings. Slides wait for images and equations, keep a consistent zoom and restore your place when stepping back.
+- [Mark cells](docs/GUIDE.md#marking-cells) from the cell menu or optional gutter buttons. Undo role changes, keep notes and skipped cells excluded on split, and refuse merges that would lose boundaries or change what the audience sees.
 
 ## 0.2.0 — Beta (2026-12-31)
 ### Editing and navigation

@@ -69,6 +69,20 @@ struct IocCells {
     Backing *spacing;
 };
 
+/* Keep only the marker, never a reference to the whole old file. Each ASCII
+ * character of the longest accepted role can occupy a six-byte JSON escape. */
+typedef struct {
+    const char *type; /* Normalized, static. */
+    gboolean slideshow;
+    char json[6 * (sizeof "fragment" - 1) + 3]; /* Empty if slide_type was absent. */
+} Slide;
+
+struct IocSlideEdit {
+    const IocCell *cell;
+    const char *expected;
+    Slide swap;
+};
+
 struct IocCell {
     IocNotebook *book; /* NULL while detached. */
     Backing *backing;  /* Pins base and its exact bytes independently of the live book. */
@@ -81,6 +95,7 @@ struct IocCell {
     gsize lines;
     Execution execution;
     Backing *override;  /* Pins execution.outputs when it differs from base. */
+    Slide *slide;       /* Only when the exact marker differs from base. */
     guint64 execution_revision;
     guint64 revision;
 };
@@ -97,6 +112,7 @@ static void cell_free(gpointer data)
     IocCell *cell = data;
     g_free(cell->kind);
     g_free(cell->id);
+    g_free(cell->slide);
     if (cell->source)
         g_string_free(cell->source, TRUE);
     if (cell->edit)
@@ -130,6 +146,8 @@ static const char *c_string(yyjson_val *value)
  * decoded keys, including escaped spellings and embedded NULs. */
 static gboolean unique_fields(yyjson_val *object)
 {
+    if (yyjson_obj_size(object) < 2)
+        return TRUE;
     g_autoptr(GHashTable) seen = g_hash_table_new_full(g_bytes_hash, g_bytes_equal,
                                                        (GDestroyNotify)g_bytes_unref, NULL);
     size_t i, n;
@@ -441,7 +459,7 @@ gboolean ioc_notebook_is_dirty(const IocNotebook *book)
         return FALSE;
     for (guint i = 0; i < book->cells->len; i++) {
         IocCell *cell = ioc_notebook_cell(book, i);
-        if (cell->backing != book->backing || cell->slot != i || cell->edit || cell->override)
+        if (cell->backing != book->backing || cell->slot != i || cell->edit || cell->override || cell->slide)
             return TRUE;
     }
     return FALSE;
@@ -709,17 +727,42 @@ static yyjson_val *cell_metadata(const IocCell *cell)
     return yyjson_obj_get(cell->base, "metadata");
 }
 
-const char *ioc_cell_slide_type(const IocCell *cell)
+static const char *slide_type(const char *type)
+{
+    static const char *const roles[] = { "-", "slide", "subslide", "fragment", "notes", "skip" };
+    if (!type)
+        return NULL;
+    if (!*type)
+        return "-";
+    for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
+        if (g_str_equal(type, roles[i]))
+            return roles[i];
+    }
+    return NULL;
+}
+
+static const char *saved_slide_type(const IocCell *cell)
 {
     yyjson_val *meta = cell_metadata(cell);
     yyjson_val *slides = yyjson_obj_get(meta, "slideshow");
-    if (!slides)
-        return "-";
     /* Never let an ambiguous marker turn an excluded cell into audience content. */
-    if (!yyjson_is_obj(slides) || !unique_fields(meta) || !unique_fields(slides))
+    if (!unique_fields(meta) || (slides && (!yyjson_is_obj(slides) || !unique_fields(slides))))
         return NULL;
     yyjson_val *role = yyjson_obj_get(slides, "slide_type");
-    return role ? c_string(role) : "-";
+    return role ? slide_type(c_string(role)) : "-";
+}
+
+const char *ioc_cell_slide_type(const IocCell *cell)
+{
+    return cell->slide ? cell->slide->type : saved_slide_type(cell);
+}
+
+gboolean ioc_cell_raw_plain(const IocCell *cell)
+{
+    yyjson_val *meta = cell_metadata(cell);
+    yyjson_val *mime = yyjson_obj_get(meta, "raw_mimetype");
+    return g_str_equal(cell->kind, "raw") && unique_fields(meta) &&
+           (!mime || yyjson_equals_str(mime, "") || yyjson_equals_str(mime, "text/plain"));
 }
 
 guint64 ioc_cell_revision(const IocCell *cell)
@@ -735,6 +778,20 @@ gboolean ioc_cell_editable(const IocCell *cell)
 gboolean ioc_cell_deletable(const IocCell *cell)
 {
     return !yyjson_is_false(yyjson_obj_get(cell_metadata(cell), "deletable"));
+}
+
+gboolean ioc_cell_check_visibility(const IocCell *cell, guint index, GError **error)
+{
+    yyjson_val *jupyter = yyjson_obj_get(cell_metadata(cell), "jupyter");
+    yyjson_val *source = yyjson_obj_get(jupyter, "source_hidden");
+    yyjson_val *outputs = yyjson_obj_get(jupyter, "outputs_hidden");
+    if ((jupyter && (!yyjson_is_obj(jupyter) || !unique_fields(jupyter))) ||
+        (source && !yyjson_is_bool(source)) || (outputs && !yyjson_is_bool(outputs))) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "Cell %u has malformed or ambiguous saved visibility", index + 1);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 gboolean ioc_cell_outputs_hidden(const IocCell *cell)
@@ -915,6 +972,7 @@ IocNotebook *ioc_notebook_snapshot(const IocNotebook *book)
         frozen->book = copy;
         frozen->kind = g_strdup(cell->kind);
         frozen->id = g_strdup(cell->id);
+        frozen->slide = g_memdup2(cell->slide, sizeof(Slide));
         /* A read-only snapshot never needs the pre-edit decoded source. */
         if (cell->edit) {
             frozen->source = NULL;
@@ -967,6 +1025,7 @@ gsize ioc_cells_size(const IocCells *cells)
             continue;
         if (!charge(&left, sizeof *cell + strlen(cell->kind) + 1, 1) ||
             (cell->id && !charge(&left, strlen(cell->id) + 1, 1)) ||
+            (cell->slide && !charge(&left, sizeof(Slide), 1)) ||
             (cell->source && !charge(&left, cell->source->allocated_len + sizeof(GString), 1)) ||
             (cell->edit && !charge(&left, cell->edit->allocated_len + sizeof(GString), 1)) ||
             !charge_backing(&left, seen, cell->backing) || !charge_backing(&left, seen, cell->override))
@@ -1015,6 +1074,8 @@ gboolean ioc_notebook_snapshot_fits(const IocNotebook *book, gsize limit)
             if (!charge(&limit, raw.end - raw.start, 1) || !charge(&limit, 48, 1))
                 return FALSE;
         }
+        if (cell->slide && !charge(&limit, 32 + sizeof cell->slide->json, 1))
+            return FALSE;
         if (cell->override && (!charge(&limit, 64, 1) || !charge(&limit, cell->override->length, 1)))
             return FALSE;
         if (cell->edit) {
@@ -1161,34 +1222,121 @@ static gboolean split_array(Span raw, Span *items, gsize n)
     return consume(&raw, ']') && raw.start == raw.end;
 }
 
+static gboolean member_span(Span input, yyjson_val *object, yyjson_val *wanted, Span *result)
+{
+    if (!consume(&input, '{'))
+        return FALSE;
+    size_t i, n;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(object, i, n, key, value) {
+        Span name, member;
+        if ((i && !consume(&input, ',')) || !take_value(&input, &name) ||
+            !consume(&input, ':') || !take_value(&input, &member))
+            return FALSE;
+        if (value == wanted) {
+            *result = member;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /* Cache spans once per immutable document. A range may later contain cells
  * from several saves, and a clipboard copy need not scan unrelated cells. */
 static gboolean index_cells(Backing *backing, yyjson_val *cells)
 {
     Span input = { backing->bytes, backing->bytes + backing->length };
     yyjson_val *root = yyjson_doc_get_root(backing->json);
-    if (root == cells) {
-        if (!take_value(&input, &backing->array))
-            return FALSE;
-    } else {
-        if (!consume(&input, '{'))
-            return FALSE;
-        size_t i, n;
-        yyjson_val *key, *value;
-        yyjson_obj_foreach(root, i, n, key, value) {
-            Span name, member;
-            if ((i && !consume(&input, ',')) || !take_value(&input, &name) ||
-                !consume(&input, ':') || !take_value(&input, &member))
-                return FALSE;
-            if (value == cells) {
-                backing->array = member;
-                break;
-            }
-        }
-    }
+    gboolean found = root == cells ? take_value(&input, &backing->array) :
+                     member_span(input, root, cells, &backing->array);
+    if (!found)
+        return FALSE;
     backing->n_slots = yyjson_arr_size(cells);
     backing->slots = g_new(Span, backing->n_slots);
     return split_array(backing->array, backing->slots, backing->n_slots);
+}
+
+static gboolean slide_baseline(IocCell *cell, Slide *saved, GError **error)
+{
+    if (!can_edit(cell->book, error))
+        return FALSE;
+    if (!ioc_cell_editable(cell)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Cell is not editable");
+        return FALSE;
+    }
+    yyjson_val *meta = cell_metadata(cell);
+    yyjson_val *slides = yyjson_obj_get(meta, "slideshow");
+    yyjson_val *role = yyjson_obj_get(slides, "slide_type");
+    *saved = (Slide){ .type = saved_slide_type(cell), .slideshow = slides != NULL };
+    if (!saved->type) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                            "Unknown, malformed or ambiguous slideshow marker");
+        return FALSE;
+    }
+    if (!role)
+        return TRUE;
+    Span raw;
+    if (!member_span(cell_span(cell), cell->base, meta, &raw) ||
+        !member_span(raw, meta, slides, &raw) || !member_span(raw, slides, role, &raw) ||
+        (gsize)(raw.end - raw.start) >= sizeof saved->json) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not preserve original slideshow marker");
+        return FALSE;
+    }
+    memcpy(saved->json, raw.start, raw.end - raw.start);
+    return TRUE;
+}
+
+static Slide replace_slide(IocCell *cell, const Slide *saved, Slide next)
+{
+    Slide old = cell->slide ? *cell->slide : *saved;
+    g_clear_pointer(&cell->slide, g_free);
+    if (next.slideshow != saved->slideshow || !g_str_equal(next.json, saved->json))
+        cell->slide = g_memdup2(&next, sizeof next);
+    input_changed(cell->book);
+    return old;
+}
+
+static Slide new_slide(const char *type)
+{
+    Slide slide = { .type = type, .slideshow = TRUE };
+    g_snprintf(slide.json, sizeof slide.json, "\"%s\"", g_str_equal(type, "-") ? "" : type);
+    return slide;
+}
+
+gboolean ioc_cell_set_slide_type(IocCell *cell, const char *type, IocSlideEdit **undo, GError **error)
+{
+    type = slide_type(type);
+    if (!type || (undo && *undo)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid slideshow edit");
+        return FALSE;
+    }
+    Slide saved;
+    if (!slide_baseline(cell, &saved, error))
+        return FALSE;
+    if (g_str_equal(type, cell->slide ? cell->slide->type : saved.type))
+        return TRUE;
+    Slide next = !g_str_equal(type, "-") && g_str_equal(type, saved.type) ? saved : new_slide(type);
+    Slide old = replace_slide(cell, &saved, next);
+    if (undo) {
+        *undo = g_new(IocSlideEdit, 1);
+        **undo = (IocSlideEdit){ cell, next.type, old };
+    }
+    return TRUE;
+}
+
+gboolean ioc_cell_swap_slide_type(IocCell *cell, IocSlideEdit *edit, GError **error)
+{
+    Slide saved;
+    if (!slide_baseline(cell, &saved, error))
+        return FALSE;
+    if (!edit || edit->cell != cell ||
+        !g_str_equal(edit->expected, cell->slide ? cell->slide->type : saved.type)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Stale slideshow edit");
+        return FALSE;
+    }
+    edit->expected = edit->swap.type;
+    edit->swap = replace_slide(cell, &saved, edit->swap);
+    return TRUE;
 }
 
 static void array_separator(GString *out, Span raw, const Span *items, gsize n, gsize i)
@@ -1275,6 +1423,20 @@ static gboolean write_literal(GString *out, Span raw, yyjson_val *base, gconstpo
     return TRUE;
 }
 
+static gboolean write_slideshow(GString *out, Span raw, yyjson_val *base, gconstpointer data)
+{
+    const Slide *slide = data;
+    Field role = { "slide_type", *slide->json ? write_literal : NULL, slide->json };
+    return write_object(out, raw, base, &role, 1);
+}
+
+static gboolean write_cell_metadata(GString *out, Span raw, yyjson_val *base, gconstpointer data)
+{
+    const Slide *slide = data;
+    Field slides = { "slideshow", slide && slide->slideshow ? write_slideshow : NULL, slide };
+    return write_object(out, raw, base, &slides, 1);
+}
+
 static gboolean write_outputs(GString *out, Span raw, yyjson_val *base, gconstpointer data)
 {
     const IocCell *cell = data;
@@ -1303,7 +1465,7 @@ static gboolean write_cell(GString *out, const IocCell *cell, const char *target
 {
     Span raw = cell_span(cell);
     gboolean new_id = cell->id && !yyjson_equals_str(yyjson_obj_get(cell->base, "id"), cell->id);
-    if (cell->base && !target && !new_id && !cell->edit && !cell->override) {
+    if (cell->base && !target && !new_id && !cell->edit && !cell->override && !cell->slide) {
         g_string_append_len(out, raw.start, raw.end - raw.start);
         return TRUE;
     }
@@ -1316,8 +1478,8 @@ static gboolean write_cell(GString *out, const IocCell *cell, const char *target
         fields[n++] = (Field){ "cell_type", write_name, kind };
     if (new_id)
         fields[n++] = (Field){ "id", write_name, cell->id };
-    if (!cell->base)
-        fields[n++] = (Field){ "metadata", write_literal, "{}" };
+    if (!cell->base || cell->slide)
+        fields[n++] = (Field){ "metadata", write_cell_metadata, cell->slide };
     if (target && code)
         fields[n++] = (Field){ .name = "attachments" };
     char number[32] = "null";
@@ -1437,6 +1599,12 @@ static gboolean can_transform(const IocCell *cell, guint index, const char *targ
                     "Cell %u has an unknown type; select only code, markdown or raw cells", index + 1);
         return FALSE;
     }
+    gboolean editable = ioc_cell_editable(cell);
+    if (!editable || (later && !ioc_cell_deletable(cell))) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                    editable ? "Cell %u cannot be deleted" : "Cell %u is not editable", index + 1);
+        return FALSE;
+    }
     yyjson_val *attachments = yyjson_obj_get(cell->base, "attachments");
     if (attachments && (!yyjson_is_obj(attachments) ||
         (yyjson_obj_size(attachments) && (later || g_str_equal(target, "code"))))) {
@@ -1456,11 +1624,6 @@ static gboolean can_transform(const IocCell *cell, guint index, const char *targ
     }
     if (!later)
         return TRUE;
-    if (yyjson_obj_size(cell_metadata(cell))) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                    "Cell %u has metadata; move it to the first cell before merging", index + 1);
-        return FALSE;
-    }
     size_t i, n;
     yyjson_val *key, *value;
     yyjson_obj_foreach(cell->base, i, n, key, value) {
@@ -1477,8 +1640,94 @@ static gboolean can_transform(const IocCell *cell, guint index, const char *targ
     return TRUE;
 }
 
+/* The second half of a split and every absorbed cell of a merge must
+ * continue the first cell with the same exclusion, visibility and raw target. */
+typedef struct {
+    const char *role, *mime;
+    yyjson_val *source_hidden, *outputs_hidden;
+} Continuation;
+
+static gboolean check_continuation(const IocCell *cell, guint index, gboolean later,
+                                   Continuation *tail, GError **error)
+{
+    const char *role = ioc_cell_slide_type(cell);
+    if (!role) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "Cell %u has an unknown, malformed or ambiguous slideshow marker", index + 1);
+        return FALSE;
+    }
+    if (!ioc_cell_check_visibility(cell, index, error))
+        return FALSE;
+    yyjson_val *meta = cell_metadata(cell);
+    yyjson_val *jupyter = yyjson_obj_get(meta, "jupyter");
+    yyjson_val *source = yyjson_obj_get(jupyter, "source_hidden");
+    yyjson_val *outputs = yyjson_obj_get(jupyter, "outputs_hidden");
+    yyjson_val *mime = g_str_equal(cell->kind, "raw") ? yyjson_obj_get(meta, "raw_mimetype") : NULL;
+    if (mime && !c_string(mime)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cell %u has an invalid raw MIME type", index + 1);
+        return FALSE;
+    }
+    if (!later) {
+        gboolean excluded = g_str_equal(role, "notes") || g_str_equal(role, "skip");
+        *tail = (Continuation){ excluded ? role : "-", c_string(mime), source, outputs };
+        return TRUE;
+    }
+    if (!g_str_equal(role, tail->role)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                    "Cell %u has slideshow role '%s'; merging requires '%s'", index + 1, role, tail->role);
+        return FALSE;
+    }
+    /* Distinguish an explicit false from an absent flag. */
+    if (yyjson_get_tag(source) != yyjson_get_tag(tail->source_hidden) ||
+        yyjson_get_tag(outputs) != yyjson_get_tag(tail->outputs_hidden)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                    "Cell %u has different saved source or output visibility", index + 1);
+        return FALSE;
+    }
+    if (g_strcmp0(c_string(mime), tail->mime)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Cell %u has a different raw MIME type", index + 1);
+        return FALSE;
+    }
+    /* Check the original containers, even when a pending edit supplies the
+     * effective role. Never discard a sibling or any unrelated metadata. */
+    yyjson_val *slides = yyjson_obj_get(meta, "slideshow");
+    gsize fields = (slides != NULL) + (jupyter != NULL) + (mime != NULL);
+    gsize flags = (source != NULL) + (outputs != NULL);
+    if (yyjson_obj_size(meta) != fields || yyjson_obj_size(jupyter) != flags ||
+        yyjson_obj_size(slides) != (yyjson_obj_get(slides, "slide_type") != NULL)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                    "Cell %u has metadata; move it to the first cell before merging", index + 1);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static gboolean write_visibility(GString *out, Span raw, yyjson_val *base, gconstpointer data)
+{
+    const Continuation *tail = data;
+    Field fields[] = {
+        { tail->source_hidden ? "source_hidden" : NULL, write_literal,
+          yyjson_is_true(tail->source_hidden) ? "true" : "false" },
+        { tail->outputs_hidden ? "outputs_hidden" : NULL, write_literal,
+          yyjson_is_true(tail->outputs_hidden) ? "true" : "false" },
+    };
+    return write_object(out, raw, base, fields, G_N_ELEMENTS(fields));
+}
+
+static gboolean write_continuation(GString *out, Span raw, yyjson_val *base, gconstpointer data)
+{
+    const Continuation *tail = data;
+    Slide slide = new_slide(tail->role);
+    Field fields[] = {
+        { g_str_equal(tail->role, "-") ? NULL : "slideshow", write_slideshow, &slide },
+        { tail->source_hidden || tail->outputs_hidden ? "jupyter" : NULL, write_visibility, tail },
+        { tail->mime ? "raw_mimetype" : NULL, write_name, tail->mime },
+    };
+    return write_object(out, raw, base, fields, G_N_ELEMENTS(fields));
+}
+
 static gboolean write_split_tail(GString *out, const IocNotebook *book, const IocCell *cell,
-                                  const GString *tail)
+                                  const GString *tail, const Continuation *metadata)
 {
     g_autoptr(GHashTable) ids = ids_except(book, 0, 0);
     g_autofree char *id = book->minor >= 5 ? fresh_id(ids) : NULL;
@@ -1492,7 +1741,7 @@ static gboolean write_split_tail(GString *out, const IocNotebook *book, const Io
     Field fields[] = {
         { "cell_type", write_name, cell->kind },
         { id ? "id" : NULL, write_name, id },
-        { "metadata", write_literal, "{}" },
+        { "metadata", write_continuation, metadata },
         { attachments ? "attachments" : NULL, write_literal, attachments },
         { code ? "execution_count" : NULL, write_literal, "null" },
         { code ? "outputs" : NULL, write_literal, "[]" },
@@ -1516,6 +1765,7 @@ IocCells *ioc_cells_transform(IocNotebook *book, guint first, guint n, const cha
     }
     IocCell *head = ioc_notebook_cell(book, first);
     const char *target = split || merge ? head->kind : operation;
+    Continuation tail = {0};
     for (guint i = 0; i < n; i++) {
         IocCell *cell = ioc_notebook_cell(book, first + i);
         if (merge && !g_str_equal(cell->kind, target)) {
@@ -1523,7 +1773,8 @@ IocCells *ioc_cells_transform(IocNotebook *book, guint first, guint n, const cha
                                 "Select cells of the same type to merge");
             return NULL;
         }
-        if (!can_transform(cell, first + i, target, merge && i, error))
+        if (!can_transform(cell, first + i, target, merge && i, error) ||
+            ((split || merge) && !check_continuation(cell, first + i, i != 0, &tail, error)))
             return NULL;
     }
 
@@ -1540,7 +1791,7 @@ IocCells *ioc_cells_transform(IocNotebook *book, guint first, guint n, const cha
         if (!write_cell(out, head, target, &left))
             goto failed;
         g_string_append_c(out, ',');
-        if (!write_split_tail(out, book, head, &right))
+        if (!write_split_tail(out, book, head, &right, &tail))
             goto failed;
     } else if (merge) {
         g_autoptr(GString) text = g_string_new(NULL);
@@ -1652,6 +1903,7 @@ static void install(IocNotebook *book, Backing *next, guint64 revision)
         cell->backing = g_atomic_rc_box_acquire(next);
         cell->base = value;
         cell->slot = i;
+        g_clear_pointer(&cell->slide, g_free);
         if (cell->edit) {
             if (cell->source)
                 g_string_free(cell->source, TRUE);

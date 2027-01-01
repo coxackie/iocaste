@@ -64,6 +64,7 @@ static void check_files(const char *share)
         {"docs/oscillations.ipynb", "doc/iocaste/docs"},
         {"docs/oscillations.webp", "doc/iocaste/docs"},
         {"docs/report.ipynb", "doc/iocaste/docs"},
+        {"docs/slides.ipynb", "doc/iocaste/docs"},
         {"LICENSE", "doc/iocaste"},
         {"data/bakoma/LICENSE_BAKOMA", "doc/iocaste/data/bakoma"},
     };

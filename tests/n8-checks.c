@@ -18,7 +18,7 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(yyjson_mut_doc, yyjson_mut_doc_free)
 #define FOURTH "Markdown cell 4 of 6, preview"
 #define FIND "Find in notebook"
 
-enum Sample { NORMAL, LONG_KERNEL, LOCKED_RAW, READING };
+enum Sample { NORMAL, LONG_KERNEL, LOCKED_RAW, READING, CELL_ACTIONS };
 
 static void notebook(const char *name, const char *theme, enum Sample variant)
 {
@@ -32,10 +32,11 @@ static void notebook(const char *name, const char *theme, enum Sample variant)
         "\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"first result\\n\"},"
         "{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":\"second result\\n\"}]},"
         "{\"id\":\"n8-2\",\"cell_type\":\"raw\",\"source\":\"raw text\",\"metadata\":%s},"
-        "{\"id\":\"n8-3\",\"cell_type\":\"markdown\",\"source\":\"# Bravo\",\"metadata\":{}},%s,"
+        "{\"id\":\"n8-3\",\"cell_type\":\"markdown\",\"source\":\"%s\",\"metadata\":{}},%s,"
         "{\"id\":\"n8-5\",\"cell_type\":\"code\",\"source\":\"locked\",\"execution_count\":null,\"outputs\":[],"
         "\"metadata\":{\"editable\":false,\"jupyter\":{\"source_hidden\":true}}}",
-        alpha, variant == LOCKED_RAW ? "{\"deletable\":false}" : "{}", answer);
+        alpha, variant == LOCKED_RAW ? "{\"deletable\":false}" : "{}",
+        variant == CELL_ACTIONS ? "Paragraph\\n\\nSee [Documentation](https://example.invalid/) here." : "# Bravo", answer);
     g_autofree char *json = g_strdup_printf("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":%s,\"cells\":[%s]}", metadata, cells);
     open_book(name, json, theme);
 }
@@ -230,9 +231,23 @@ static void navigation(void)
     close_book();
 }
 
+static void group_margin(const char *cell, gboolean right)
+{
+    Rect view = bounds(expect(NULL, "scroll pane")), card = bounds(expect(cell, "grouping"));
+    int start = right ? card.x + card.width : view.x;
+    int end = right ? view.x + view.width : card.x;
+    CHECK(start < end);
+    pointer_at((start + end) / 2, card.y + card.height / 2, 3, 0);
+    expect("Duplicate 3 Cells", "menu item");
+    key("Escape");
+    wait_gone("Duplicate 3 Cells", "menu item");
+    CHECK(state(expect(cell, "text"), ATSPI_STATE_FOCUSED));
+    expect("Cells 3–5 of 6", "label");
+}
+
 static void quick_actions(void)
 {
-    notebook("cell-actions", "light", NORMAL);
+    notebook("cell-actions", "light", CELL_ACTIONS);
     resize(640, 600);
     Node *source = expect(SECOND, "text");
     Node *raw = expect(RAW, "text");
@@ -245,7 +260,17 @@ static void quick_actions(void)
     CHECK(card.y + card.height <= button.y && button.y + button.height <= after.y);
     CHECK(before.x == after.x && before.y == after.y && before.width == after.width && before.height == after.height);
     shot("quick-actions");
+    pointer(expect("Paragraph", "label"), 3, 0);
+    expect("Preview Markdown", "menu item");
+    press("Escape", FOURTH, "grouping", NULL);
+    expect("Cell 4 of 6", "label");
     pointer(source, 1, 0);
+    pointer(source, 3, 0);
+    expect("Paste", "menu item");
+    g_autoptr(GPtrArray) editor = tree(NULL);
+    CHECK(!find(editor, "Cell Actions", "menu item"));
+    key("Escape");
+    wait_gone("Paste", "menu item");
     pointer(preview, 1, ControlMask);
     expect("2 of 6 selected", "label");
     pointer(raw, 1, ControlMask);
@@ -278,6 +303,16 @@ static void quick_actions(void)
     /* Undo can leave the first heading above the viewport. */
     pointer(expect("Code cell 5 of 6", "text"), 1, ControlMask | ShiftMask);
     expect("Cells 3–5 of 6", "label");
+    /* Use the wide margins outside the clamped column, clear of the scrollbar. */
+    resize(1280, 700);
+    group_margin(RAW, FALSE);
+    group_margin("Code cell 5 of 6", TRUE);
+    /* GTK exposes the label's link, but not its native popup, over AT-SPI. */
+    pointer(expect("See Documentation here.", "label"), 3, 0);
+    shot("markdown-link");
+    g_autoptr(GPtrArray) link = tree(NULL);
+    CHECK(!find(link, "Preview Markdown", "menu item") && !find(link, "Copy Cells", "menu item"));
+    key("Escape");
     key("Ctrl+Shift+r");
     expect("Exit Reading Mode", "label");
     pointer(expect("Raw", "label"), 0, 0);

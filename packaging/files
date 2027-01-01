@@ -21,6 +21,7 @@ docs/OUTPUTS.md
 docs/oscillations.ipynb
 docs/oscillations.webp
 docs/report.ipynb
+docs/slides.ipynb
 packaging/PKGBUILD.in
 packaging/README.md
 packaging/files
@@ -34,6 +35,8 @@ src/commands.c
 src/commands.h
 src/control.c
 src/control.h
+src/deck.c
+src/deck.h
 src/displays.c
 src/displays.h
 src/draft.c
@@ -91,6 +94,8 @@ src/report.c
 src/report.h
 src/results.c
 src/results.h
+src/slide-settings.c
+src/slide-settings.h
 src/slides.c
 src/storage.c
 src/storage.h
@@ -161,6 +166,7 @@ tests/roundtrip.c
 tests/stations.h
 tests/test-cell-menu.c
 tests/test-control.c
+tests/test-deck.c
 tests/test-displays.c
 tests/test-draft.c
 tests/test-find.c
@@ -181,6 +187,7 @@ tests/test-report.c
 tests/test-residency.c
 tests/test-rich-access.c
 tests/test-run.c
+tests/test-slide-settings.c
 tests/test-slides.c
 tests/test-structure.c
 tests/test-table-actions.c

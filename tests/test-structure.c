@@ -1,5 +1,6 @@
 /* Offline: build/broadway build/test-structure */
 #include "window.h"
+#include "recovery.h"
 #include "gui-wait.h"
 #include "test-tools.h"
 
@@ -1117,6 +1118,252 @@ static void stale_transform(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void role_state(IocWindow *w, const char *expected, gboolean editable)
+{
+    g_assert_cmpint(enabled(w, "slide-role"), ==, editable);
+    g_autoptr(GVariant) state = g_action_group_get_action_state(G_ACTION_GROUP(w), "slide-role");
+    g_assert_cmpstr(g_variant_get_string(state, NULL), ==, expected);
+}
+
+static void set_role(IocWindow *w, const char *role)
+{
+    g_assert_true(enabled(w, "slide-role"));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.slide-role", "s", role));
+    g_assert_null(dialog(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    role_state(w, role, TRUE);
+    g_assert_cmpstr(ioc_cell_slide_type(cell(w, w->selected)), ==, role);
+}
+
+static void slide_history(void)
+{
+    IocWindow *w = open_book(sample);
+    role_state(w, "-", TRUE);
+    set_role(w, "slide");
+    ioc_editor_focus(w, 2);
+    role_state(w, "-", TRUE);
+    Row code = row(w, 2);
+    GtkWidget *card = g_ptr_array_index(w->rows, 2);
+    ioc_editor_slide_markers(w, TRUE);
+    GtkWidget *marker = gtk_widget_get_first_child(gtk_widget_get_parent(card));
+    g_assert_true(gtk_widget_has_css_class(marker, "continue"));
+    GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
+    g_assert_nonnull(output);
+    yyjson_val *results = ioc_cell_outputs(code.cell);
+    guint64 epoch = w->structure_epoch;
+    GtkTextIter a, b;
+    gtk_text_buffer_get_iter_at_offset(code.buffer, &a, 1);
+    gtk_text_buffer_get_iter_at_offset(code.buffer, &b, 2);
+    gtk_text_buffer_select_range(code.buffer, &a, &b);
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(w));
+    set_role(w, "fragment");
+    g_assert_true(gtk_widget_has_css_class(marker, "fragment"));
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(w)) == focus);
+    g_assert_true(gtk_text_buffer_get_selection_bounds(code.buffer, &a, &b));
+    g_assert_cmpint(gtk_text_iter_get_offset(&a), ==, 1);
+    g_assert_cmpint(gtk_text_iter_get_offset(&b), ==, 2);
+    g_assert_cmpuint(ioc_cell_revision(code.cell), ==, 0);
+    saved_result(w, 2);
+    gtk_text_buffer_place_cursor(code.buffer, &a);
+    gtk_text_buffer_insert_at_cursor(code.buffer, "!", -1);
+    guint64 revision = ioc_cell_revision(code.cell);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 4);
+    ioc_editor_select_set(w, set, 4, 0);
+    action(w, "undo-cells"); /* No discard prompt, even with newer text. */
+    assert_set(w, set, 4, 0);
+    role_state(w, "-", FALSE);
+    g_assert_cmpstr(ioc_cell_slide_type(code.cell), ==, "-");
+    g_assert_true(gtk_widget_has_css_class(marker, "continue"));
+    ioc_editor_focus(w, 0);
+    action(w, "redo-cells");
+    selection(w, 0, 1);
+    role_state(w, "slide", TRUE);
+    g_assert_cmpstr(ioc_cell_slide_type(code.cell), ==, "fragment");
+    g_assert_true(gtk_widget_has_css_class(marker, "fragment"));
+    g_assert_cmpuint(ioc_cell_revision(code.cell), ==, revision);
+    g_assert_cmpuint(w->structure_epoch, ==, epoch);
+    same_row(w, 2, code);
+    g_assert_true(g_ptr_array_index(w->rows, 2) == card);
+    g_assert_true(g_object_get_data(G_OBJECT(card), "output") == output);
+    g_assert_true(ioc_cell_outputs(code.cell) == results);
+    g_assert_cmpstr(g_object_get_data(G_OBJECT(card), "output-source"), ==, "a🌍β");
+    content(w, 2, "code", "a!🌍β");
+    g_assert_true(gtk_text_buffer_get_can_undo(code.buffer));
+    gtk_text_buffer_undo(code.buffer);
+    saved_result(w, 2);
+    ioc_editor_focus(w, 2);
+    action(w, "clear");
+    action(w, "undo-cells");
+    no_result(w, 2);
+    set_role(w, "-"); /* A no-op must not replace the redo branch. */
+    g_assert_true(enabled(w, "redo-cells"));
+    action(w, "redo-cells");
+    no_result(w, 2);
+    role_state(w, "fragment", TRUE);
+    action(w, "undo-cells");
+    g_action_group_change_action_state(G_ACTION_GROUP(w), "slide-role", g_variant_new_string("subslide"));
+    role_state(w, "subslide", TRUE);
+    g_assert_cmpstr(ioc_cell_slide_type(code.cell), ==, "subslide");
+    g_assert_false(enabled(w, "redo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void slide_structure(void)
+{
+    IocWindow *w = open_book(sample);
+    ioc_editor_focus(w, 4);
+    IocCell *original = cell(w, 4);
+    set_role(w, "notes");
+    action(w, "move-up");
+    role_state(w, "notes", TRUE);
+    action(w, "duplicate");
+    order(w, "abce+d");
+    role_state(w, "notes", TRUE);
+    set_role(w, "skip");
+    g_assert_cmpstr(ioc_cell_slide_type(original), ==, "notes");
+    action(w, "undo-cells");
+    action(w, "undo-cells");
+    action(w, "undo-cells");
+    order(w, "abcde");
+    GtkTextIter cursor;
+    gtk_text_buffer_get_iter_at_offset(buffer(w, 4), &cursor, 1);
+    gtk_text_buffer_place_cursor(buffer(w, 4), &cursor);
+    action(w, "split");
+    role_state(w, "-", FALSE);
+    g_assert_cmpstr(ioc_cell_slide_type(cell(w, 5)), ==, "notes");
+    action(w, "merge");
+    role_state(w, "notes", TRUE);
+    content(w, 4, "raw", "e\nnd");
+    action(w, "undo-cells");
+    action(w, "undo-cells");
+    g_assert_true(cell(w, 4) == original);
+    action(w, "undo-cells");
+    role_state(w, "-", TRUE);
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_false(enabled(w, "undo-cells"));
+    action(w, "redo-cells");
+    role_state(w, "notes", TRUE);
+    ioc_editor_reset(w, ioc_notebook_new());
+    role_state(w, "-", TRUE);
+    g_assert_false(enabled(w, "undo-cells"));
+    g_assert_false(enabled(w, "redo-cells"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void reject_role(IocWindow *w, const char *target)
+{
+    guint64 revision = ioc_notebook_revision(w->book);
+    GAction *act = g_action_map_lookup_action(G_ACTION_MAP(w), "slide-role");
+    g_autoptr(GVariant) before = g_action_get_state(act);
+    g_action_activate(act, g_variant_new_string(target));
+    g_action_change_state(act, g_variant_new_string(target));
+    g_autoptr(GVariant) after = g_action_get_state(act);
+    g_assert_true(g_variant_equal(before, after));
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+}
+
+static void slide_guards(void)
+{
+    IocWindow *w = open_book("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"cell_type\":\"markdown\",\"metadata\":{\"slideshow\":{\"slide_type\":\"slide\"}},\"source\":\"# A\"},"
+        "{\"cell_type\":\"raw\",\"metadata\":{\"editable\":false,\"slideshow\":{\"slide_type\":\"notes\"}},\"source\":[]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{\"slideshow\":{\"slide_type\":\"future\"}},\"source\":[]},"
+        "{\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"x\\u0000y\"},{\"cell_type\":\"future\",\"metadata\":{}}]}");
+    role_state(w, "slide", TRUE);
+    reject_role(w, "");
+    reject_role(w, "Slide");
+    reject_role(w, "future");
+    reject_role(w, "slide");
+    ioc_window_enable(w, "slide-role", FALSE);
+    reject_role(w, "fragment");
+    ioc_window_update(w);
+    action(w, "reading");
+    role_state(w, "slide", FALSE);
+    reject_role(w, "skip");
+    action(w, "reading");
+    role_state(w, "slide", TRUE);
+    GtkWidget *card = g_ptr_array_index(w->rows, 0);
+    g_object_set_data(G_OBJECT(card), "pending-edit", GINT_TO_POINTER(1));
+    reject_role(w, "skip"); /* Recheck even before the next action refresh. */
+    ioc_window_update(w);
+    role_state(w, "slide", FALSE);
+    g_object_set_data(G_OBJECT(card), "pending-edit", NULL);
+    ioc_editor_select_range(w, 0, 1);
+    role_state(w, "-", FALSE);
+    reject_role(w, "notes");
+    for (guint i = 1; i < 5; i++) {
+        ioc_editor_focus(w, i);
+        role_state(w, i == 1 ? "notes" : "-", FALSE);
+        reject_role(w, "fragment");
+    }
+    g_assert_false(enabled(w, "undo-cells"));
+    g_assert_false(ioc_window_needs_save(w));
+    g_assert_null(dialog(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static gboolean role_draft(const char *root, const char *json)
+{
+    g_autoptr(GDir) dir = g_dir_open(root, 0, NULL);
+    const char *id = dir ? g_dir_read_name(dir) : NULL;
+    if (!id)
+        return FALSE;
+    g_autofree char *path = g_build_filename(root, id, "record", NULL);
+    g_autofree char *bytes = NULL;
+    gsize length;
+    return g_file_get_contents(path, &bytes, &length, NULL) && length >= strlen(json) &&
+           g_str_equal(bytes + length - strlen(json), json);
+}
+
+static void slide_save(void)
+{
+    const char *before = "{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{},\"cells\":["
+        "{\"cell_type\":\"raw\",\"metadata\":{\"slideshow\":{\"owner\":1.20e400,\"slide_type\":\"n\\u006ftes\"}},\"source\":\"x\"}]}";
+    g_autofree char *dir = g_dir_make_tmp("iocaste-roles-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "roles.ipynb", NULL);
+    g_autofree char *root = g_build_filename(dir, "iocaste-drafts", NULL);
+    g_autoptr(IocDraftStore) store = ioc_draft_store_open_for_test(dir, NULL);
+    g_assert_nonnull(store);
+    IocWindow *w = open_book(before);
+    ioc_recovery_start(app, store);
+    WAIT_UNTIL(enabled(w, "drafts"));
+    Row original = row(w, 0);
+    role_state(w, "notes", TRUE);
+    set_role(w, "-");
+    g_assert_true(ioc_window_needs_save(w));
+    g_assert_true(g_str_has_prefix(gtk_window_get_title(GTK_WINDOW(w)), "• "));
+    g_autofree char *after = ioc_notebook_serialize(w->book, NULL);
+    g_assert_nonnull(strstr(after, "\"owner\":1.20e400,\"slide_type\":\"\""));
+    WAIT_UNTIL(role_draft(root, after));
+    ioc_window_save(w, path);
+    role_state(w, "-", FALSE);
+    reject_role(w, "skip");
+    WAIT_UNTIL(!w->busy && ioc_recovery_can_reuse(w));
+    g_assert_cmpstr(ioc_notebook_path(w->book), ==, path);
+    g_assert_false(ioc_window_needs_save(w));
+    action(w, "undo-cells");
+    role_state(w, "notes", TRUE);
+    g_assert_true(ioc_window_needs_save(w));
+    g_assert_false(ioc_recovery_can_reuse(w));
+    g_autofree char *undo = ioc_notebook_serialize(w->book, NULL);
+    g_assert_cmpstr(undo, ==, before);
+    action(w, "redo-cells");
+    role_state(w, "-", TRUE);
+    same_row(w, 0, original);
+    g_assert_false(ioc_window_needs_save(w));
+    WAIT_UNTIL(ioc_recovery_can_reuse(w));
+    g_autofree char *disk = NULL;
+    g_assert_true(g_file_get_contents(path, &disk, NULL, NULL));
+    g_assert_cmpstr(disk, ==, after);
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_object_set_data(G_OBJECT(app), "draft-store", NULL);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(root), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 static void history_limit(void)
 {
     IocWindow *w = open_book(sample);
@@ -1174,6 +1421,7 @@ static void permissions(void)
     g_assert_cmpint(enabled(w, "run"), ==, runnable);
     g_assert_false(enabled(w, "delete"));
     g_assert_false(enabled(w, "cut-cells"));
+    g_assert_true(enabled(w, "slide-role")); /* Deletion protection alone permits edits. */
     ioc_editor_focus(w, 2);
     g_assert_false(gtk_text_view_get_editable(GTK_TEXT_VIEW(ioc_editor_input(w, 2))));
     g_assert_false(enabled(w, "split"));
@@ -1240,5 +1488,9 @@ int main(int argc, char **argv)
     g_test_add_func("/structure/edited-inverse", edited_inverse);
     g_test_add_func("/structure/stale-transform", stale_transform);
     g_test_add_func("/structure/history-limit", history_limit);
+    g_test_add_func("/structure/slide-history", slide_history);
+    g_test_add_func("/structure/slide-structure", slide_structure);
+    g_test_add_func("/structure/slide-guards", slide_guards);
+    g_test_add_func("/structure/slide-save", slide_save);
     return g_test_run();
 }

@@ -18,6 +18,8 @@ static const char *const commands[][N_FIELDS] = {
     { "reading", "Toggle Reading Mode" },
     { "present", "Present from Start" },
     { "present-here", "Present from Current Cell" },
+    { "present-headings", "Present by Headings" },
+    { "slide-markers", "Toggle Presentation Markers" },
     { "cell-numbers", "Toggle Cell Numbers" },
     { "line-numbers", "Toggle Code Line Numbers" },
     { "zoom-in", "Zoom In" },

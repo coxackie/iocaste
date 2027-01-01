@@ -38,6 +38,8 @@ typedef struct {
     GString *markup, *alt;
     /* Pango positions count visible UTF-8 bytes, not escaped markup bytes. */
     guint visible, math_start, n_formulas, total_formulas;
+    guint link_start;
+    GtkBitset *linked;
     Formula formulas[MAX_FORMULAS];
     guint image_depth;
     yyjson_val *attachments, *candidate;
@@ -88,6 +90,9 @@ static int flush(Markdown *md)
                                            (int)block->heading_level, -1);
         }
         gtk_label_set_markup(GTK_LABEL(widget), markup->str);
+        if (md->linked)
+            g_object_set_data_full(G_OBJECT(widget), "markdown-links", g_steal_pointer(&md->linked),
+                                   (GDestroyNotify)gtk_bitset_unref);
         if (block->style)
             gtk_widget_add_css_class(widget, block->style);
     }
@@ -288,6 +293,7 @@ static int enter_span(MD_SPANTYPE kind, void *detail, void *data)
             if (web_link(url)) {
                 if (++md->links > MAX_LINKS)
                     return 1;
+                md->link_start = md->visible;
                 g_string_append(md->markup, "<a href=\"");
                 append_escaped(md->markup, url, -1);
                 open = "\">";
@@ -348,7 +354,13 @@ static int leave_span(MD_SPANTYPE kind, void *detail, void *data)
         md->visible += md->alt->len + 2;
         md->image_end = md->markup->len;
     }
-    g_string_append(md->markup, md->closing[--md->spans]);
+    const char *close = md->closing[--md->spans];
+    if (kind == MD_SPAN_A && *close && md->visible > md->link_start) {
+        if (!md->linked)
+            md->linked = gtk_bitset_new_empty();
+        gtk_bitset_add_range(md->linked, md->link_start, md->visible - md->link_start);
+    }
+    g_string_append(md->markup, close);
     if (split_display(md, kind)) {
         md->blocks[md->depth].after_display = TRUE;
         return flush(md);
@@ -437,6 +449,7 @@ void ioc_markdown_show(GtkBox *preview, const IocCell *cell)
     Markdown md = { .blocks[0].box = preview, .markup = markup, .alt = alt,
                     .attachments = ioc_cell_attachments(cell) };
     if (source->len > MAX_SOURCE || md_parse(source->str, source->len, &parser, &md)) {
+        g_clear_pointer(&md.linked, gtk_bitset_unref);
         clear(preview);
         GtkWidget *notice = gtk_label_new("Markdown preview limited · Edit to see the full source");
         gtk_widget_add_css_class(notice, "dim-label");

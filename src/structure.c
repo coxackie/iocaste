@@ -15,13 +15,14 @@ typedef struct {
 
 typedef struct {
     Selection before, after;
-    /* A move transports one neighbour across the range, without replacing
-     * any live handles. Otherwise exchange just the affected cells. */
+    /* Moves and slideshow edits keep live handles. Other operations exchange
+     * just the affected cells. */
     guint from, to;
     guint first, live;
     gboolean edit_on_redo;
     const guint *indices; /* Borrows before.indices for Cut/Delete only. */
     IocCells *swap;
+    IocSlideEdit *slide;
     GPtrArray *sources; /* Local result provenance, never serialized. */
     guint64 revision;
     gsize bytes;
@@ -30,6 +31,9 @@ typedef struct {
 struct IocStructure {
     GQueue undo, redo;
     GdkClipboard *clipboard;
+    guint64 role_epoch;
+    guint role_index;
+    gboolean role_valid;
 };
 
 static Selection selection(IocWindow *self)
@@ -79,6 +83,7 @@ static void change_free(gpointer data)
     Change *change = data;
     g_free(change->before.indices);
     ioc_cells_free(change->swap);
+    g_free(change->slide);
     g_clear_pointer(&change->sources, g_ptr_array_unref);
     g_free(change);
 }
@@ -132,11 +137,24 @@ static void push(IocWindow *self, Change *change, gboolean redo)
     }
 }
 
+static void applied(IocWindow *self, Change *change, gboolean undo)
+{
+    push(self, change, undo);
+    if (change->slide) {
+        /* No splice or reselection: leave focus, text undo and live results alone. */
+        if (self->structure->role_index == change->first)
+            self->structure->role_index = G_MAXUINT;
+        ioc_editor_update_marker(self, change->first);
+        ioc_window_update(self);
+    } else {
+        select_cells(self, undo ? change->before : change->after);
+    }
+}
+
 static void record(IocWindow *self, Change *change)
 {
     g_queue_clear_full(&self->structure->redo, change_free);
-    push(self, change, FALSE);
-    select_cells(self, change->after);
+    applied(self, change, FALSE);
 }
 
 static gboolean available(IocWindow *self, const Change *change)
@@ -151,16 +169,49 @@ static gboolean available(IocWindow *self, const Change *change)
     return TRUE;
 }
 
+static gboolean role_input(IocWindow *self, guint index)
+{
+    GtkWidget *input = ioc_editor_input(self, index);
+    if (!GTK_IS_TEXT_VIEW(input) || !gtk_text_view_get_editable(GTK_TEXT_VIEW(input)) || !gtk_widget_get_sensitive(input))
+        return FALSE;
+    GtkWidget *card = g_ptr_array_index(self->rows, index);
+    return !g_object_get_data(G_OBJECT(card), "pending-edit");
+}
+
 static gboolean can_replay(IocWindow *self, GQueue *stack)
 {
     Change *change = g_queue_peek_head(stack);
-    return change && (change->from != change->to || available(self, change));
+    return change && (change->from != change->to || available(self, change)) &&
+           (!change->slide || role_input(self, change->first));
 }
 
 static const char *clipboard_cells(IocWindow *self)
 {
     GdkContentProvider *provider = gdk_clipboard_get_content(self->structure->clipboard);
     return provider ? g_object_get_data(G_OBJECT(provider), "iocaste-cells") : NULL;
+}
+
+static gboolean single_cell(IocWindow *self)
+{
+    return self->selected < self->rows->len && gtk_bitset_get_size(self->selection) == 1 &&
+           gtk_bitset_contains(self->selection, self->selected);
+}
+
+static void update_role(IocWindow *self, gboolean editable)
+{
+    IocStructure *s = self->structure;
+    guint index = single_cell(self) ? self->selected : G_MAXUINT;
+    /* Source/result edits and saves cannot change roles. Avoid validating
+     * metadata on every keystroke; splices, moves and resets advance the epoch. */
+    if (s->role_epoch != self->structure_epoch || s->role_index != index) {
+        const char *role = index == G_MAXUINT ? NULL : ioc_cell_slide_type(ioc_notebook_cell(self->book, index));
+        s->role_epoch = self->structure_epoch;
+        s->role_index = index;
+        s->role_valid = role != NULL;
+        GAction *action = g_action_map_lookup_action(G_ACTION_MAP(self), "slide-role");
+        g_simple_action_set_state(G_SIMPLE_ACTION(action), g_variant_new_string(role ? role : "-"));
+    }
+    ioc_window_enable(self, "slide-role", editable && s->role_valid && role_input(self, index));
 }
 
 void ioc_structure_update(IocWindow *self, gboolean ready)
@@ -205,6 +256,7 @@ void ioc_structure_update(IocWindow *self, gboolean ready)
     ioc_window_enable(self, "duplicate", change && selected);
     ioc_window_enable(self, "delete", deletable);
     ioc_window_enable(self, "convert", editable);
+    update_role(self, editable);
     ioc_window_enable(self, "split", editable && end == first + 1 && gtk_widget_is_visible(ioc_editor_input(self, first)));
     ioc_window_enable(self, "merge", editable && merge);
     ioc_window_enable(self, "undo-cells", change && can_replay(self, &self->structure->undo));
@@ -390,16 +442,21 @@ static void replay(IocWindow *self, gboolean redo)
     if (!can_replay(self, stack))
         return;
     Change *change = g_queue_peek_head(stack);
-    if (change->from != change->to) {
+    if (change->slide) {
+        IocCell *cell = ioc_notebook_cell(self->book, change->first);
+        g_autoptr(GError) error = NULL;
+        if (!ioc_cell_swap_slide_type(cell, change->slide, &error)) {
+            ioc_window_error(self, "Cannot Change Presentation Role", error->message);
+            return;
+        }
+    } else if (change->from != change->to) {
         if (!reorder(self, redo ? change->from : change->to, redo ? change->to : change->from))
             return;
     } else if (!exchange(self, change, redo && change->edit_on_redo)) {
         return;
     }
-    Selection target = redo ? change->after : change->before;
     g_queue_pop_head(stack);
-    push(self, change, !redo);
-    select_cells(self, target);
+    applied(self, change, !redo);
 }
 
 typedef struct {
@@ -471,16 +528,44 @@ static void ask(IocWindow *self, Change *pending, const char *id,
     adw_dialog_present(ADW_DIALOG(alert), GTK_WIDGET(self));
 }
 
+static gboolean can_change(IocWindow *self)
+{
+    return self->structure && self->book && !self->reading && !self->busy && !self->picker && !self->closing &&
+           !adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self));
+}
+
+static void slide_role(GSimpleAction *action, GVariant *state, gpointer data)
+{
+    IocWindow *self = data;
+    if (!g_action_get_enabled(G_ACTION(action)) || !can_change(self) || !single_cell(self))
+        return;
+    guint index = self->selected;
+    const char *role = g_variant_get_string(state, NULL);
+    /* The file accepts an empty reset spelling, but action targets use '-' only. */
+    if (!*role || !role_input(self, index) || ioc_execution_pending(self, g_ptr_array_index(self->rows, index)))
+        return;
+    IocSlideEdit *edit = NULL;
+    if (!ioc_cell_set_slide_type(ioc_notebook_cell(self->book, index), role, &edit, NULL) || !edit)
+        return;
+    Change *change = g_new0(Change, 1);
+    change->first = index;
+    change->live = 1;
+    change->slide = edit;
+    record(self, change);
+}
+
 static void history(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
     (void)parameter;
     IocWindow *self = data;
+    if (!can_change(self))
+        return;
     gboolean redo = g_str_equal(g_action_get_name(G_ACTION(action)), "redo-cells");
     GQueue *stack = redo ? &self->structure->redo : &self->structure->undo;
     if (!can_replay(self, stack))
         return;
     Change *change = g_queue_peek_head(stack);
-    for (guint i = 0; i < change->live; i++) {
+    for (guint i = 0; !change->slide && i < change->live; i++) {
         if (!ioc_cells_keeps(change->swap, i) &&
             ioc_cell_revision(ioc_notebook_cell(self->book, change_index(change, i))) > change->revision) {
             ask(self, NULL, redo ? "redo" : "undo",
@@ -608,8 +693,7 @@ static void clipboard_changed(GdkClipboard *clipboard, IocWindow *self)
 {
     (void)clipboard;
     if (self->structure && self->book)
-        ioc_window_enable(self, "paste-cells", !self->reading && !self->busy && !self->picker && !self->closing &&
-                          !adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)) && clipboard_cells(self));
+        ioc_window_enable(self, "paste-cells", can_change(self) && clipboard_cells(self));
 }
 
 void ioc_structure_setup(IocWindow *self)
@@ -627,6 +711,7 @@ void ioc_structure_setup(IocWindow *self)
         { .name = "delete", .activate = transform }, { .name = "split", .activate = transform },
         { .name = "merge", .activate = transform },
         { .name = "convert", .activate = transform, .parameter_type = "s" },
+        { .name = "slide-role", .parameter_type = "s", .state = "'-'", .change_state = slide_role },
     };
     g_action_map_add_action_entries(G_ACTION_MAP(self), actions, G_N_ELEMENTS(actions), self);
     self->structure = g_new0(IocStructure, 1);

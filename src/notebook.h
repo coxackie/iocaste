@@ -7,6 +7,8 @@
 typedef struct IocNotebook IocNotebook;
 typedef struct IocCell IocCell;
 typedef struct IocCells IocCells;
+typedef struct IocSlideEdit IocSlideEdit;
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocSlideEdit, g_free)
 
 IocNotebook *ioc_notebook_new(void);
 IocNotebook *ioc_notebook_open(const char *path, GError **error);
@@ -86,9 +88,11 @@ char *ioc_notebook_copy_cells(const IocNotebook *book, guint first, guint n, GEr
 char *ioc_notebook_copy_indices(const IocNotebook *book, const guint *indices, guint n, GError **error);
 IocCells *ioc_cells_paste(IocNotebook *book, const char *json, GError **error);
 /* code/markdown/raw, split (one cell, UTF-8 byte boundary), or merge (two
- * or more like cells). Split keeps metadata on the first half and makes
- * attachments available to both. Confirm discarding code results before
- * applying a split, merge or conversion out of code. */
+ * or more like cells). Split keeps metadata on the first half, carrying
+ * exclusions, visibility, raw target and attachments to the second. Merge
+ * keeps the first role and refuses incompatible or lossy combinations.
+ * Confirm discarding code results before applying a split, merge or conversion
+ * out of code. */
 IocCells *ioc_cells_transform(IocNotebook *book, guint first, guint n, const char *operation,
                               gsize byte_offset, GError **error);
 
@@ -98,10 +102,21 @@ const char *ioc_cell_id(const IocCell *cell);
 guint64 ioc_cell_revision(const IocCell *cell);
 gboolean ioc_cell_editable(const IocCell *cell);
 gboolean ioc_cell_deletable(const IocCell *cell);
+/* Require unambiguous Jupyter visibility before projection or structural edits. */
+gboolean ioc_cell_check_visibility(const IocCell *cell, guint index, GError **error);
 gboolean ioc_cell_outputs_hidden(const IocCell *cell);
 gboolean ioc_cell_source_hidden(const IocCell *cell);
-/* Borrowed standard slideshow marker, "-" if absent, NULL if ambiguous or malformed. */
+/* Borrowed slide/subslide/fragment/notes/skip, "-" for absent, "" or "-",
+ * NULL for malformed, ambiguous or unknown markers. */
 const char *ioc_cell_slide_type(const IocCell *cell);
+/* Only raw cells with unambiguous absent, empty or text/plain raw_mimetype. */
+gboolean ioc_cell_raw_plain(const IocCell *cell);
+/* In-place, without changing source/result revision. Both "-" and "" choose
+ * Continue (written as "" on change). Optional *undo must start NULL; it stays
+ * NULL on failure or no-op. Keep the token for this same cell in history order,
+ * swap for both undo and redo (also across saves), and g_free when discarded. */
+gboolean ioc_cell_set_slide_type(IocCell *cell, const char *type, IocSlideEdit **undo, GError **error);
+gboolean ioc_cell_swap_slide_type(IocCell *cell, IocSlideEdit *edit, GError **error);
 /* Borrowed until the next source edit. Unknown cell types have no editable
  * source. Use the length, not strlen: JSON strings can contain U+0000. */
 const GString *ioc_cell_source(const IocCell *cell);
