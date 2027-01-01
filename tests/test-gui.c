@@ -1451,6 +1451,7 @@ static void grouped_refresh(void)
     IocResultGroup *group = ioc_result_group_new();
     g_autoptr(GPtrArray) slots = group_slots("superseded");
     g_object_set_data(G_OBJECT(slots->pdata[1]), "revision", GUINT_TO_POINTER(1));
+    g_object_set_data(G_OBJECT(slots->pdata[1]), "ioc-preview", "same");
     ioc_result_group_stage(group, box, slots);
     ioc_result_group_hold(group);
     ioc_result_ready(slots->pdata[2]);
@@ -1482,6 +1483,82 @@ static void grouped_refresh(void)
     ioc_result_group_render(group, box, blocks);
     g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(gtk_widget_get_last_child(box))), ==, "complete");
     ioc_result_group_free(group);
+}
+
+static void preview_budget(gconstpointer data)
+{
+    gboolean shorten = GPOINTER_TO_INT(data);
+    IocWindow *window = open_window(NULL);
+    for (guint i = 0; i < 2; i++)
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(window), "win.insert", "s", "code"));
+    GtkWidget *live = window->rows->pdata[0], *patched = window->rows->pdata[1];
+    IocCell *cell = ioc_notebook_cell(window->book, 1);
+    g_autoptr(GtkWidget) box = g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+    IocResultGroup *group = ioc_result_group_new();
+    g_autoptr(IocOutput) out = ioc_output_new();
+    /* Eight bytes fit P but not the ten-byte quoted JSON. Neither is truncated. */
+    g_autofree char *fill = g_strnfill(IOC_OUTPUT_PREVIEW_LIMIT - 8, 'x');
+    static const char format[] = "{\"transient\":{\"display_id\":\"first\"},\"data\":{\"text/plain\":\"%s\"}}";
+    g_autofree char *large = g_strdup_printf(format, fill);
+    g_autofree char *small = g_strdup_printf(format, "x");
+    g_assert_true(ioc_output_push(out, "display_data", shorten ? large : small, NULL));
+    const char *bundle = "{\"data\":{\"application/json\":\"abcdefgh\",\"text/plain\":\"P\"}}";
+    for (guint i = 0; i < 3; i++)
+        g_assert_true(ioc_output_push(out, "display_data", bundle, NULL));
+    g_autofree char *svg = g_strdup_printf("{\"data\":{\"image/svg+xml\":\"%s\",\"text/plain\":\"alt\"}}", sample_svg);
+    g_assert_true(ioc_output_push(out, "display_data", svg, NULL));
+
+    g_autofree char *before = ioc_output_json(out);
+    g_assert_true(ioc_cell_set_execution(cell, NULL, before, NULL));
+    ioc_results_show(live, NULL, out);
+    ioc_results_show(patched, cell, NULL);
+    g_autoptr(GPtrArray) initial = ioc_output_blocks(out, TRUE);
+    g_assert_false(((IocBlock *)initial->pdata[1])->truncated);
+    ioc_result_group_render(group, box, initial);
+    g_assert_true(ioc_result_group_pending(group));
+    const char *start = shorten ? "P" : "\"abcdefgh\"";
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(output_at(window, 0, 1))), ==, start);
+    g_assert_true(ioc_results_present(patched, cell, 2, "text/plain", "P"));
+    GtkWidget *chosen = output_at(window, 1, 2), *panel = output_at(window, 1, 3);
+    g_object_set_data(G_OBJECT(panel), "widget-panel", panel);
+    g_autoptr(GtkWidget) loading = g_object_ref(output_at(window, 1, 4));
+    g_assert_true(ioc_result_pending(loading));
+
+    g_assert_true(ioc_output_push(out, "update_display_data", shorten ? small : large, NULL));
+    g_autofree char *after = ioc_output_json(out);
+    g_assert_true(ioc_cell_set_execution(cell, NULL, after, NULL));
+    g_autoptr(GArray) changes = g_array_new(FALSE, FALSE, sizeof(guint));
+    guint first = 0;
+    g_array_append_val(changes, first);
+    ioc_results_show(live, NULL, out);
+    ioc_results_patch(G_OBJECT(patched), cell, changes);
+    g_assert_true(output_at(window, 1, 4) == loading);
+    g_assert_true(ioc_result_pending(loading));
+    g_autoptr(GPtrArray) updated = ioc_output_blocks(out, TRUE);
+    g_assert_false(((IocBlock *)updated->pdata[1])->truncated);
+    ioc_result_group_render(group, box, updated);
+    IocCell *other = ioc_notebook_cell(window->book, 2);
+    g_assert_true(ioc_cell_set_execution(other, NULL, after, NULL));
+    ioc_results_show(window->rows->pdata[2], other, NULL);
+    WAIT_UNTIL(!ioc_result_group_pending(group));
+    const char *fresh = gtk_label_get_text(GTK_LABEL(output_at(window, 2, 1)));
+    const char *running = gtk_label_get_text(GTK_LABEL(output_at(window, 0, 1)));
+    const char *saved = gtk_label_get_text(GTK_LABEL(output_at(window, 1, 1)));
+    const char *grouped = gtk_label_get_text(GTK_LABEL(gtk_widget_get_next_sibling(gtk_widget_get_first_child(box))));
+    g_test_message("fresh=%s, live=%s, patched=%s, grouped=%s", fresh, running, saved, grouped);
+    g_assert_cmpstr(fresh, ==, shorten ? "\"abcdefgh\"" : "P");
+    g_assert_cmpstr(running, ==, fresh);
+    g_assert_cmpstr(saved, ==, fresh);
+    g_assert_cmpstr(grouped, ==, fresh);
+    const char *mime;
+    g_assert_true(ioc_results_choice(patched, 2, &mime));
+    g_assert_cmpstr(mime, ==, "text/plain");
+    g_assert_true(output_at(window, 1, 2) == chosen);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(chosen)), ==, "P");
+    g_assert_true(output_at(window, 1, 3) == panel);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(panel)), ==, start);
+    ioc_result_group_free(group);
+    gtk_window_destroy(GTK_WINDOW(window));
 }
 
 /* An invalid surface can be declined synchronously (no GL) or by the mesh
@@ -1926,13 +2003,16 @@ static void markdown_preview(void)
     g_assert_false(ioc_notebook_is_dirty(window->book));
     g_assert_cmpint(window->phase, ==, IOC_OFF);
 
+    g_assert_false(enabled(window, "split"));
     g_assert_true(press_on(box, GDK_KEY_Return, 0));
     check_markdown(window, 0, FALSE);
+    g_assert_true(enabled(window, "split"));
     g_assert_false(press(window, GDK_KEY_Return, 0));
     gtk_text_buffer_insert_at_cursor(text, "Note\n\n", -1);
     g_assert_true(ioc_notebook_is_dirty(window->book));
     g_assert_true(press(window, GDK_KEY_Return, GDK_CONTROL_MASK));
     check_markdown(window, 0, TRUE);
+    g_assert_false(enabled(window, "split"));
     g_assert_cmpint(window->phase, ==, IOC_OFF);
     click_preview(box, 1);
     check_markdown(window, 0, TRUE);
@@ -6996,6 +7076,8 @@ int main(int argc, char **argv)
     g_test_add_func("/gui/grouped-graphics", grouped_graphics);
     g_test_add_func("/gui/grouped-fallback", grouped_fallback);
     g_test_add_func("/gui/grouped-refresh", grouped_refresh);
+    g_test_add_data_func("/gui/preview-shorten", GINT_TO_POINTER(TRUE), preview_budget);
+    g_test_add_data_func("/gui/preview-lengthen", GINT_TO_POINTER(FALSE), preview_budget);
     g_test_add_func("/gui/replacing-graphics", replacing_graphics);
     g_test_add_func("/gui/long-output", long_output);
     g_test_add_func("/gui/missing-kernel", missing_kernel);

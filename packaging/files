@@ -105,6 +105,7 @@ src/table.h
 src/tex-format.h
 src/tex.c
 src/tex.h
+src/text-attrs.h
 src/viewer.c
 src/viewer.h
 src/widgets.c

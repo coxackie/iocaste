@@ -793,6 +793,63 @@ static void disjoint_delete(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void disjoint_numbering(void)
+{
+    IocWindow *w = open_book(sample);
+    action(w, "cell-numbers");
+    ioc_editor_select_range(w, 0, 4);
+    action(w, "duplicate");
+    order(w, "abcde+++++");
+    Row gap = row(w, 3);
+    GtkWidget *card = w->rows->pdata[3];
+    GtkLabel *number = GTK_LABEL(gtk_widget_get_prev_sibling(card));
+    g_assert_cmpint(gtk_label_get_width_chars(number), ==, 2);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 2);
+    gtk_bitset_add(set, 6);
+    ioc_editor_select_set(w, set, 2, 6);
+    action(w, "delete");
+    respond(w, "delete");
+    order(w, "abde++++");
+    same_row(w, 2, gap);
+    g_assert_cmpint(gtk_label_get_width_chars(number), ==, 1);
+    gtk_test_accessible_assert_property(card, GTK_ACCESSIBLE_PROPERTY_LABEL, "Code cell 3 of 8");
+    gtk_test_accessible_assert_property(ioc_editor_input(w, 2), GTK_ACCESSIBLE_PROPERTY_LABEL, "Code cell 3 of 8");
+    action(w, "undo-cells");
+    order(w, "abcde+++++");
+    same_row(w, 3, gap);
+    g_assert_cmpint(gtk_label_get_width_chars(number), ==, 2);
+    gtk_test_accessible_assert_property(card, GTK_ACCESSIBLE_PROPERTY_LABEL, "Code cell 4 of 10");
+    gtk_test_accessible_assert_property(ioc_editor_input(w, 3), GTK_ACCESSIBLE_PROPERTY_LABEL, "Code cell 4 of 10");
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void noncode_outputs(void)
+{
+    const char json[] = "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":["
+        "{\"id\":\"a\",\"cell_type\":\"raw\",\"metadata\":{},\"source\":\"x\",\"outputs\":[{\"custom\":-0}]},"
+        "{\"id\":\"b\",\"cell_type\":\"markdown\",\"metadata\":{},\"source\":\"y\",\"outputs\":[{}],\"execution_count\":7}]}";
+    IocWindow *w = open_book(json);
+    for (guint i = 0; i < 2; i++) {
+        GtkTextBuffer *text = buffer(w, i);
+        gtk_text_buffer_insert_at_cursor(text, "!", -1);
+        g_assert_null(g_object_get_data(G_OBJECT(w->rows->pdata[i]), "output-source"));
+        g_assert_null(ioc_cell_outputs(cell(w, i)));
+        g_assert_cmpuint(ioc_cell_output_count(cell(w, i)), ==, 0);
+        gtk_text_buffer_undo(text);
+        g_assert_false(ioc_notebook_is_dirty(w->book));
+    }
+    for (guint i = 0; i < 2; i++) {
+        gtk_text_buffer_redo(buffer(w, i));
+        g_assert_nonnull(strchr(ioc_cell_source(cell(w, i))->str, '!'));
+    }
+    g_assert_true(ioc_notebook_is_dirty(w->book));
+    g_autofree char *saved = ioc_notebook_serialize(w->book, NULL);
+    g_assert_nonnull(strstr(saved, "\"outputs\":[{\"custom\":-0}]"));
+    g_assert_nonnull(strstr(saved, "\"outputs\":[{}],\"execution_count\":7"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void disjoint_stale_delete(void)
 {
     IocWindow *w = open_book(sample);
@@ -1151,6 +1208,7 @@ static void permissions(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_setenv("GTK_A11Y", "test", TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
     g_signal_connect(app, "startup", G_CALLBACK(ioc_window_setup), NULL);
@@ -1170,6 +1228,8 @@ int main(int argc, char **argv)
     g_test_add_func("/structure/disjoint-actions", disjoint_actions);
     g_test_add_func("/structure/disjoint-clipboard", disjoint_clipboard);
     g_test_add_func("/structure/disjoint-delete", disjoint_delete);
+    g_test_add_func("/structure/disjoint-numbering", disjoint_numbering);
+    g_test_add_func("/structure/noncode-outputs", noncode_outputs);
     g_test_add_func("/structure/disjoint-stale-delete", disjoint_stale_delete);
     g_test_add_func("/structure/split-utf8", split_utf8);
     g_test_add_func("/structure/merge", merge);

@@ -4,6 +4,7 @@
 #include "report-markdown.h"
 #include "report-static.h"
 #include "tex.h"
+#include "text-attrs.h"
 #include <errno.h>
 #include <string.h>
 
@@ -411,12 +412,6 @@ static gboolean resource_table(Report *r, const IocBlock *block)
     return TRUE;
 }
 
-static void span_attr(PangoAttrList *attrs, const IocSpan *span, PangoAttribute *attr)
-{
-    attr->start_index = span->start;
-    attr->end_index = span->end;
-    pango_attr_list_insert(attrs, attr);
-}
 
 static void pdf_literal(IocPdf *pdf, const IocBlock *block)
 {
@@ -425,10 +420,11 @@ static void pdf_literal(IocPdf *pdf, const IocBlock *block)
     for (guint i = 0; block->spans && i < block->spans->len; i++) {
         const IocSpan *span = &g_array_index(block->spans, IocSpan, i);
         if (span->bold)
-            span_attr(attrs, span, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            ioc_add_attr(attrs, span->start, span->end, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
         if (span->foreground >= 31 && span->foreground <= 36) {
             guint rgb = colors[span->foreground - 31];
-            span_attr(attrs, span, pango_attr_foreground_new((rgb >> 16) * 257, (rgb >> 8 & 255) * 257, (rgb & 255) * 257));
+            ioc_add_attr(attrs, span->start, span->end,
+                         pango_attr_foreground_new((rgb >> 16) * 257, (rgb >> 8 & 255) * 257, (rgb & 255) * 257));
         }
     }
     ioc_pdf_text(pdf, block->text, IOC_PDF_OUTPUT, 0, 0, attrs);
@@ -437,19 +433,8 @@ static void pdf_literal(IocPdf *pdf, const IocBlock *block)
 static void literal(Report *r, const IocBlock *block)
 {
     if (!*block->text) {
-        g_autoptr(GString) message = g_string_new("[No static representation");
-        size_t i, n;
-        yyjson_val *key, *value;
-        yyjson_obj_foreach(block->data, i, n, key, value) {
-            if (i == 5) {
-                g_string_append(message, ", …");
-                break;
-            }
-            g_string_append(message, i ? ", " : ": ");
-            const char *type = yyjson_get_str(key);
-            g_string_append(message, yyjson_get_len(key) <= 128 && !memchr(type, 0, yyjson_get_len(key)) ? type : "?");
-        }
-        notice(r, g_string_append_c(message, ']')->str);
+        g_autofree char *message = ioc_output_notice(block->data, "No static representation");
+        notice(r, message);
         return;
     }
     if (r->pdf) {

@@ -19,7 +19,7 @@ To install both projects under `~/.local`, follow [Install for your user](#insta
 pkg-config --modversion cyllene
 pkg-config --variable=public_api cyllene   # must print 0.1
 make -j4
-build/iocaste --version                   # Iocaste 0.1.1
+build/iocaste --version                   # Iocaste 0.2.0
 make check-version                        # both executables, no display
 ```
 
@@ -83,10 +83,12 @@ To **run** [Damped oscillations](oscillations.ipynb), install `python-ipykernel`
 
 ### Upgrading from an older build
 
-**Save your work and close all Iocaste windows before upgrading.** From **0.1.0** to **0.1.1**, the desktop ID, notebook format and [recovery draft location](GUIDE.md#saving-and-recovery) stay the same. No notebook conversion or kernel registration is needed.
+**Save your work and close all Iocaste windows before upgrading.** Upgrading from **0.1.x** to **0.2.0** keeps the same desktop ID, notebook format and [recovery draft location](GUIDE.md#saving-and-recovery). You don’t need to convert notebooks or register kernels again.
 
-- **Package install:** Let the package manager replace the old package. On Arch, review the [updated recipe](#arch-linux) and check that `pkgver` is `0.1.1` before building. Don’t run `make uninstall` or delete package-owned files by hand.
-- **Manual install:** Check the [build dependencies](#build-from-source), especially Gumbo ≥ 0.14.1, Nettle ≥ 3.10 and Cairo with PDF support. Build from the new source tree and run `make install` with the same `PREFIX` and `LIBDIR`. Public Cyllene 0.1.0 still works; 0.1.1 includes kernel startup and shutdown fixes.
+- **Package install:** Let the package manager replace the old package. On Arch, review the [updated recipe](#arch-linux) and check that `pkgver` is `0.2.0` before building. Don’t run `make uninstall` or delete package-owned files by hand.
+- **Manual install:** Build from the new source tree and run `make install` with the same `PREFIX` and `LIBDIR`. The [build dependencies](#build-from-source) haven’t changed since Iocaste 0.1.1. If upgrading from 0.1.0, check Gumbo ≥ 0.14.1, Nettle ≥ 3.10 and Cairo with PDF support.
+
+Iocaste and Cyllene have independent versions. Keep your existing public Cyllene if it meets the requirements above. Cyllene 0.1.1 includes kernel startup and shutdown fixes.
 
 #### Switching from a private build
 

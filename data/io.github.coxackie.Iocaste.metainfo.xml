@@ -22,6 +22,17 @@
   <provides><binary>iocaste</binary></provides>
   <supports><control>pointing</control><control>keyboard</control></supports>
   <releases>
+    <release version="0.2.0" date="2026-12-31" type="development">
+      <description>
+        <p>This beta makes it easier to work with groups of cells and read equations in long notebooks.</p>
+        <ul>
+          <li>Add cell ranges by number and run selected code with Ctrl+Shift+Enter.</li>
+          <li>Search the outline by parent heading and return to your reading position after a search.</li>
+          <li>Scroll wide equations sideways at the current zoom level.</li>
+          <li>Delete and restore nonadjacent cells faster.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-30" type="development">
       <description>
         <p>This beta adds notebook zoom, optional cell numbers and a command palette.</p>

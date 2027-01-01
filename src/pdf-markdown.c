@@ -4,6 +4,7 @@
 #include "report-markdown.h"
 #include "report-static.h"
 #include "tex-format.h"
+#include "text-attrs.h"
 
 #include <string.h>
 
@@ -213,12 +214,6 @@ static int text_event(MD_TEXTTYPE kind, const char *text, MD_SIZE len, void *dat
     return 0;
 }
 
-static void apply(PangoAttrList *attrs, PangoAttribute *attr, guint start, guint end)
-{
-    attr->start_index = start;
-    attr->end_index = end;
-    pango_attr_list_insert(attrs, attr);
-}
 
 static void emit(IocPdf *pdf, const Block *block, GString *text, PangoAttrList *attrs)
 {
@@ -272,11 +267,11 @@ static char *compose(Markdown *md, const Block *block, PangoAttrList **attrs)
                 }
                 if (f.width <= width && f.height <= height) {
                     g_string_append(out, "\uFFFC");
-                    apply(*attrs, ioc_pdf_inline(&f), start, out->len);
+                    ioc_add_attr(*attrs, start, out->len, ioc_pdf_inline(&f));
                     if (note) {
                         guint offset = out->len;
                         g_string_append_printf(out, " [%s]", note);
-                        apply(*attrs, pango_attr_size_new(9 * PANGO_SCALE), offset, out->len);
+                        ioc_add_attr(*attrs, offset, out->len, pango_attr_size_new(9 * PANGO_SCALE));
                     }
                     after_display = FALSE;
                     continue;
@@ -293,13 +288,13 @@ static char *compose(Markdown *md, const Block *block, PangoAttrList **attrs)
         if (out->len == start)
             continue;
         if (style & IOC_BOLD)
-            apply(*attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD), start, out->len);
+            ioc_add_attr(*attrs, start, out->len, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
         if (style & IOC_ITALIC)
-            apply(*attrs, pango_attr_style_new(PANGO_STYLE_ITALIC), start, out->len);
+            ioc_add_attr(*attrs, start, out->len, pango_attr_style_new(PANGO_STYLE_ITALIC));
         if (style & IOC_STRIKE)
-            apply(*attrs, pango_attr_strikethrough_new(TRUE), start, out->len);
+            ioc_add_attr(*attrs, start, out->len, pango_attr_strikethrough_new(TRUE));
         if (style & IOC_MONO)
-            apply(*attrs, pango_attr_family_new("monospace"), start, out->len);
+            ioc_add_attr(*attrs, start, out->len, pango_attr_family_new("monospace"));
     }
     if (block->style == IOC_PDF_CODE && out->len && out->str[out->len - 1] == '\n')
         g_string_truncate(out, out->len - 1);

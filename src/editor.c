@@ -478,7 +478,10 @@ static void toggle_markdown(GtkButton *button, GtkWidget *card)
     if (!self || self->reading)
         return;
     markdown_mode(card, ioc_notebook_cell(self->book, index), !gtk_widget_get_visible(preview_for(card)));
-    ioc_editor_focus(self, index);
+    if (index == self->selected)
+        ioc_editor_select_set(self, self->selection, self->anchor, index);
+    else
+        ioc_editor_focus(self, index);
 }
 
 void ioc_editor_preview(IocWindow *self)
@@ -488,7 +491,6 @@ void ioc_editor_preview(IocWindow *self)
     GtkWidget *preview = preview_for(card);
     if (preview && !gtk_widget_get_visible(preview))
         markdown_mode(card, ioc_notebook_cell(self->book, index), TRUE);
-    ioc_editor_focus(self, index);
 }
 
 static void toggle_cell(IocWindow *self, guint index, gboolean extend, gboolean reveal)
@@ -510,16 +512,22 @@ static void toggle_cell(IocWindow *self, guint index, gboolean extend, gboolean 
         if (index == anchor)
             anchor = last;
     }
-    select_set(self, set, anchor, last, VISIT_SELECT);
-    if (reveal)
-        ioc_editor_refocus(self);
-    else
+    if (reveal) {
+        ioc_editor_select_set(self, set, anchor, last);
+    } else {
+        select_set(self, set, anchor, last, VISIT_SELECT);
         focus_without_scroll(self, focus_target(self, last));
+    }
 }
 
 void ioc_editor_toggle_member(IocWindow *self, guint index)
 {
     toggle_cell(self, index, FALSE, TRUE);
+}
+
+void ioc_editor_add_range(IocWindow *self, guint index)
+{
+    toggle_cell(self, index, TRUE, TRUE);
 }
 
 static void cell_clicked(GtkGestureClick *gesture, int presses, double x, double y, GtkWidget *card)
@@ -588,9 +596,7 @@ static void source_changed(GtkTextBuffer *buffer, GtkWidget *card)
     IocCell *cell = ioc_notebook_cell(self->book, index);
     GtkWidget *preview = preview_for(card);
     /* For saved results we only know the source as opened, not what ran. */
-    guint64 count;
-    if ((ioc_cell_output_count(cell) || ioc_cell_execution_count(cell, &count)) &&
-        !g_object_get_data(G_OBJECT(card), "output-source"))
+    if (!g_object_get_data(G_OBJECT(card), "output-source"))
         ioc_editor_result_source(card, cell, ioc_cell_source(cell)->str);
     if (!ioc_cell_set_source(cell, text, -1, &error)) {
         ioc_window_error(self, "Cannot Edit Cell", error->message);
@@ -711,9 +717,11 @@ static gboolean editor_key(GtkEventControllerKey *key, guint keyval, guint keyco
         toggle_markdown(NULL, gtk_widget_get_parent(input));
         return TRUE;
     }
-    if (state != GDK_CONTROL_MASK && state != GDK_SHIFT_MASK && state != GDK_ALT_MASK)
+    const char *action = state == GDK_CONTROL_MASK ? "win.run" :
+                         state == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) ? "win.run-selected" :
+                         state == GDK_ALT_MASK ? "win.run-insert" : state == GDK_SHIFT_MASK ? "win.run-next" : NULL;
+    if (!action)
         return FALSE;
-    const char *action = state == GDK_CONTROL_MASK ? "win.run" : state == GDK_ALT_MASK ? "win.run-insert" : "win.run-next";
     gtk_widget_activate_action(input, action, NULL);
     return TRUE;
 }
@@ -1128,11 +1136,16 @@ static void name_cells(IocWindow *self, guint first, guint end)
     }
 }
 
+void ioc_editor_renumber(IocWindow *self)
+{
+    name_cells(self, 0, self->rows->len);
+}
+
 void ioc_editor_cell_numbers(IocWindow *self, gboolean enabled)
 {
     ioc_editor_anchor_page(self);
     self->cell_numbers = enabled;
-    name_cells(self, 0, self->rows->len);
+    ioc_editor_renumber(self);
 }
 
 /* Only presentation flags are saved. Keep the same editors, their undo
@@ -1212,7 +1225,7 @@ void ioc_editor_reading(IocWindow *self, gboolean reading)
     ioc_quick_bar_layout(self);
     for (guint i = 0; i < self->rows->len; i++)
         reading_row(self, i);
-    name_cells(self, 0, self->rows->len);
+    ioc_editor_renumber(self);
     ioc_window_update(self);
     if (self->rows->len) {
         GtkWidget *target = focus_target(self, self->selected);
@@ -1450,8 +1463,6 @@ void ioc_editor_splice(IocWindow *self, guint first, guint remove, guint insert,
     }
     for (guint i = 0; i < insert; i++)
         build_row(self, first + i, edit);
-    if (remove != insert)
-        name_cells(self, 0, self->rows->len);
 }
 
 void ioc_editor_reorder(IocWindow *self, guint from, guint to)

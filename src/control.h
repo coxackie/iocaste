@@ -3,6 +3,13 @@
 #include <gtk/gtk.h>
 #include <yyjson.h>
 
+/* An omitted trait is allowed; an explicit JSON null is not. */
+static inline gboolean ioc_optional_trait(yyjson_val *state, const char *key, const char *expected)
+{
+    yyjson_val *v = yyjson_obj_get(state, key);
+    return !v || yyjson_equals_str(v, expected);
+}
+
 /* Scroll a scale by its current step increment instead of a page. */
 void ioc_scale_scroll_by_step(GtkWidget *scale);
 

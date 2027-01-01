@@ -599,6 +599,12 @@ static void variant_limits(void)
     check_bundle(data, "p");
     g_autoptr(IocOutput) out = ioc_output_new();
     push(out, "display_data", "{\"data\":{\"text/markdown\":\"**m**\",\"text/plain\":[\"<p>\\r\\n\",\"\\u001b[1mβ\"]}}");
+    g_autofree char *exact = g_strdup_printf("{\"data\":{\"text/plain\":[\"%s\",\"\"]}}", large);
+    push(out, "display_data", exact);
+    push(out, "display_data", "{\"data\":{}}");
+    push(out, "display_data", "{\"data\":{\"text/plain\":null}}");
+    push(out, "display_data", "{\"data\":{\"text/plain\":\"\"}}");
+    push(out, "display_data", "{\"data\":{\"text/plain\":[\"\",\"\"]}}");
     push(out, "display_data", "{\"data\":{\"text/plain\":\"a\\u0000b\"}}");
     push(out, "display_data", "{\"data\":{\"text/plain\":[\"bad\",null]}}");
     g_autofree char *over = g_strdup_printf("{\"data\":{\"text/plain\":[\"%s\",\"!\"]}}", large);
@@ -606,7 +612,10 @@ static void variant_limits(void)
     g_autoptr(GPtrArray) blocks = ioc_output_blocks(out, TRUE);
     IocBlock *first = g_ptr_array_index(blocks, 0);
     g_autofree char *copy = ioc_output_copy_plain(first->data);
-    for (guint i = 1; i < blocks->len; i++) {
+    IocBlock *second = g_ptr_array_index(blocks, 1);
+    g_autofree char *full = ioc_output_copy_plain(second->data);
+    g_assert_cmpstr(full, ==, large);
+    for (guint i = 2; i < blocks->len; i++) {
         IocBlock *block = g_ptr_array_index(blocks, i);
         g_assert_null(ioc_output_copy_plain(block->data));
     }

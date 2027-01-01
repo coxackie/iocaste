@@ -181,6 +181,7 @@ static void unsupported(void)
     const char *json = "["
         "{\"output_type\":\"display_data\",\"data\":{\"image/svg+xml\":\"<svg>secret-svg</broken>\","
         "\"text/html\":\"secret-html\",\"application/javascript\":\"secret-js\",\"</p><script>\":false}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"\":0,\"a\\u0000b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5}},"
         "{\"output_type\":\"display_data\",\"data\":{\"image/svg+xml\":\"<svg xmlns='http://www.w3.org/2000/svg' "
         "width='8193' height='1'/>\",\"text/plain\":\"wide SVG\"}},"
         "{\"output_type\":\"display_data\",\"data\":{\"image/svg+xml\":\"<svg xmlns='http://www.w3.org/2000/svg' "
@@ -200,6 +201,7 @@ static void unsupported(void)
     g_assert_null(strstr(html, "secret-"));
     g_assert_null(strstr(html, "<img"));
     g_assert_nonnull(strstr(html, "No static representation: image/svg+xml, text/html"));
+    g_assert_nonnull(strstr(html, "[No static representation: ?, ?, c, d, e, …]"));
     g_assert_nonnull(strstr(html, "&lt;/p&gt;&lt;script&gt;"));
     g_assert_nonnull(strstr(html, "wide SVG"));
     g_assert_nonnull(strstr(html, "bad SVG NUL"));

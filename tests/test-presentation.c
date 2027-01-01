@@ -1749,6 +1749,35 @@ static void save_picker(void)
     g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
+static void media_candidates(void)
+{
+    const char json[] = "[{\"text/plain\":\"plot\",\"image/png\\u0000extra\":\"x\"},"
+        "{\"image/png\":[\"\",\"\"],\"image/jpeg\":[null]},"
+        "{\"image/svg+xml\":[],\"image/gif\":[\"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\",\"\\u0000tail\"]},"
+        "{\"text/latex\":\"x\"}]";
+    yyjson_doc *doc = yyjson_read(json, sizeof json - 1, 0);
+    g_assert_nonnull(doc);
+    yyjson_val *bundles = yyjson_doc_get_root(doc);
+    IocBlock block = { .data = yyjson_arr_get(bundles, 0), .text = "plot λ" };
+    g_assert_null(ioc_image_result(&block, NULL, NULL, IOC_IMAGE_RESULT));
+    g_assert_null(ioc_image_new(yyjson_arr_get(bundles, 3), NULL, "alt", IOC_IMAGE_ATTACHMENT));
+
+    block.data = yyjson_arr_get(bundles, 1);
+    g_assert_null(ioc_image_selected(&block, "image/gif"));
+    g_assert_null(ioc_image_bytes(block.data, "image/png"));
+    g_autoptr(GtkWidget) rejected = g_object_ref_sink(ioc_image_result(&block, NULL, NULL, IOC_IMAGE_RESULT));
+    g_assert_false(ioc_result_pending(rejected));
+    g_assert_nonnull(find(rejected, GTK_TYPE_LABEL, block.text));
+
+    block.data = yyjson_arr_get(bundles, 2);
+    g_assert_null(ioc_image_bytes(block.data, "image/gif"));
+    g_autoptr(GtkWidget) failed = g_object_ref_sink(ioc_image_result(&block, NULL, NULL, IOC_IMAGE_RESULT));
+    g_assert_true(ioc_result_pending(failed));
+    yyjson_doc_free(doc);
+    WAIT(!ioc_result_pending(failed));
+    g_assert_nonnull(find(failed, GTK_TYPE_LABEL, block.text));
+}
+
 static void images(void)
 {
     const char *jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8M"
@@ -1873,6 +1902,7 @@ int main(int argc, char **argv)
     g_test_add_func("/presentation/plot", plot);
     g_test_add_func("/presentation/replacements", replacements);
     g_test_add_func("/presentation/limits", limits);
+    g_test_add_func("/presentation/media-candidates", media_candidates);
     g_test_add_func("/presentation/images", images);
     g_test_add_func("/presentation/save-picker", save_picker);
     g_test_add_func("/presentation/report-dialog", report_dialog);

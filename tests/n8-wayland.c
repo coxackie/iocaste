@@ -17,7 +17,7 @@ int main(int argc, char **argv)
         return 2;
     }
     const char *tests[] = { "test-reading", "test-rich-access", "test-residency",
-                            "test-navigation", "test-find", "test-presentation", "test-slides" };
+                            "test-navigation", "test-find", "test-outline", "test-presentation", "test-slides" };
     g_auto(GStrv) programs = g_new0(char *, G_N_ELEMENTS(tests) + 1);
     for (guint i = 0; i < G_N_ELEMENTS(tests); i++) {
         programs[i] = program_path(build, tests[i]);

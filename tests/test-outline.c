@@ -1,6 +1,7 @@
 #include "outline.h"
 #include "broadway.h"
 #include "gui-wait.h"
+#include "stations.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -43,9 +44,8 @@ static IocNotebook *nested(void)
 static IocWindow *open_book(IocNotebook *book)
 {
     g_assert_nonnull(book);
-    IocWindow *window = ioc_window_new(app, NULL);
+    IocWindow *window = ioc_window_new_for_book(app, book);
     WAIT_UNTIL(gtk_widget_get_mapped(GTK_WIDGET(window)));
-    ioc_editor_reset(window, book);
     return window;
 }
 
@@ -136,6 +136,10 @@ static void sections(void)
     g_assert_true(ioc_notebook_remove(book, 6));
     section(window, 3, 3, 11);
     g_assert_cmpuint(window->rows->len, ==, 1);
+    /* Let GTK finish registering the first editor's Wayland input context
+     * before destroying it. The index checks above precede all dispatch. */
+    WAIT_UNTIL(!window->build_source && gtk_widget_get_height(card(window, 0)) > 0);
+    section(window, 3, 3, 11);
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
@@ -357,7 +361,7 @@ static void navigator(void)
     gtk_editable_set_text(GTK_EDITABLE(search), "CAFÉ sum");
     g_assert_cmpuint(g_list_model_get_n_items(items), ==, 2);
     g_autoptr(GtkStringObject) first = g_list_model_get_item(items, 0);
-    g_assert_cmpstr(gtk_string_object_get_string(first), ==, "Café Summary");
+    g_assert_cmpstr(gtk_string_object_get_string(first), ==, "Report Station 01 Café Summary");
     g_assert_cmpuint(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(first), "depth")), ==, 2);
     g_assert_cmpuint(window->rows->len, <, 37);
     g_signal_emit_by_name(list, "activate", 0u);
@@ -370,6 +374,23 @@ static void navigator(void)
     g_signal_emit_by_name(search, "activate");
     WAIT_UNTIL(!gtk_widget_get_mapped(popover));
     focused(window, 37);
+    gtk_window_destroy(GTK_WINDOW(window));
+}
+
+static void replaced_heading(void)
+{
+    IocNotebook *book = nested();
+    IocWindow *window = open_book(book);
+    section(window, 3, 2, 6);
+    /* Replace an unbuilt heading between queries. Its address may be reused. */
+    g_assert_cmpuint(window->rows->len, ==, 1);
+    guint64 revision = ioc_cell_revision(ioc_notebook_cell(book, 2));
+    g_assert_true(ioc_notebook_remove(book, 2));
+    IocCell *blank = ioc_notebook_insert(book, 2, "markdown");
+    g_assert_nonnull(blank);
+    g_assert_cmpuint(ioc_cell_revision(blank), ==, revision);
+    section(window, 3, 0, 8);
+    WAIT_UNTIL(!window->build_source);
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
@@ -442,13 +463,20 @@ static void named_fold(void)
     g_assert_cmpuint(w->selected, ==, 9);
     g_signal_emit_by_name(control(popover, "Fold Section", TRUE), "clicked");
     WAIT_UNTIL(!gtk_widget_get_mapped(popover));
-    focused(w, 2);
+    focused(w, 9);
     visibility(w, "1110001111");
-    ioc_editor_focus(w, 9);
     popup(w);
     gtk_editable_set_text(search, "north");
     g_signal_emit_by_name(control(popover, "Unfold Section", TRUE), "clicked");
+    focused(w, 9);
     visibility(w, "1111111111");
+
+    /* The active editor must not be left inside the newly hidden body. */
+    ioc_editor_focus(w, 3);
+    popup(w);
+    g_signal_emit_by_name(control(popover, "Fold Section", TRUE), "clicked");
+    focused(w, 2);
+    visibility(w, "1110001111");
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -461,6 +489,91 @@ static IocWindow *queue_only(IocNotebook *book)
     w->phase = IOC_STARTING;
     ioc_window_update(w);
     return w;
+}
+
+static void hierarchy(void)
+{
+    g_autofree char *json = stations_json();
+    IocWindow *w = queue_only(ioc_notebook_parse(json, strlen(json), NULL));
+    ioc_editor_focus(w, 83);
+    GtkWidget *popover = popup(w);
+    GtkEditable *search = GTK_EDITABLE(find_widget(popover, GTK_TYPE_SEARCH_ENTRY, NULL));
+    GtkListView *list = list_in(popover);
+    GtkSingleSelection *model = GTK_SINGLE_SELECTION(gtk_list_view_get_model(list));
+    GObject *current = gtk_single_selection_get_selected_item(model);
+    g_assert_nonnull(find_text(popover, "Cell 84 · Profile"));
+    gtk_editable_set_text(search, "Profile");
+    g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, 9);
+    g_assert_true(gtk_single_selection_get_selected_item(model) == current);
+    gtk_editable_set_text(search, "station 08 PROFILE");
+    g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, 1);
+    g_assert_true(gtk_single_selection_get_selected_item(model) == current);
+    WAIT_UNTIL(find_text(GTK_WIDGET(list), "Weekly water levels › Station 08"));
+    gtk_editable_set_text(search, "");
+    g_assert_true(gtk_single_selection_get_selected_item(model) == current);
+
+    /* A deliberate choice in the filtered list also survives clearing. */
+    gtk_editable_set_text(search, "Profile");
+    gtk_single_selection_set_selected(model, 1);
+    gtk_editable_set_text(search, "");
+    g_assert_nonnull(find_text(popover, "Cell 18 · Profile"));
+    g_assert_cmpuint(w->selected, ==, 83);
+    g_signal_emit_by_name(search, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    focused(w, 17);
+
+    popup(w);
+    gtk_editable_set_text(search, "Station 08 Profile");
+    g_assert_nonnull(find_text(popover, "Cell 84 · Profile"));
+    g_assert_nonnull(find_text(popover, "4 code cells"));
+    g_assert_cmpuint(w->selected, ==, 17);
+    g_signal_emit_by_name(search, "activate");
+    WAIT_UNTIL(!gtk_widget_get_mapped(popover));
+    focused(w, 83);
+    for (guint i = 0; i < w->rows->len; i++)
+        g_assert_false(ioc_execution_pending(w, card(w, i)));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static double top(IocWindow *w, guint index)
+{
+    graphene_rect_t bounds;
+    g_assert_true(gtk_widget_compute_bounds(card(w, index), w->scroll, &bounds));
+    return bounds.origin.y;
+}
+
+static void fold_position(void)
+{
+    g_autofree char *json = stations_json();
+    IocWindow *w = open_book(ioc_notebook_parse(json, strlen(json), NULL));
+    WAIT_UNTIL(!w->build_source && gtk_widget_get_height(card(w, 99)) > 0);
+    g_autoptr(GtkBitset) set = gtk_bitset_new_empty();
+    gtk_bitset_add(set, 0);
+    gtk_bitset_add(set, 83);
+    ioc_editor_select_set(w, set, 0, 83);
+    WAIT_UNTIL(!w->scroll_tick && top(w, 83) < gtk_widget_get_height(w->scroll));
+    guint back = w->back.length;
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    /* Read elsewhere without moving the keyboard selection. Station 02 is
+     * above the viewport and inside the span, but not in the selection. */
+    gtk_adjustment_set_value(adj, gtk_adjustment_get_value(adj) + top(w, 60) + 10);
+    WAIT_UNTIL(ABS(top(w, 60) + 10) <= 1);
+    for (guint i = 0; i < 2; i++) {
+        double height = gtk_adjustment_get_upper(adj);
+        GtkWidget *popover = popup(w);
+        GtkEditable *search = GTK_EDITABLE(find_widget(popover, GTK_TYPE_SEARCH_ENTRY, NULL));
+        gtk_editable_set_text(search, "Station 02");
+        g_assert_nonnull(find_text(popover, "Cell 13 · Station 02"));
+        g_signal_emit_by_name(control(popover, i ? "Unfold Section" : "Fold Section", TRUE), "clicked");
+        WAIT_UNTIL(!gtk_widget_get_mapped(popover) && gtk_adjustment_get_upper(adj) != height && !w->scroll_tick);
+        g_assert_cmpint(gtk_widget_get_visible(card(w, 20)), ==, i != 0);
+        g_assert_true(gtk_bitset_equals(w->selection, set));
+        g_assert_cmpuint(w->anchor, ==, 0);
+        g_assert_cmpuint(w->back.length, ==, back);
+        focused(w, 83);
+        g_assert_cmpfloat_with_epsilon(top(w, 60), -10, 1);
+    }
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void shortcut(GtkWidget *widget, guint key)
@@ -743,11 +856,14 @@ int main(int argc, char **argv)
     g_test_add_func("/outline/sparse-folds", sparse_folds);
     g_test_add_func("/outline/heading-selection", heading_selection);
     g_test_add_func("/outline/navigator", navigator);
+    g_test_add_func("/outline/hierarchy", hierarchy);
     g_test_add_func("/outline/named-fold", named_fold);
+    g_test_add_func("/outline/fold-position", fold_position);
     g_test_add_func("/outline/named-run", named_run);
     g_test_add_func("/outline/keyboard", keyboard);
     g_test_add_func("/outline/stale-target", stale_target);
     g_test_add_func("/outline/revisions", revisions);
+    g_test_add_func("/outline/replaced-heading", replaced_heading);
     g_test_add_func("/outline/removal", removal);
     g_test_add_func("/outline/stale", stale);
     int result = g_test_run();

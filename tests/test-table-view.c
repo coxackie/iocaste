@@ -263,6 +263,36 @@ static void focus_value(void)
     gtk_window_destroy(window);
 }
 
+static void preview_limits(void)
+{
+    IocTable *table = g_new0(IocTable, 1);
+    table->rows = 1;
+    table->columns = 2;
+    g_autofree char *prefix = g_strnfill(63, 'x');
+    table->titles[0] = g_strconcat(prefix, "λ", NULL);
+    table->titles[1] = g_strconcat(table->titles[0], "字", NULL);
+    table->cells = g_new0(IocTableCell, 2);
+    table->cells[0] = (IocTableCell){ g_strconcat(table->titles[0], prefix, "🌱", NULL), IOC_TABLE_TEXT };
+    table->cells[1] = (IocTableCell){ g_strconcat(table->cells[0].text, "字", NULL), IOC_TABLE_TEXT };
+
+    GtkWindow *window = show(table);
+    GtkColumnView *view = grid(window);
+    GListModel *columns = gtk_column_view_get_columns(view);
+    g_autoptr(GtkColumnViewColumn) first = g_list_model_get_item(columns, 0);
+    g_autoptr(GtkColumnViewColumn) second = g_list_model_get_item(columns, 1);
+    g_autofree char *title = g_strconcat(table->titles[0], "…", NULL);
+    g_assert_cmpstr(gtk_column_view_column_get_title(first), ==, table->titles[0]);
+    g_assert_cmpstr(gtk_column_view_column_get_title(second), ==, title);
+    g_assert_nonnull(find(GTK_WIDGET(view), GTK_TYPE_LABEL, table->cells[0].text));
+    g_autofree char *shortened = g_strconcat(table->cells[0].text, "…", NULL);
+    GtkWidget *label = find(GTK_WIDGET(view), GTK_TYPE_LABEL, shortened);
+    g_assert_nonnull(label);
+    gtk_test_accessible_assert_property(label, GTK_ACCESSIBLE_PROPERTY_LABEL, table->cells[1].text);
+    g_assert_true(gtk_widget_grab_focus(gtk_widget_get_parent(label)));
+    check_value(window, table->cells[1].text);
+    gtk_window_destroy(window);
+}
+
 static void html(void)
 {
     IocTable *table = sample();
@@ -383,6 +413,7 @@ int main(int argc, char **argv)
     g_test_add_func("/table-view/subprocess/clicks", pointer);
     g_test_add_func("/table-view/sort-copy", sort_copy);
     g_test_add_func("/table-view/focus-value", focus_value);
+    g_test_add_func("/table-view/preview-limits", preview_limits);
     g_test_add_func("/table-view/html", html);
     g_test_add_func("/table-view/remount", remount);
     g_test_add_func("/table-view/recycle", recycle);

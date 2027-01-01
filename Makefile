@@ -179,7 +179,7 @@ $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-structure $(BUIL
 $(GUI_TESTS) $(BUILD)/test-control $(BUILD)/test-range-control $(BUILD)/test-table-live $(BUILD)/m10-lifetime: | $(BUILD)/broadway
 $(BUILD)/w5-run: | $(BUILD)/test-w5-recovery
 $(BUILD)/n8-desktop: | $(BUILD)/n8-checks $(APP)
-$(BUILD)/n8-wayland: | $(addprefix $(BUILD)/test-,reading rich-access residency navigation find presentation slides)
+$(BUILD)/n8-wayland: | $(addprefix $(BUILD)/test-,reading rich-access residency navigation find outline presentation slides)
 $(BUILD)/benchmark $(BUILD)/portal $(BUILD)/m10-gtk: | $(GUI_TEST)
 
 check-roundtrip: $(BUILD)/roundtrip $(CLI)

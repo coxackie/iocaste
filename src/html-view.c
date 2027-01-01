@@ -1,13 +1,6 @@
 #include "html-view.h"
 #include "image.h"
-
-
-static void add_attr(PangoAttrList *attrs, IocHtmlRun run, PangoAttribute *attr)
-{
-    attr->start_index = run.start;
-    attr->end_index = run.end;
-    pango_attr_list_insert(attrs, attr);
-}
+#include "text-attrs.h"
 
 void ioc_html_style_label(GtkLabel *label, const GArray *runs, guint limit)
 {
@@ -19,26 +12,28 @@ void ioc_html_style_label(GtkLabel *label, const GArray *runs, guint limit)
     g_autoptr(PangoAttrList) attrs = pango_attr_list_new();
     for (guint i = 0; i < runs->len; i++) {
         IocHtmlRun run = g_array_index(runs, IocHtmlRun, i);
-        run.end = MIN(run.end, limit);
-        if (run.start >= run.end)
+        guint start = run.start, end = MIN(run.end, limit);
+        if (start >= end)
             continue;
         if (run.style & IOC_BOLD)
-            add_attr(attrs, run, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            ioc_add_attr(attrs, start, end, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
         if (run.style & IOC_ITALIC)
-            add_attr(attrs, run, pango_attr_style_new(PANGO_STYLE_ITALIC));
+            ioc_add_attr(attrs, start, end, pango_attr_style_new(PANGO_STYLE_ITALIC));
         if (run.style & IOC_MONO)
-            add_attr(attrs, run, pango_attr_family_new("monospace"));
+            ioc_add_attr(attrs, start, end, pango_attr_family_new("monospace"));
         if (run.style & IOC_SMALL)
-            add_attr(attrs, run, pango_attr_scale_new(PANGO_SCALE_SMALL));
+            ioc_add_attr(attrs, start, end, pango_attr_scale_new(PANGO_SCALE_SMALL));
         if (run.style & (IOC_SUP | IOC_SUB)) {
             gboolean sup = run.style & IOC_SUP;
-            add_attr(attrs, run, pango_attr_baseline_shift_new(sup ? PANGO_BASELINE_SHIFT_SUPERSCRIPT : PANGO_BASELINE_SHIFT_SUBSCRIPT));
-            add_attr(attrs, run, pango_attr_font_scale_new(sup ? PANGO_FONT_SCALE_SUPERSCRIPT : PANGO_FONT_SCALE_SUBSCRIPT));
+            ioc_add_attr(attrs, start, end,
+                         pango_attr_baseline_shift_new(sup ? PANGO_BASELINE_SHIFT_SUPERSCRIPT : PANGO_BASELINE_SHIFT_SUBSCRIPT));
+            ioc_add_attr(attrs, start, end,
+                         pango_attr_font_scale_new(sup ? PANGO_FONT_SCALE_SUPERSCRIPT : PANGO_FONT_SCALE_SUBSCRIPT));
         }
         if (run.style & IOC_STRIKE)
-            add_attr(attrs, run, pango_attr_strikethrough_new(TRUE));
+            ioc_add_attr(attrs, start, end, pango_attr_strikethrough_new(TRUE));
         if (run.style & IOC_UNDERLINE)
-            add_attr(attrs, run, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+            ioc_add_attr(attrs, start, end, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
     }
     gtk_label_set_attributes(label, attrs);
 }

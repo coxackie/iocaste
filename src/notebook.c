@@ -433,11 +433,12 @@ gboolean ioc_notebook_uncertain(const IocNotebook *book)
 
 gboolean ioc_notebook_is_dirty(const IocNotebook *book)
 {
-    if (book->kernel.id)
+    if (book->kernel.id || book->backing->n_slots != book->cells->len)
         return TRUE;
-    yyjson_val *cells = yyjson_obj_get(yyjson_doc_get_root(book->backing->json), "cells");
-    if (yyjson_arr_size(cells) != book->cells->len)
-        return TRUE;
+    /* Untouched opens need no per-cell scan on each editor batch. Undo can
+     * return later revisions to the saved state, so still compare those. */
+    if (!book->revision)
+        return FALSE;
     for (guint i = 0; i < book->cells->len; i++) {
         IocCell *cell = ioc_notebook_cell(book, i);
         if (cell->backing != book->backing || cell->slot != i || cell->edit || cell->override)
@@ -812,7 +813,7 @@ gboolean ioc_cell_execution_count(const IocCell *cell, guint64 *count)
 
 yyjson_val *ioc_cell_outputs(const IocCell *cell)
 {
-    return cell->execution.outputs;
+    return g_str_equal(cell->kind, "code") ? cell->execution.outputs : NULL;
 }
 
 yyjson_val *ioc_cell_attachments(const IocCell *cell)

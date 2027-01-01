@@ -3,33 +3,13 @@
 #include "image.h"
 #include "mesh.h"
 #include "presentation.h"
+#include "text-attrs.h"
 #include "viewer.h"
 #include "widgets.h"
 
 #include <string.h>
 
 
-static char *unsupported(yyjson_val *data)
-{
-    GString *message = g_string_new("[Unsupported output");
-    size_t i, n;
-    yyjson_val *key, *value;
-    yyjson_obj_foreach(data, i, n, key, value) {
-        if (i == 5) {
-            g_string_append(message, ", …");
-            break;
-        }
-        g_string_append(message, i ? ", " : ": ");
-        const char *name = yyjson_get_str(key);
-        gsize len = yyjson_get_len(key);
-        if (len && len <= 128 && !memchr(name, 0, len))
-            g_string_append_len(message, name, len);
-        else
-            g_string_append(message, "?");
-    }
-    g_string_append_c(message, ']');
-    return g_string_free(message, FALSE);
-}
 
 /* Wrapping a large GtkLabel repeatedly measures the entire log at several
  * widths. A bounded text viewport lays out the visible lines first. */
@@ -80,12 +60,6 @@ static GdkRGBA foreground(AdwStyleManager *manager, guint code)
     return color;
 }
 
-static void add_attr(PangoAttrList *attrs, PangoAttribute *attr, const IocSpan *span)
-{
-    attr->start_index = span->start;
-    attr->end_index = span->end;
-    pango_attr_list_insert(attrs, attr);
-}
 
 static void style_label(GtkLabel *label, GArray *spans, AdwStyleManager *manager)
 {
@@ -93,10 +67,11 @@ static void style_label(GtkLabel *label, GArray *spans, AdwStyleManager *manager
     for (guint i = 0; spans && i < spans->len; i++) {
         const IocSpan *span = &g_array_index(spans, IocSpan, i);
         if (span->bold)
-            add_attr(attrs, pango_attr_weight_new(PANGO_WEIGHT_BOLD), span);
+            ioc_add_attr(attrs, span->start, span->end, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
         if (span->foreground && !adw_style_manager_get_high_contrast(manager)) {
             GdkRGBA c = foreground(manager, span->foreground);
-            add_attr(attrs, pango_attr_foreground_new(c.red * 65535, c.green * 65535, c.blue * 65535), span);
+            ioc_add_attr(attrs, span->start, span->end,
+                         pango_attr_foreground_new(c.red * 65535, c.green * 65535, c.blue * 65535));
         }
     }
     gtk_label_set_attributes(label, attrs);
@@ -432,10 +407,30 @@ void ioc_result_group_stage(IocResultGroup *group, GtkWidget *box, GPtrArray *sl
     promote(group);
 }
 
-static gboolean matches_block(GtkWidget *slot, const IocBlock *block)
+/* Earlier outputs share the text and styling budgets. Even an untruncated
+ * bundle can switch alternatives without changing its revision or ordinal. */
+static gboolean same_preview(GtkWidget *slot, const IocBlock *block)
 {
-    return slot && block->revision && !block->truncated &&
-           GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(slot), "revision")) == block->revision;
+    if (g_object_get_data(G_OBJECT(slot), "ioc-presentation") || g_object_get_data(G_OBJECT(slot), "widget-panel"))
+        return TRUE;
+    Frame *frame = frame_of(slot);
+    if (frame && frame->next)
+        slot = frame->next;
+    /* Long text already retains its exact preview for incremental append. */
+    gboolean log = GTK_IS_SCROLLED_WINDOW(slot);
+    if (log)
+        slot = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(slot));
+    const char *text = g_object_get_data(G_OBJECT(slot), log ? "log-text" : "ioc-preview");
+    GArray *spans = g_object_get_data(G_OBJECT(slot), "output-spans");
+    guint count = spans ? spans->len : 0;
+    return g_str_equal(text ? text : "", block->text) && count == (block->spans ? block->spans->len : 0) &&
+           (!count || !memcmp(spans->data, block->spans->data, count * sizeof(IocSpan)));
+}
+
+gboolean ioc_result_matches(GtkWidget *slot, const IocBlock *block)
+{
+    return slot && block->revision &&
+           GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(slot), "revision")) == block->revision && same_preview(slot, block);
 }
 
 void ioc_result_group_render(IocResultGroup *group, GtkWidget *box, GPtrArray *blocks)
@@ -447,9 +442,9 @@ void ioc_result_group_render(IocResultGroup *group, GtkWidget *box, GPtrArray *b
     for (guint i = 0; i < blocks->len; i++) {
         IocBlock *block = blocks->pdata[i];
         GtkWidget *staged = prior && i < prior->slots->len ? prior->slots->pdata[i] : NULL;
-        if (matches_block(staged, block))
+        if (ioc_result_matches(staged, block))
             slots->pdata[i] = g_object_ref(staged);
-        else if (matches_block(old, block) && !ioc_result_pending(old))
+        else if (ioc_result_matches(old, block) && !ioc_result_pending(old))
             slots->pdata[i] = g_object_ref(old);
         old = old ? gtk_widget_get_next_sibling(old) : NULL;
     }
@@ -457,15 +452,9 @@ void ioc_result_group_render(IocResultGroup *group, GtkWidget *box, GPtrArray *b
      * an unchanged in-flight picture across a burst of label-only updates. */
     if (prior)
         unstage(prior);
-    for (guint i = 0; i < blocks->len; i++) {
-        if (!slots->pdata[i]) {
-            IocBlock *block = blocks->pdata[i];
-            GtkWidget *slot = ioc_result_render(block, NULL);
-            if (block->truncated)
-                g_object_set_data(G_OBJECT(slot), "revision", NULL);
-            slots->pdata[i] = g_object_ref_sink(slot);
-        }
-    }
+    for (guint i = 0; i < blocks->len; i++)
+        if (!slots->pdata[i])
+            slots->pdata[i] = g_object_ref_sink(ioc_result_render(blocks->pdata[i], NULL));
     ioc_result_group_stage(group, box, slots);
 }
 
@@ -536,7 +525,7 @@ static GtkWidget *render(const IocBlock *block, GtkWidget *old, GtkWidget *card)
     if (yyjson_obj_get(block->data, "application/json") || yyjson_obj_get(block->data, "text/markdown") ||
         yyjson_obj_get(block->data, "text/latex"))
         plain = ioc_output_copy_plain(block->data);
-    g_autofree char *notice = block->data && !*block->text ? unsupported(block->data) : NULL;
+    g_autofree char *notice = block->data && !*block->text ? ioc_output_notice(block->data, "Unsupported output") : NULL;
     GtkWidget *widget = block->data ? ioc_image_result(block, plain, notice, mode) : NULL;
     GtkWidget *link = block->record && !yyjson_is_obj(plot) ? ioc_presentation_table_button(block, card) : NULL;
     if (widget && link) {
@@ -558,6 +547,12 @@ static GtkWidget *render(const IocBlock *block, GtkWidget *old, GtkWidget *card)
         widget = panel;
     }
     g_object_set_data(G_OBJECT(widget), "revision", GUINT_TO_POINTER(block->revision));
+    if (!GTK_IS_SCROLLED_WINDOW(widget)) {
+        gboolean bundle = block->data || block->revision;
+        g_object_set_data_full(G_OBJECT(widget), "ioc-preview", bundle && *block->text ? g_strdup(block->text) : NULL, g_free);
+        if (!GTK_IS_LABEL(widget) && block->spans)
+            g_object_set_data_full(G_OBJECT(widget), "output-spans", g_array_ref(block->spans), (GDestroyNotify)g_array_unref);
+    }
     Frame *shown = frame_of(current), *replacement = frame_of(widget);
     if (shown && !shown->loading && replacement && replacement->loading) {
         discard_next(shown);
@@ -683,14 +678,15 @@ static void show_results(GtkWidget *card, IocCell *cell, IocOutput *live, const 
             if (slot && slot == prior) {
                 while (change < changes->len && g_array_index(changes, guint, change) < block->ordinal)
                     change++;
-                keep = change == changes->len || g_array_index(changes, guint, change) != block->ordinal;
+                keep = (change == changes->len || g_array_index(changes, guint, change) != block->ordinal) &&
+                       same_preview(old, block);
                 if (!keep) {
                     guint revision = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(old), "revision"));
                     block->revision = revision == G_MAXUINT ? 1 : revision + 1;
                 }
             }
-        } else if (old && block->revision) {
-            keep = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(old), "revision")) == block->revision;
+        } else {
+            keep = ioc_result_matches(old, block);
         }
         GtkWidget *widget = old;
         if (!keep) {
