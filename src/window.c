@@ -44,7 +44,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.move-up", "<Control><Alt>Up", "Move Cells Up", NULL },
     { "win.move-down", "<Control><Alt>Down", "Move Cells Down", NULL },
     { .title = "Editing Cells" },
-    { "win.cell-actions", "<Control>F10", "Cell Actions (Context Menu)", "Or right-click a cell prompt. Shift+F10 opens the editor menu in source text." },
+    { "win.cell-actions", "<Control>F10", "Cell Actions (Context Menu)", "Or right-click either margin beside a cell. Shift+F10 opens the editor menu in source text." },
     { "win.insert::code", "<Control><Alt>c", "Insert Code Cell Below", NULL },
     { "win.insert::markdown", "<Control><Alt>m", "Insert Markdown Cell Below", NULL },
     { "win.insert::raw", "<Control><Alt>r", "Insert Raw Cell Below", NULL },

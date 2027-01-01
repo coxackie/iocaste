@@ -109,52 +109,6 @@ static GMenuModel *model_for(IocWindow *self, GtkWidget *card, gboolean reading,
     return G_MENU_MODEL(menu);
 }
 
-static void source_menu(IocWindow *self, GtkWidget *card, gboolean reading, guint count)
-{
-    GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
-    if (!GTK_IS_TEXT_VIEW(input))
-        return;
-    GMenuModel *model = model_for(self, card, reading, count);
-    GMenuModel *previous = g_object_get_data(G_OBJECT(input), "cell-actions-model");
-    if (previous == model)
-        return;
-    if (!previous) {
-        GMenuModel *original = gtk_text_view_get_extra_menu(GTK_TEXT_VIEW(input));
-        if (original)
-            g_object_set_data_full(G_OBJECT(input), "source-extra-menu", g_object_ref(original), g_object_unref);
-    }
-    /* Preserve GtkSourceView's own additions. Replace rather than mutate the
-     * extra menu: GtkTextView caches the popover, including its submenu pages. */
-    g_autoptr(GMenu) extra = g_menu_new();
-    GMenuModel *original = g_object_get_data(G_OBJECT(input), "source-extra-menu");
-    if (original)
-        g_menu_append_section(extra, NULL, original);
-    g_menu_append_submenu(extra, "Cell Actions", model);
-    gtk_text_view_set_extra_menu(GTK_TEXT_VIEW(input), G_MENU_MODEL(extra));
-    g_object_set_data(G_OBJECT(input), "cell-actions-model", model);
-}
-
-void ioc_cell_menu_focus(IocWindow *self, GtkWidget *card)
-{
-    /* Native menu activation can bypass both the key and pointer handlers.
-     * Prepare the focused card, not every source view in a large notebook. */
-    source_menu(self, card, self->reading, gtk_bitset_get_size(self->selection));
-}
-
-static void reading_changed(IocWindow *self, const char *name, GVariant *state, gpointer data)
-{
-    (void)name;
-    (void)data;
-    gboolean reading = g_variant_get_boolean(state);
-    guint count = gtk_bitset_get_size(self->selection);
-    for (guint i = 0; i < self->rows->len; i++) {
-        GtkWidget *card = g_ptr_array_index(self->rows, i);
-        GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
-        if (g_object_get_data(G_OBJECT(input), "cell-actions-model"))
-            source_menu(self, card, reading, gtk_bitset_contains(self->selection, i) ? count : 1);
-    }
-}
-
 static gboolean target(IocWindow *self, GtkWidget *card)
 {
     guint index;
@@ -187,8 +141,7 @@ static void closed(GtkWidget *menu, IocWindow *self)
     }
 }
 
-/* GTK's autohide handles outside clicks, not programmatic navigation. The
- * native text menu also contains win.* actions and must not outlive its target. */
+/* GTK's autohide handles outside clicks, not programmatic navigation. */
 static void focus_changed(IocWindow *self, GParamSpec *property, gpointer data)
 {
     (void)property;
@@ -205,8 +158,7 @@ static void focus_changed(IocWindow *self, GParamSpec *property, gpointer data)
     }
     GtkWidget *menu = focus ? gtk_widget_get_ancestor(focus, GTK_TYPE_POPOVER_MENU) : NULL;
     GtkWidget *owner = menu ? gtk_widget_get_parent(menu) : NULL;
-    if (owner && (gtk_widget_has_css_class(owner, "notebook-cell") ||
-                  g_object_get_data(G_OBJECT(owner), "cell-actions-model")))
+    if (owner && gtk_widget_has_css_class(owner, "notebook-cell"))
         g_object_set_data_full(G_OBJECT(self), "active-cell-popup", g_object_ref(menu), g_object_unref);
 }
 
@@ -228,12 +180,34 @@ void ioc_cell_menu_popup(IocWindow *self, GtkWidget *card, GtkWidget *relative_t
     gtk_popover_popup(GTK_POPOVER(menu));
 }
 
-static gboolean background(GtkWidget *card, GtkWidget *hit)
+/* At capture time gtk_label_get_current_uri() can report the caret's link
+ * instead of the pointer's. Match the rendered byte index, not the markup. */
+static gboolean text_menu(GtkLabel *label, GtkWidget *column, graphene_point_t point)
 {
-    /* Only bare layout and non-interactive labels. Never descend into a
-     * result, even if a plot, text output or live control uses plain boxes. */
+    GtkBitset *links = g_object_get_data(G_OBJECT(label), "markdown-links");
+    int start, end;
+    gboolean selected = gtk_label_get_selection_bounds(label, &start, &end);
+    if (!selected && !links)
+        return FALSE;
+    if (!gtk_widget_compute_point(column, GTK_WIDGET(label), &point, &point))
+        return TRUE;
+    int x, y, index;
+    gtk_label_get_layout_offsets(label, &x, &y);
+    if (!pango_layout_xy_to_index(gtk_label_get_layout(label), (point.x - x) * PANGO_SCALE,
+                                  (point.y - y) * PANGO_SCALE, &index, NULL))
+        return FALSE;
+    if (links && gtk_bitset_contains(links, index))
+        return TRUE;
+    const char *text = gtk_label_get_text(label);
+    glong offset = g_utf8_pointer_to_offset(text, text + index);
+    return selected && start <= offset && offset < end;
+}
+
+static gboolean background(GtkWidget *card, GtkWidget *hit, GtkWidget *column, graphene_point_t point)
+{
+    /* Results can use the same labels and boxes as Markdown. */
     GtkWidget *output = g_object_get_data(G_OBJECT(card), "output");
-    if (output && gtk_widget_is_ancestor(hit, output))
+    if (output && (hit == output || gtk_widget_is_ancestor(hit, output)))
         return FALSE;
     GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
     if (gtk_widget_is_ancestor(hit, input))
@@ -243,6 +217,15 @@ static gboolean background(GtkWidget *card, GtkWidget *hit)
     GtkWidget *row = gtk_widget_get_parent(input);
     if (slot && gtk_widget_get_parent(slot) == row && gtk_widget_has_css_class(row, "source-row"))
         return TRUE;
+    GtkWidget *preview = g_object_get_data(G_OBJECT(card), "markdown-preview");
+    if (GTK_IS_LABEL(hit) && preview && gtk_widget_is_ancestor(hit, preview)) {
+        GtkLabel *label = GTK_LABEL(hit);
+        if (gtk_label_get_extra_menu(label) || text_menu(label, column, point))
+            return FALSE;
+        hit = gtk_widget_get_parent(hit);
+        if (GTK_IS_OVERLAY(hit))
+            hit = gtk_widget_get_parent(hit);
+    }
     for (GtkWidget *w = hit; w != card; w = gtk_widget_get_parent(w)) {
         if (GTK_IS_BOX(w) || GTK_IS_SEPARATOR(w))
             continue;
@@ -257,41 +240,31 @@ static gboolean background(GtkWidget *card, GtkWidget *hit)
 static void pressed(GtkGestureClick *click, int n, double x, double y, IocWindow *self)
 {
     (void)n;
-    GtkWidget *card = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(click));
-    GtkWidget *hit = gtk_widget_pick(card, x, y, GTK_PICK_INSENSITIVE);
-    GtkWidget *input = g_object_get_data(G_OBJECT(card), "input");
-    if (hit == input && GTK_IS_TEXT_VIEW(input)) {
-        /* Capture before GtkTextView opens its own menu, but don't claim. */
-        if (target(self, card))
-            ioc_cell_menu_focus(self, card);
+    GtkWidget *column = GTK_WIDGET(self->column);
+    graphene_point_t p;
+    if (!gtk_widget_compute_point(self->page, column, &GRAPHENE_POINT_INIT(x, y), &p))
+        return;
+    /* Project side margins into the column, never across a vertical gap.
+     * Include non-targetable pictures laid over inline Markdown equations. */
+    int width = gtk_widget_get_width(column);
+    gboolean margin = p.x < 0 || p.x >= width;
+    GtkWidget *hit = gtk_widget_pick(column, margin ? width / 2. : p.x, p.y,
+                                     GTK_PICK_INSENSITIVE | GTK_PICK_NON_TARGETABLE);
+    GtkWidget *row = hit;
+    while (row && row != column && gtk_widget_get_parent(row) != column)
+        row = gtk_widget_get_parent(row);
+    if (!row || row == column || row == self->empty)
+        return;
+    GtkWidget *card = gtk_widget_get_last_child(row);
+    if (!margin && hit == g_object_get_data(G_OBJECT(card), "input") && GTK_IS_TEXT_VIEW(hit)) {
+        /* Keep the cell selection in sync, but leave the editor's menu to GTK. */
+        target(self, card);
         return;
     }
-    if (!hit || !background(card, hit))
+    if (!margin && gtk_widget_is_ancestor(hit, card) && !background(card, hit, column, p))
         return;
     gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
-    ioc_cell_menu_popup(self, card, card, x, y);
-}
-
-void ioc_cell_menu_attach(IocWindow *self, GtkWidget *card)
-{
-    GtkGesture *click = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
-    g_signal_connect_object(click, "pressed", G_CALLBACK(pressed), self, 0);
-    gtk_widget_add_controller(card, GTK_EVENT_CONTROLLER(click));
-}
-
-static gboolean source_key(GtkEventControllerKey *keys, guint key, guint code, GdkModifierType state, IocWindow *self)
-{
-    (void)keys;
-    (void)code;
-    gboolean context = key == GDK_KEY_Menu || key == GDK_KEY_ContextMenu ||
-                       (key == GDK_KEY_F10 && (state & GDK_SHIFT_MASK));
-    if (context && self->rows && self->selected < self->rows->len &&
-        gtk_window_get_focus(GTK_WINDOW(self)) == ioc_editor_input(self, self->selected)) {
-        ioc_cell_menu_focus(self, g_ptr_array_index(self->rows, self->selected));
-    }
-    return FALSE;
+    ioc_cell_menu_popup(self, card, self->page, x, y);
 }
 
 static void keyboard(GSimpleAction *action, GVariant *parameter, gpointer data)
@@ -318,10 +291,10 @@ void ioc_cell_menu_setup(IocWindow *self)
     GAction *go = g_action_map_lookup_action(G_ACTION_MAP(self), "go-cell");
     g_object_bind_property(go, "enabled", action, "enabled", G_BINDING_SYNC_CREATE);
     g_action_map_add_action(G_ACTION_MAP(self), G_ACTION(action));
-    g_signal_connect(self, "action-state-changed::reading", G_CALLBACK(reading_changed), NULL);
     g_signal_connect(self, "notify::focus-widget", G_CALLBACK(focus_changed), NULL);
-    GtkEventController *keys = gtk_event_controller_key_new();
-    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
-    g_signal_connect_object(keys, "key-pressed", G_CALLBACK(source_key), self, 0);
-    gtk_widget_add_controller(GTK_WIDGET(self), keys);
+    GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+    g_signal_connect_object(click, "pressed", G_CALLBACK(pressed), self, 0);
+    gtk_widget_add_controller(self->page, GTK_EVENT_CONTROLLER(click));
 }

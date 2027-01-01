@@ -54,7 +54,7 @@ Use **Save As** to experiment without modifying a fixture. Open accepts multiple
 | Go to cell number / Back | Ctrl+G / Alt+Left |
 | Add or remove a cell by number | Ctrl+G → enter number → Alt+A (add) or Alt+R (remove) |
 | Add a range to the selection | Ctrl+G → enter the other end → Alt+T, or Ctrl+Shift+click |
-| Open the cell context menu | Ctrl+F10 or right-click a cell prompt |
+| Open the cell context menu | Ctrl+F10 or right-click either margin beside a cell |
 | Insert code / Markdown / raw below selection | Ctrl+Alt+C / M / R |
 | Focus previous / next visible cell | Alt+Up / Down |
 | Extend or shrink a single range | Alt+Shift+Up / Down, or Shift+click another cell’s editor, prompt or Markdown preview |
@@ -103,7 +103,7 @@ Output matches are read-only. Find searches committed previews (up to 32 KiB of 
 
 ## Editing cells
 
-**Cell actions.** Right-click a prompt (`[ ]`, `[5]`, `↳` or **Raw**), a free cell margin or blank space in a Markdown preview. **Ctrl+F10** opens the same menu for the active cell. In source text, right-click or **Shift+F10** keeps the editor menu with a **Cell Actions** submenu. Results and live controls keep their own menus. The toolbar’s **Cell … of …** menu also has navigation and cell undo/redo. When space is tight, this menu and the kernel selector move together to a second row.
+**Cell actions.** Right-click either margin beside a cell, its number or prompt, or unselected text in a Markdown preview. **Ctrl+F10** opens the same menu for the active cell. Source editors, selected text, links, equations, tables, results and live controls keep their own menus. In source text, **Shift+F10** opens the editor menu. The toolbar’s **Cell … of …** menu also has navigation and cell undo/redo. When space is tight, this menu and the kernel selector move together to a second row.
 
 **Hover** over a cell to see **+ Code**, **+ Markdown**, Duplicate, Move Up/Down, **⋮** and a trash icon below it. Hovering alone never changes the selection. Using the bar or opening the cell menu on a selected cell keeps the group; on an unselected cell it targets that cell alone. For a group, the Duplicate and Delete tooltips and context menu show how many cells they affect. Delete asks for confirmation and is disabled if any target is running, queued or protected from deletion.
 

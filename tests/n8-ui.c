@@ -358,9 +358,13 @@ static void modifiers(unsigned mask, unsigned value)
 
 void pointer(Node *target, unsigned button, unsigned mask)
 {
-    Rect v = bounds(expect(NULL, "scroll pane"));
     Rect r = bounds(target);
-    int x = r.x + r.width / 2, y = r.y + r.height / 2;
+    pointer_at(r.x + r.width / 2, r.y + r.height / 2, button, mask);
+}
+
+void pointer_at(int x, int y, unsigned button, unsigned mask)
+{
+    Rect v = bounds(expect(NULL, "scroll pane"));
     CHECK(v.x <= x && x < v.x + v.width && v.y <= y && y < v.y + v.height);
     /* GTK window coordinates include the client-side frame. */
     int inset = (geometry().width - v.width) / 2 - v.x;

@@ -18,6 +18,7 @@ void expect_action(const char *name);
 void resize(int width, int height);
 void shot(const char *name);
 XImage *capture(const char *name);
+void pointer_at(int x, int y, unsigned button, unsigned mask);
 void pointer(Node *target, unsigned button, unsigned mask);
 void key(const char *chord);
 void type_word(const char *word);

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Open [Cell Actions](docs/GUIDE.md#editing-cells) by right-clicking either margin beside a cell, its number or unselected Markdown preview text. Source editors and selected text keep their native menus without an extra submenu.
+
 ## 0.2.0 — Beta (2026-12-31)
 
 ### Editing and navigation

@@ -83,27 +83,33 @@ static void dismiss(GtkWidget *row)
     WAIT_UNTIL(!gtk_widget_get_parent(p));
 }
 
-static void press(GtkWidget *row, GtkWidget *target, double x, double y)
+static void press_at(IocWindow *w, double x, double y)
 {
-    graphene_point_t p;
-    g_assert_true(gtk_widget_compute_point(target, row, &GRAPHENE_POINT_INIT(x, y), &p));
-    g_assert_true(gtk_widget_pick(row, p.x, p.y, GTK_PICK_INSENSITIVE) == target);
-    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(row);
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(w->page);
     for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
         g_autoptr(GtkEventController) c = g_list_model_get_item(controllers, i);
         if (GTK_IS_GESTURE_CLICK(c) && gtk_gesture_single_get_button(GTK_GESTURE_SINGLE(c)) == GDK_BUTTON_SECONDARY) {
             g_assert_cmpint(gtk_event_controller_get_propagation_phase(c), ==, GTK_PHASE_CAPTURE);
-            g_signal_emit_by_name(c, "pressed", 1, (double)p.x, (double)p.y);
+            g_signal_emit_by_name(c, "pressed", 1, x, y);
             return;
         }
     }
-    g_error("Missing card context gesture");
+    g_error("Missing page context gesture");
+}
+
+static void press(GtkWidget *target, double x, double y)
+{
+    IocWindow *w = IOC_WINDOW(gtk_widget_get_root(target));
+    graphene_point_t p;
+    g_assert_true(gtk_widget_compute_point(target, w->page, &GRAPHENE_POINT_INIT(x, y), &p));
+    g_assert_true(gtk_widget_pick(w->page, p.x, p.y, GTK_PICK_INSENSITIVE) == target);
+    press_at(w, p.x, p.y);
 }
 
 static void rail(GtkWidget *row, const char *key)
 {
     GtkWidget *label = g_object_get_data(G_OBJECT(row), key);
-    press(row, label, 4, 4);
+    press(label, 4, 4);
 }
 
 static GtkWidget *labelled(GtkWidget *widget, const char *text)
@@ -244,66 +250,43 @@ static void source(void)
     IocWindow *w = open_book();
     GtkWidget *row = card(w, 1);
     GtkWidget *input = ioc_editor_input(w, 1);
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(input));
+    GtkTextView *view = GTK_TEXT_VIEW(input);
+    GMenuModel *original = gtk_text_view_get_extra_menu(view);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);
     gtk_text_buffer_select_range(buffer, &start, &end);
-    press(row, input, 40, 10);
-    g_assert_null(popup(row));
-    g_assert_cmpuint(w->selected, ==, 1);
-    g_assert_true(gtk_text_buffer_get_has_selection(buffer));
-    GMenuModel *model = gtk_text_view_get_extra_menu(GTK_TEXT_VIEW(input));
-    g_assert_nonnull(model);
-    g_assert_true(has(model, "win.insert-above::markdown"));
-    g_assert_true(has(model, "win.run"));
-    native_menu(input);
-    g_assert_true(has(menu(input), "clipboard.copy"));
-    GtkWidget *actions = labelled(popup(input), "Cell Actions");
-    g_assert_nonnull(actions);
-    g_assert_true(gtk_widget_activate(gtk_widget_get_ancestor(actions, GTK_TYPE_ACTIONABLE)));
-    g_assert_nonnull(popup(input));
-    ioc_editor_select_range(w, 1, 2);
-    g_assert_null(popup(input));
-    g_assert_cmpuint(w->selected, ==, 2);
-    press(row, input, 40, 10);
-    g_assert_null(popup(row));
-    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 2);
-    native_menu(input);
-    g_assert_true(has(menu(input), "win.run-selected"));
-    menu_item(input, "Duplicate 2 Cells", TRUE);
-    gtk_popover_popdown(GTK_POPOVER(popup(input)));
-    gtk_window_destroy(GTK_WINDOW(w));
-}
-
-static void first_focus(void)
-{
-    IocWindow *w = open_book();
-    GtkWidget *input = ioc_editor_input(w, 1);
-    GtkTextView *view = GTK_TEXT_VIEW(input);
-    GMenuModel *original = gtk_text_view_get_extra_menu(view);
-    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
+    for (guint count = 1; count <= 2; count++) {
+        if (count == 2)
+            ioc_editor_select_range(w, 1, 2);
+        press(input, 40, 10);
+        g_assert_null(popup(row));
+        g_assert_cmpuint(w->selected, ==, 1);
+        g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, count);
+        g_assert_true(gtk_text_buffer_get_has_selection(buffer));
+        g_assert_true(gtk_text_view_get_extra_menu(view) == original);
+        native_menu(input);
+        GMenuModel *model = menu(input);
+        g_assert_true(has(model, "clipboard.copy"));
+        g_assert_true(has(model, "clipboard.paste"));
+        g_assert_false(has(model, "win.copy-cells"));
+        g_assert_null(labelled(popup(input), "Cell Actions"));
+        gtk_popover_popdown(GTK_POPOVER(popup(input)));
+    }
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
     g_assert_true(gtk_text_view_get_extra_menu(view) == original);
-    g_assert_null(g_object_get_data(G_OBJECT(input), "cell-actions-model"));
-
-    /* Direct GTK activation doesn't pass through our secondary click or key handler. */
-    ioc_editor_focus(w, 1);
-    GMenuModel *extra = gtk_text_view_get_extra_menu(view);
-    g_assert_nonnull(extra);
-    if (original) {
-        g_autoptr(GMenuModel) section = g_menu_model_get_item_link(extra, 0, G_MENU_LINK_SECTION);
-        g_assert_true(section == original);
-    }
-    native_menu(input);
-    g_assert_true(has(menu(input), "win.run"));
-    g_assert_true(has(menu(input), "clipboard.copy"));
-    gtk_popover_popdown(GTK_POPOVER(popup(input)));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
+    g_assert_true(gtk_text_view_get_extra_menu(view) == original);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void safe_areas(void)
 {
-    IocWindow *w = open_book();
+    IocNotebook *book = ioc_notebook_parse(sample, strlen(sample), NULL);
+    const char *markdown = "# Notes\n\nλ &amp; [Documentation](https://example.invalid/) here.\n\n"
+                           "| Heading | Value |\n| --- | --- |\n| A | 1 |";
+    g_assert_true(ioc_cell_set_source(ioc_notebook_cell(book, 0), markdown, -1, NULL));
+    IocWindow *w = show_book(book);
     GtkWidget *row = card(w, 0);
     GtkWidget *preview = g_object_get_data(G_OBJECT(row), "markdown-preview");
     GtkWidget *picture = gtk_picture_new();
@@ -316,18 +299,84 @@ static void safe_areas(void)
     gtk_box_append(GTK_BOX(output), control);
     ioc_editor_focus(w, 1);
     WAIT_UNTIL(gtk_widget_get_width(picture) && gtk_widget_get_width(control));
-    press(row, labelled(preview, "Notes"), 2, 2);
-    press(row, picture, 2, 2);
-    press(card(w, 2), labelled(output, "saved"), 2, 2);
-    press(card(w, 2), control, 2, 2);
+    GtkWidget *notes = labelled(preview, "Notes");
+    GtkWidget *line = labelled(preview, "λ & Documentation here.");
+    g_assert_nonnull(line);
+    int middle = gtk_widget_get_height(line) / 2;
+    press(line, gtk_widget_get_width(line) / 2, middle);
+    gtk_label_select_region(GTK_LABEL(line), 0, 3);
+    press(line, 2, middle);
+    g_assert_true(gtk_label_get_selection_bounds(GTK_LABEL(line), NULL, NULL));
+    press(picture, 2, 2);
+    press(labelled(preview, "A"), 2, 2);
+    press(labelled(output, "saved"), 2, 2);
+    press(control, 2, 2);
     g_assert_null(popup(row));
     g_assert_null(popup(card(w, 2)));
     g_assert_cmpuint(w->selected, ==, 1);
-    press(row, preview, gtk_widget_get_width(preview) - 4, 2);
+    press(line, gtk_widget_get_width(line) - 4, middle);
+    g_assert_true(has(menu(row), "win.run"));
+    dismiss(row);
+    press(notes, 2, 2);
+    g_assert_true(has(menu(row), "win.run"));
+    dismiss(row);
+    press(preview, gtk_widget_get_width(preview) - 4, 2);
     g_assert_cmpuint(w->selected, ==, 0);
     g_assert_true(has(menu(row), "win.run"));
     g_assert_false(has(menu(row), "win.clear"));
     dismiss(row);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void margins(void)
+{
+    IocWindow *w = open_book();
+    gtk_window_set_default_size(GTK_WINDOW(w), 800, 600);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.cell-numbers", NULL));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.zoom-in", NULL));
+    gtk_widget_set_size_request(card(w, 0), -1, 700);
+    gtk_test_widget_wait_for_draw(GTK_WIDGET(w));
+    GtkAdjustment *scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w->scroll));
+    gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+    gtk_test_widget_wait_for_draw(GTK_WIDGET(w));
+    double before = gtk_adjustment_get_value(scroll);
+    g_assert_cmpfloat(before, >, 0);
+    g_assert_cmpuint(w->zoom, >, 100);
+    GtkWidget *row = card(w, 2);
+    GtkWidget *number = gtk_widget_get_prev_sibling(row);
+    g_assert_true(GTK_IS_LABEL(number));
+    press(number, 2, 2);
+    g_assert_true(has(menu(row), "win.run"));
+    dismiss(row);
+    ioc_editor_select_range(w, 1, 2);
+    graphene_rect_t a, b;
+    g_assert_true(gtk_widget_compute_bounds(card(w, 1), w->page, &a));
+    g_assert_true(gtk_widget_compute_bounds(row, w->page, &b));
+    double left = 3, right = gtk_widget_get_width(w->page) - 3;
+    g_assert_cmpfloat(a.origin.x, >, left);
+    g_assert_cmpfloat(b.origin.x + b.size.width, <, right);
+    double gap = b.origin.y - a.origin.y - a.size.height;
+    g_assert_cmpfloat(gap, >, 0);
+    press_at(w, left, b.origin.y - gap / 2);
+    press_at(w, b.origin.x + 5, b.origin.y - gap / 2);
+    press_at(w, right, gtk_widget_get_height(w->page) - 2);
+    g_assert_null(g_object_get_data(G_OBJECT(w), "active-cell-popup"));
+    g_assert_cmpuint(w->selected, ==, 2);
+    press_at(w, left, a.origin.y + a.size.height / 2);
+    g_assert_true(has(menu(card(w, 1)), "win.merge"));
+    g_assert_cmpuint(w->selected, ==, 1);
+    dismiss(card(w, 1));
+    press_at(w, right, b.origin.y + b.size.height / 2);
+    menu_item(row, "Duplicate 2 Cells", TRUE);
+    g_assert_cmpuint(w->selected, ==, 2);
+    dismiss(row);
+    g_assert_true(gtk_widget_compute_bounds(card(w, 3), w->page, &b));
+    press_at(w, left, b.origin.y + b.size.height / 2);
+    menu_item(card(w, 3), "Duplicate Cell", TRUE);
+    g_assert_cmpuint(w->selected, ==, 3);
+    g_assert_cmpuint(gtk_bitset_get_size(w->selection), ==, 1);
+    dismiss(card(w, 3));
+    g_assert_cmpfloat(gtk_adjustment_get_value(scroll), ==, before);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -398,21 +447,18 @@ static void reading(void)
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.cell-actions", NULL));
     GtkWidget *row = card(w, 2);
     GMenuModel *model = menu(row);
-    GMenuModel *source = gtk_text_view_get_extra_menu(GTK_TEXT_VIEW(ioc_editor_input(w, 2)));
     const char *allowed[] = { "win.copy-cells", "win.toggle-source", "win.toggle-outputs", "win.output-options" };
     const char *blocked[] = { "win.run", "win.run-selected", "win.clear", "win.cut-cells", "win.delete",
                               "win.duplicate", "win.insert::code" };
-    for (guint i = 0; i < G_N_ELEMENTS(allowed); i++) {
+    for (guint i = 0; i < G_N_ELEMENTS(allowed); i++)
         g_assert_true(has(model, allowed[i]));
-        g_assert_true(has(source, allowed[i]));
-    }
-    for (guint i = 0; i < G_N_ELEMENTS(blocked); i++) {
+    for (guint i = 0; i < G_N_ELEMENTS(blocked); i++)
         g_assert_false(has(model, blocked[i]));
-        g_assert_false(has(source, blocked[i]));
-    }
     dismiss(row);
     g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.reading", NULL));
-    g_assert_true(has(gtk_text_view_get_extra_menu(GTK_TEXT_VIEW(ioc_editor_input(w, 2))), "win.run"));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.cell-actions", NULL));
+    g_assert_true(has(menu(row), "win.run"));
+    dismiss(row);
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
@@ -927,8 +973,8 @@ int main(int argc, char **argv)
     g_test_add_func("/cell-menu/actions", actions);
     g_test_add_func("/cell-menu/selection", selection);
     g_test_add_func("/cell-menu/source", source);
-    g_test_add_func("/cell-menu/first-focus", first_focus);
     g_test_add_func("/cell-menu/safe-areas", safe_areas);
+    g_test_add_func("/cell-menu/margins", margins);
     g_test_add_func("/cell-menu/hover-scope", hover_scope);
     g_test_add_func("/cell-menu/reading", reading);
     g_test_add_func("/cell-menu/lifetime", lifetime);

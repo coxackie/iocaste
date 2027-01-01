@@ -1,5 +1,4 @@
 #include "window.h"
-#include "cell-menu.h"
 #include "quick-bar.h"
 #include "markdown.h"
 #include "navigation.h"
@@ -441,7 +440,6 @@ static void focus_enter(GtkEventControllerFocus *controller, GtkWidget *card)
         ioc_editor_cancel_jump(self);
     if (index != self->selected)
         select_cells(self, index, index, VISIT_SELECT);
-    ioc_cell_menu_focus(self, card);
 }
 
 
@@ -1281,7 +1279,6 @@ static void build_row(IocWindow *self, guint index, gboolean inserted)
         reading_row(self, index);
     name_cells(self, index, index + 1);
     gtk_box_insert_child_after(self->column, row, previous);
-    ioc_cell_menu_attach(self, card);
 }
 
 /* Use idle priority, not frame ticks: compositors may throttle even a mapped
