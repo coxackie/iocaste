@@ -4,6 +4,7 @@
 #include "table.h"
 
 #include <glib/gstdio.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -535,6 +536,9 @@ static void content_modes(void)
 static void invalid_options(void)
 {
     g_autoptr(IocNotebook) book = report_snapshot();
+    const guint levels[] = { 1, 0, 0, 0, 0, 0 };
+    const IocSlidePdf slides = { .levels = levels, .count = G_N_ELEMENTS(levels), .depth = 2 };
+    g_assert_cmpuint(slides.count, ==, ioc_notebook_count(book));
     const IocReportOptions invalid[] = {
         { .format = IOC_REPORT_HTML, .count = 1 },
         { .format = IOC_REPORT_HTML, .indices = (const guint[]){0} },
@@ -551,6 +555,11 @@ static void invalid_options(void)
         { .format = IOC_REPORT_PDF, .paper = (IocPaper)99 },
         { .format = IOC_REPORT_HTML, .content = (IocReportContent)99 },
         { .format = (IocReportFormat)99 },
+        { .format = IOC_REPORT_HTML, .slides = &slides },
+        { .format = IOC_REPORT_PDF, .slides = &slides, .indices = (const guint[]){1}, .count = 1 },
+        { .format = IOC_REPORT_PDF, .slides = &(IocSlidePdf){ .levels = levels, .count = slides.count - 1, .depth = 2 } },
+        { .format = IOC_REPORT_PDF, .slides = &(IocSlidePdf){ .levels = levels, .count = slides.count, .depth = 0 } },
+        { .format = IOC_REPORT_PDF, .slides = &(IocSlidePdf){ .levels = levels, .count = slides.count, .depth = 7 } },
     };
     for (guint i = 0; i < G_N_ELEMENTS(invalid); i++) {
         g_autoptr(GError) error = NULL;
@@ -571,6 +580,200 @@ static void check_pdf(GBytes *bytes)
     g_assert_cmpmem(data, 5, "%PDF-", 5);
     g_assert_nonnull(memchr(data, 0, length));
     g_assert_cmpmem(data + length - 5, 5, "%%EOF", 5);
+}
+
+/* Cairo writes one MediaBox per page, inside compressed object streams since PDF 1.7. */
+static void check_slide_pages(GBytes *bytes, guint expected)
+{
+    gsize length;
+    const char *data = g_bytes_get_data(bytes, &length), *end = data + length;
+    g_autoptr(GString) objects = g_string_new_len(data, length);
+    for (const char *p = data; (p = memmem(p, end - p, "/Type /ObjStm", 13));) {
+        p = memmem(p, end - p, "stream\n", 7);
+        g_assert_nonnull(p);
+        p += 7;
+        g_autoptr(GZlibDecompressor) z = g_zlib_decompressor_new(G_ZLIB_COMPRESSOR_FORMAT_ZLIB);
+        GConverterResult result;
+        do {
+            char buf[4096];
+            gsize consumed, written;
+            g_autoptr(GError) error = NULL;
+            result = g_converter_convert(G_CONVERTER(z), p, end - p, buf, sizeof buf, G_CONVERTER_INPUT_AT_END,
+                                         &consumed, &written, &error);
+            g_assert_no_error(error);
+            g_string_append_len(objects, buf, written);
+            p += consumed;
+        } while (result != G_CONVERTER_FINISHED);
+    }
+    guint pages = 0;
+    end = objects->str + objects->len;
+    for (const char *p = objects->str; (p = memmem(p, end - p, "/MediaBox", 9)); p += 9) {
+        double w, h;
+        g_assert_cmpint(sscanf(p, "/MediaBox [ 0 0 %lf %lf", &w, &h), ==, 2);
+        g_assert_cmpfloat(h, >, 0);
+        g_assert_cmpfloat_with_epsilon(w / h, 16.0 / 9, 0.0001);
+        pages++;
+    }
+    g_assert_cmpuint(pages, ==, expected);
+}
+
+static void check_slides(const IocNotebook *book, const IocSlidePdf *slides, guint pages, const char *expected)
+{
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = slides };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = ioc_report_render(book, &options, NULL, &error);
+    g_assert_no_error(error);
+    check_pdf(bytes);
+    check_slide_pages(bytes, pages);
+
+    /* Optional Poppler check: ignore line wrapping, retain every page break. */
+    g_autofree char *tool = g_find_program_in_path("pdftotext");
+    if (!expected || !tool)
+        return;
+    g_autoptr(GSubprocess) proc = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+                                                  &error, tool, "-raw", "-", "-", NULL);
+    g_assert_no_error(error);
+    g_autoptr(GBytes) output = NULL;
+    g_subprocess_communicate(proc, bytes, NULL, &output, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_true(g_subprocess_get_successful(proc));
+    g_autoptr(GString) text = g_string_new(NULL);
+    gsize length;
+    const char *data = g_bytes_get_data(output, &length);
+    for (gsize i = 0; i < length; i++)
+        if (data[i] == '\f' || !g_ascii_isspace(data[i]))
+            g_string_append_c(text, data[i] == '\f' ? '|' : data[i]);
+    g_assert_cmpstr(text->str, ==, expected);
+}
+
+static void slide_demo(void)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_open("docs/slides.ipynb", NULL);
+    g_assert_nonnull(book);
+    const guint levels[17] = { [0] = 1, [3] = 2, [8] = 2, [10] = 2, [14] = 2 };
+    IocSlidePdf slides = { .levels = levels, .count = G_N_ELEMENTS(levels), .depth = 2 };
+    guint64 revision = ioc_notebook_revision(book);
+    g_autofree char *before = ioc_notebook_serialize(book, NULL);
+    check_slides(book, &slides, 10, NULL);
+    slides.handout = TRUE;
+    check_slides(book, &slides, 5, NULL);
+
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_cancellable_cancel(cancel);
+    g_autoptr(GError) error = NULL;
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
+    g_assert_null(ioc_report_render(book, &options, cancel, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_autofree char *after = ioc_notebook_serialize(book, NULL);
+    g_assert_cmpstr(before, ==, after);
+    g_assert_cmpuint(ioc_notebook_revision(book), ==, revision);
+    g_assert_false(ioc_notebook_is_dirty(book));
+}
+
+#define SLIDE_BOOK(cells) "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[" cells "]}"
+#define SLIDE(role, text) "{\"cell_type\":\"markdown\",\"metadata\":{\"slideshow\":{\"slide_type\":\"" role "\"}},\"source\":\"" text "\"}"
+
+static void slide_steps(void)
+{
+    g_autoptr(IocNotebook) book = parse(SLIDE_BOOK(SLIDE("fragment", "") "," SLIDE("fragment", "# Prompt") ","
+        SLIDE("fragment", "") "," SLIDE("fragment", "## Answer") "," SLIDE("subslide", "")));
+    const guint levels[] = { 0, 1, 0, 2, 0 };
+    IocSlidePdf slides = { .levels = levels, .count = G_N_ELEMENTS(levels), .depth = 1 };
+    check_slides(book, &slides, 5, "|Prompt|Prompt|PromptAnswer||");
+    slides.handout = TRUE;
+    check_slides(book, &slides, 2, "PromptAnswer||");
+    slides.handout = FALSE;
+    slides.headings = TRUE;
+    check_slides(book, &slides, 1, "PromptAnswer|");
+    slides.depth = 6;
+    check_slides(book, &slides, 2, "Prompt|Answer|");
+}
+
+static void slide_visibility(void)
+{
+    g_autoptr(GString) tall = g_string_new(NULL);
+    for (guint i = 0; i < 100; i++)
+        g_string_append(tall, "line\\n\\n");
+    const guint levels[6] = { 0 };
+    IocSlidePdf slides = { .levels = levels, .count = G_N_ELEMENTS(levels), .depth = 2 };
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
+    /* Unhide one oversized half at a time, keeping its public counterpart. */
+    for (guint exposed = 0; exposed < 3; exposed++) {
+        g_autofree char *json = g_strdup_printf(SLIDE_BOOK(SLIDE("slide", "Intro") "," SLIDE("notes", "%s") ","
+            SLIDE("skip", "%s") "," "{\"cell_type\":\"raw\",\"metadata\":{\"raw_mimetype\":\"text/html\"},\"source\":\"%s\"},"
+            "{\"cell_type\":\"code\",\"metadata\":{\"slideshow\":{\"slide_type\":\"subslide\"},\"jupyter\":{\"source_hidden\":%s}},"
+            "\"source\":\"%s\",\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"Result\"}]},"
+            "{\"cell_type\":\"code\",\"metadata\":{\"slideshow\":{\"slide_type\":\"fragment\"},\"jupyter\":{\"outputs_hidden\":%s}},"
+            "\"source\":\"Code\",\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"%s\"}]}"),
+            tall->str, tall->str, tall->str, exposed == 1 ? "false" : "true", tall->str,
+            exposed == 2 ? "false" : "true", tall->str);
+        g_autoptr(IocNotebook) book = parse(json);
+        if (!exposed) {
+            check_slides(book, &slides, 3, "Intro|Result|ResultCode|");
+            continue;
+        }
+        g_autoptr(GError) error = NULL;
+        g_assert_null(ioc_report_render(book, &options, NULL, &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+        g_autofree char *message = g_ascii_strdown(error->message, -1);
+        g_assert_nonnull(strstr(message, "slide 2"));
+        g_assert_nonnull(strstr(message, exposed == 1 ? "cell 5" : "cell 6"));
+        if (exposed == 1) {
+            slides.code = IOC_DECK_RESULTS_ONLY;
+            check_slides(book, &slides, 3, "Intro|Result|Result|");
+            slides.code = IOC_DECK_DEFAULT;
+        }
+    }
+}
+
+static void slide_tables(void)
+{
+    g_autoptr(IocNotebook) book = parse(SLIDE_BOOK("{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"hide()\",\"outputs\":["
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"plain\",\"text/csv\":\"a,b\\n1,2\"}},"
+        "{\"output_type\":\"display_data\",\"data\":{" SAMPLE ",\"text/plain\":\"plain\"}}]}"));
+    const IocSlidePdf slides = { .levels = (const guint[]){0}, .count = 1, .depth = 2 };
+    /* CSV has no declared header: its first record is data. */
+    check_slides(book, &slides, 1, "Column1Column2ab121rowsupplied·Datamaybepartialorroundedx0.0|");
+}
+
+static void slide_fallback(void)
+{
+    g_autoptr(IocNotebook) book = parse(SLIDE_BOOK("{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"\",\"outputs\":["
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"Saved text\",\"application/vnd.plotly.v1+json\":"
+        "{\"data\":[{\"type\":\"surface\",\"z\":[[0,1],[1,0]]}]}}}]}"));
+    const IocSlidePdf slides = { .levels = (const guint[]){0}, .count = 1, .depth = 2 };
+    check_slides(book, &slides, 1, "Plotly:figureunavailableforthisslide.Savedtext|");
+}
+
+static void slide_limits(void)
+{
+    g_autoptr(GString) json = g_string_new("{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{},\"cells\":[" SLIDE("slide", "Start"));
+    for (guint i = 0; i < IOC_PDF_MAX_PAGES; i++)
+        g_string_append(json, "," SLIDE("fragment", ""));
+    g_string_append(json, "]}");
+    g_autoptr(IocNotebook) book = parse(json->str);
+    g_autofree guint *levels = g_new0(guint, ioc_notebook_count(book));
+    IocSlidePdf slides = { .levels = levels, .count = ioc_notebook_count(book), .depth = 2 };
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
+    g_autoptr(GError) error = NULL;
+    g_assert_null(ioc_report_render(book, &options, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+    slides.handout = TRUE;
+    check_slides(book, &slides, 1, "Start|");
+}
+
+static void slide_errors(void)
+{
+    const IocSlidePdf slides = { .levels = (const guint[]){0}, .count = 1, .depth = 2, .headings = TRUE };
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
+    g_autoptr(IocNotebook) invalid = parse(SLIDE_BOOK(SLIDE("future", "Text")));
+    g_autoptr(IocNotebook) notes = parse(SLIDE_BOOK(SLIDE("notes", "Private")));
+    g_autoptr(GError) error = NULL;
+    g_assert_null(ioc_report_render(invalid, &options, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error(&error);
+    g_assert_null(ioc_report_render(notes, &options, NULL, &error));
+    g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
 }
 
 static void pdf_binary(void)
@@ -1048,6 +1251,13 @@ int main(int argc, char **argv)
     g_test_add_func("/report/sparse-indices", sparse_indices);
     g_test_add_func("/report/content-modes", content_modes);
     g_test_add_func("/report/invalid-options", invalid_options);
+    g_test_add_func("/report/slides/demo", slide_demo);
+    g_test_add_func("/report/slides/steps", slide_steps);
+    g_test_add_func("/report/slides/visibility", slide_visibility);
+    g_test_add_func("/report/slides/errors", slide_errors);
+    g_test_add_func("/report/slides/tables", slide_tables);
+    g_test_add_func("/report/slides/limits", slide_limits);
+    g_test_add_func("/report/slides/fallback", slide_fallback);
     g_test_add_func("/report/pdf-binary", pdf_binary);
     g_test_add_func("/report/pdf-heading", pdf_heading);
     g_test_add_func("/report/illustrated", illustrated_report);

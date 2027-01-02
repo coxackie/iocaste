@@ -5,6 +5,8 @@
 #include "table.h"
 #include <pango/pangocairo.h>
 
+#define IOC_PDF_MAX_PAGES 2000u
+
 /* Private to a single export worker. Page coordinates and sizes are points.
  * The first failure stops layout; finish transfers the error, not a partial file. */
 typedef struct {
@@ -16,6 +18,8 @@ typedef struct {
     const char *title;
     double left, top, width, bottom, y;
     guint page;
+    guint slide, cell;  /* One-based for slide diagnostics; zero in ordinary reports. */
+    GPtrArray *steps;
     int outlines[6];
     char *heading;
     PangoAttrList *heading_attrs;
@@ -34,6 +38,9 @@ void ioc_pdf_free(IocPdf *pdf);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocPdf, ioc_pdf_free)
 GBytes *ioc_pdf_finish(IocPdf *pdf, GError **error);
 gboolean ioc_pdf_ok(IocPdf *pdf);
+/* Record only newly visible material. The last step emits the complete slide sequence. */
+void ioc_pdf_begin_step(IocPdf *pdf);
+void ioc_pdf_end_step(IocPdf *pdf, gboolean last);
 /* Reserve space at the current position (or advance a page); does not advance y. */
 gboolean ioc_pdf_fit(IocPdf *pdf, double height);
 

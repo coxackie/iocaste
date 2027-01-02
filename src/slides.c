@@ -62,11 +62,8 @@ static void slides_free(gpointer data)
  * small grid or use the producer's alternative, never a sampled dataset. */
 static GtkWidget *grid(const IocBlock *block)
 {
-    yyjson_val *data = ioc_table_data(block->record);
-    g_autoptr(IocTable) table = ioc_table_parse(data, IOC_TABLE_RESOURCE);
+    g_autoptr(IocTable) table = ioc_table_slide(block->record);
     if (!table)
-        table = ioc_table_parse(data, IOC_TABLE_CSV);
-    if (!table || (table->rows + 1) * table->columns > 256)
         return NULL;
     GtkWidget *view = gtk_grid_new();
     gtk_widget_set_halign(view, GTK_ALIGN_CENTER);

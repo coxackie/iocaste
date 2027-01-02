@@ -1,11 +1,18 @@
 #pragma once
 
-#include "notebook.h"
+#include "deck.h"
 #include "storage.h"
 
 typedef enum { IOC_REPORT_PDF, IOC_REPORT_HTML } IocReportFormat;
 typedef enum { IOC_REPORT_ALL, IOC_REPORT_NO_CODE, IOC_REPORT_RESULTS } IocReportContent;
 typedef enum { IOC_PAPER_A4, IOC_PAPER_LETTER } IocPaper;
+
+typedef struct {
+    const guint *levels; /* One heading level per cell of the same snapshot. */
+    guint count, depth;
+    gboolean headings, handout;
+    IocDeckCode code;
+} IocSlidePdf;
 
 /* Worker inputs borrowed for the duration of the call, independent of GTK.
  * NULL indices and zero count select the entire snapshot. Otherwise supply
@@ -20,6 +27,7 @@ typedef struct {
     gboolean landscape;
     guint margin_mm;  /* 10–35, or zero for the default (20). */
     const struct stat *confirmed_pdf;  /* Borrowed, explicitly approved identity; NULL creates only. */
+    const IocSlidePdf *slides;  /* Whole-deck PDF instead of a continuous report. */
 } IocReportOptions;
 
 /* Synchronous and offline. Returned document bytes belong to the caller.

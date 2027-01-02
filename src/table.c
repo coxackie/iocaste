@@ -358,3 +358,14 @@ IocTable *ioc_table_parse(yyjson_val *data, IocTableKind kind)
         return ioc_table_html(value);
     return kind == IOC_TABLE_CSV ? csv(value) : resource(value);
 }
+
+IocTable *ioc_table_slide(yyjson_val *record)
+{
+    yyjson_val *data = ioc_table_data(record);
+    g_autoptr(IocTable) table = ioc_table_parse(data, IOC_TABLE_RESOURCE);
+    if (!table)
+        table = ioc_table_parse(data, IOC_TABLE_CSV);
+    if (!table || (table->rows + 1) * table->columns > 256)
+        return NULL;
+    return g_steal_pointer(&table);
+}

@@ -1,6 +1,8 @@
 #include "presentation.h"
 #include "image.h"
 #include "results.h"
+#include "slide-settings.h"
+#include "broadway.h"
 #include "gui-wait.h"
 
 #include <dlfcn.h>
@@ -1172,6 +1174,8 @@ static void report_dialog(void)
     WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-html"));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-slides"));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), ADW_TYPE_COMBO_ROW, "Grouping"));
     AdwComboRow *format = report_combo(w, "Format"), *content = report_combo(w, "Content");
     AdwComboRow *scope = report_combo(w, "Scope"), *paper = report_combo(w, "Paper size");
     g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(format)), ==, "PDF");
@@ -1401,14 +1405,19 @@ GFile *gtk_file_dialog_save_finish(GtkFileDialog *dialog, GAsyncResult *result, 
     return finish(dialog, result, error);
 }
 
-static void choose_pdf(IocWindow *w, GFile *file, guint scope)
+static void submit_pdf(IocWindow *w, GFile *file)
 {
     g_atomic_int_set(&pdf_renders, 0);
-    adw_combo_row_set_selected(open_report(w), scope);
     report_choice = file;
     click(w, "_Export…");
     report_choice = NULL;
     g_assert_true(w->picker);
+}
+
+static void choose_pdf(IocWindow *w, GFile *file, guint scope)
+{
+    adw_combo_row_set_selected(open_report(w), scope);
+    submit_pdf(w, file);
 }
 
 static void confirm_pdf(IocWindow *w, GFile *file)
@@ -1425,6 +1434,81 @@ static void confirm_pdf(IocWindow *w, GFile *file)
     g_assert_cmpstr(adw_alert_dialog_get_close_response(alert), ==, "cancel");
     g_assert_cmpint(adw_alert_dialog_get_response_appearance(alert, "replace"), ==, ADW_RESPONSE_DESTRUCTIVE);
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+}
+
+static void slide_pdf(void)
+{
+    IocWindow *w = report_book();
+    guint depth = ioc_slide_settings()->depth;
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.commands", NULL));
+    GtkWidget *palette = g_object_get_data(G_OBJECT(w), "command-palette");
+    GtkWidget *search = find(palette, GTK_TYPE_SEARCH_ENTRY, NULL);
+    gtk_editable_set_text(GTK_EDITABLE(search), "export slides");
+    g_signal_emit_by_name(search, "activate");
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpstr(adw_dialog_get_title(dialog(w)), ==, "Export Slides as PDF");
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), ADW_TYPE_COMBO_ROW, "Scope"));
+    g_assert_null(find(GTK_WIDGET(dialog(w)), ADW_TYPE_COMBO_ROW, "Paper size"));
+    AdwComboRow *layout = report_combo(w, "Layout"), *code = report_combo(w, "Code");
+    AdwComboRow *grouping = report_combo(w, "Grouping"), *levels = report_combo(w, "Heading levels");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(layout)), ==, "Presentation");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(grouping)), ==, "Auto");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(code)), ==, "Auto");
+    g_assert_cmpuint(adw_combo_row_get_selected(levels), ==, depth - 1);
+    adw_combo_row_set_selected(layout, 1);
+    adw_combo_row_set_selected(grouping, 1);
+    adw_combo_row_set_selected(levels, depth % 6);
+    adw_combo_row_set_selected(code, 1);
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(layout)), ==, "Handout");
+    g_assert_cmpstr(gtk_string_object_get_string(adw_combo_row_get_selected_item(code)), ==, "Show");
+
+    g_autofree char *dir = g_dir_make_tmp("iocaste-slides-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "slides.pdf", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_assert_true(g_file_set_contents(path, "Original", -1, NULL));
+    submit_pdf(w, file);
+    /* An unselected cell is part of the deck. Freeze its pending edit at
+     * chooser acceptance, not when the options open or Replace is clicked. */
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ioc_editor_input(w, 3)));
+    g_autoptr(GString) tall = g_string_new(NULL);
+    for (guint i = 0; i < 150; i++)
+        g_string_append(tall, "print(1)\n");
+    w->busy = TRUE;
+    gtk_text_buffer_set_text(buffer, tall->str, -1);
+    w->busy = FALSE;
+    confirm_pdf(w, file);
+    gtk_text_buffer_set_text(buffer, "gap", -1);
+    click(w, "_Replace");
+    WAIT(!g_object_get_data(G_OBJECT(w), "ioc-report-export") && ADW_IS_ALERT_DIALOG(dialog(w)) &&
+         gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog(w));
+    g_assert_cmpstr(adw_alert_dialog_get_heading(alert), ==, "Could Not Export Slides");
+    g_assert_false(adw_alert_dialog_get_body_use_markup(alert));
+    g_autofree char *body = g_ascii_strdown(adw_alert_dialog_get_body(alert), -1);
+    g_assert_nonnull(strstr(body, "slide"));
+    g_assert_nonnull(strstr(body, "cell"));
+    g_autofree char *contents = NULL;
+    g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+    g_assert_cmpstr(contents, ==, "Original");
+    adw_dialog_close(dialog(w));
+    WAIT(!dialog(w));
+    g_assert_cmpuint(ioc_slide_settings()->depth, ==, depth);
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.export-slides", NULL));
+    WAIT(dialog(w) && gtk_widget_get_mapped(GTK_WIDGET(dialog(w))));
+    g_assert_cmpuint(adw_combo_row_get_selected(report_combo(w, "Code")), ==, 0);
+    g_assert_cmpuint(adw_combo_row_get_selected(report_combo(w, "Layout")), ==, 0);
+    submit_pdf(w, file);
+    confirm_pdf(w, file);
+    click(w, "_Replace");
+    WAIT(!dialog(w) && !g_object_get_data(G_OBJECT(w), "ioc-report-export"));
+    g_autofree char *pdf = NULL;
+    g_assert_true(g_file_get_contents(path, &pdf, NULL, NULL));
+    g_assert_true(g_str_has_prefix(pdf, "%PDF-"));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    gtk_window_destroy(GTK_WINDOW(w));
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 
 static void pdf_confirmation(void)
@@ -1684,6 +1768,7 @@ static void cancel_on_ready(GAction *save, GParamSpec *spec, IocWindow *w)
     g_assert_cmpstr(adw_toast_get_button_label(progress), ==, "Cancel");
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-report"));
     g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-html-no-code"));
+    g_assert_false(g_action_group_get_action_enabled(G_ACTION_GROUP(w), "export-slides"));
     g_signal_emit_by_name(progress, "button-clicked");
 }
 
@@ -1874,6 +1959,8 @@ static void stale_picker(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        g_log_set_writer_func(broadway_log, NULL, NULL);
     g_setenv("GTK_A11Y", "test", TRUE);
     g_autoptr(AdwApplication) application = adw_application_new(NULL, G_APPLICATION_NON_UNIQUE);
     app = GTK_APPLICATION(application);
@@ -1906,6 +1993,7 @@ int main(int argc, char **argv)
     g_test_add_func("/presentation/images", images);
     g_test_add_func("/presentation/save-picker", save_picker);
     g_test_add_func("/presentation/report-dialog", report_dialog);
+    g_test_add_func("/presentation/slide-pdf", slide_pdf);
     g_test_add_func("/presentation/report-picker", report_picker);
     g_test_add_func("/presentation/report-scopes", report_scopes);
     g_test_add_func("/presentation/report-replace-pdf", report_replace_pdf);

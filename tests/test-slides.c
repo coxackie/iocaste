@@ -1,4 +1,5 @@
 #include "window.h"
+#include "report.h"
 #include "slide-settings.h"
 #include "viewer.h"
 #include "broadway.h"
@@ -377,6 +378,49 @@ static char *saved_output(const char *path)
     g_assert_nonnull(book);
     yyjson_val *outputs = ioc_cell_outputs(ioc_notebook_cell(book, 0));
     return yyjson_val_write(yyjson_arr_get_first(outputs), 0, NULL);
+}
+
+static void render_plot_pdf(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+    (void)source;
+    const IocSlidePdf slides = { .levels = (const guint[]){0}, .count = 1, .depth = 2 };
+    const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
+    GError *error = NULL;
+    GBytes *bytes = ioc_report_render(data, &options, cancel, &error);
+    if (bytes)
+        g_task_return_pointer(task, bytes, (GDestroyNotify)g_bytes_unref);
+    else
+        g_task_return_error(task, error);
+}
+
+static void plot_pdf(void)
+{
+    /* No window, editor preview or live camera. Exercise the worker handoff
+     * with GL and the text fallback on the private Broadway display. */
+    gboolean gl = gdk_display_prepare_gl(gdk_display_get_default(), NULL);
+    for (guint saved = 0; saved < 2; saved++) {
+        const char *path = saved ? "tests/fixtures/m3-formats.ipynb" : "tests/fixtures/scene-layout.ipynb";
+        g_autoptr(IocNotebook) fixture = ioc_notebook_open(path, NULL);
+        g_assert_nonnull(fixture);
+        yyjson_val *outputs = ioc_cell_outputs(ioc_notebook_cell(fixture, 0));
+        g_autofree char *output = yyjson_val_write(yyjson_arr_get(outputs, saved), 0, NULL);
+        g_autofree char *json = g_strdup_printf("{\"nbformat\":4,\"nbformat_minor\":4,\"metadata\":{},\"cells\":["
+                                              CODE("", "", "%s") "]}", output);
+        g_autoptr(IocNotebook) book = ioc_notebook_parse(json, strlen(json), NULL);
+        g_assert_nonnull(book);
+        g_autoptr(GTask) task = g_task_new(NULL, NULL, NULL, NULL);
+        g_task_set_task_data(task, book, NULL);
+        g_task_run_in_thread(task, render_plot_pdf);
+        WAIT(g_task_get_completed(task));
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GBytes) bytes = g_task_propagate_pointer(task, &error);
+        g_assert_no_error(error);
+        gsize size;
+        const char *pdf = g_bytes_get_data(bytes, &size);
+        g_assert_cmpint(memmem(pdf, size, "/Width 1600", 11) != NULL, ==, gl && !saved);
+        g_assert_cmpint(memmem(pdf, size, "/Width 104", 10) != NULL, ==, saved);
+        g_assert_false(ioc_notebook_is_dirty(book));
+    }
 }
 
 static GtkEventController *plot_controller(GtkWidget *area, GType type)
@@ -961,6 +1005,7 @@ int main(int argc, char **argv)
     g_test_add_func("/slides/rejected", rejected);
     g_test_add_func("/slides/frozen", frozen);
     g_test_add_func("/slides/plot", plot);
+    g_test_add_func("/slides/plot-pdf", plot_pdf);
     g_test_add_func("/slides/long", long_slide);
     g_test_add_func("/slides/staging", staging);
     g_test_add_func("/slides/svg-zoom", svg_zoom);

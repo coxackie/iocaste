@@ -88,6 +88,7 @@ static const char *const commands[][N_FIELDS] = {
     { "export-report", "Export Report…" },
     { "export-html", "Export HTML Report With Code…" },
     { "export-html-no-code", "Export HTML Report Without Code…" },
+    { "export-slides", "Export Slides as PDF…", "Export Presentation Handout PDF" },
     { "drafts", "Toggle Recovery Drafts" },
     { "shortcuts", "Keyboard Shortcuts" },
     { "about", "About Iocaste" },

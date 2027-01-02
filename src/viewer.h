@@ -16,6 +16,14 @@ void ioc_viewer_inherit(GtkWidget *panel, GtkWidget *previous);
 #define IOC_PLOT_MAX_SIDE 8192
 #define IOC_PLOT_MAX_PIXELS 16777216
 
+enum { IOC_STILL_WIDTH = 1600, IOC_STILL_HEIGHT = 680 };
+
+/* Borrow an immutable figure on the export worker. The GTK thread must
+ * service the default context; its owner can also call directly. Returns
+ * a new 1600×680 memory texture at the initial view, or NULL on failure,
+ * cancellation or a two-second worker wait timeout. No window is needed. */
+GdkTexture *ioc_viewer_still(yyjson_val *plot, GCancellable *cancel);
+
 /* Capture on the GTK thread. The returned image is independent of the viewer. */
 GdkTexture *ioc_plot_capture(GtkWidget *area, GError **error);
 gboolean ioc_plot_write_png(GdkTexture *image, GFile *file, GError **error);

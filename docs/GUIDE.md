@@ -112,6 +112,17 @@ The [3D view](OUTPUTS.md#interactive-3d-previews) and [animation controls](OUTPU
 
 **Show Code** applies only to this presentation. If a notebook contains only code with no results, mark its first cell **Slide** to present the source. Iocaste remembers slide zoom, heading depth and marker visibility locally, not the current step.
 
+### Exporting slides as PDF
+
+Choose **F10 → Presentation → Export Slides as PDF…**. The whole presentation is exported in widescreen 16:9, independent of zoom and scroll position. Try both layouts with [How tall is the wreck?](slides.ipynb):
+
+- **Presentation** gives you 10 pages, one for each step. Earlier content stays in place as you turn the page. Explicit blank or repeated steps are kept.
+- **Handout** gives you 5 pages, one for each completed slide or subslide, with all its answers visible.
+
+**Auto** follows F5. You can group by headings instead, choose the heading levels, or show or hide code for this export. Speaker notes, skipped cells and saved hidden sources and outputs stay out of both layouts. Review visible results before sharing: they can repeat private text.
+
+A PDF page can’t scroll. If a slide is too tall, the error identifies the slide and notebook cell. Split it with a **Slide** or **Subslide** marker, not a **Fragment**. For continuous pages, use [Export Report](OUTPUTS.md#export-a-report) instead. See [how figures are exported](OUTPUTS.md#slide-pdfs).
+
 ### Marking cells
 
 Right-click either margin beside a single editable cell and choose **Slide Role**, or press **Ctrl+F10** on the active cell. For frequent changes, turn on **F10 → Presentation → Show Presentation Markers**. Click or right-click a marker to open its role menu directly.

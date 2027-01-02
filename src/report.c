@@ -1,4 +1,5 @@
 #include "report.h"
+#include "mesh.h"
 #include "output.h"
 #include "pdf.h"
 #include "report-markdown.h"
@@ -136,10 +137,14 @@ static void notice(Report *r, const char *text)
 static gboolean raster(Report *r, yyjson_val *data, const char *alt, const char *label)
 {
     IocFigure figure;
-    if ((!r->pdf && !r->png_left) || !ioc_report_image(&r->media, data, r->pdf ? r->pdf->width : 0, &figure))
+    if (!r->pdf && !r->png_left)
+        return FALSE;
+    double width = r->pdf ? r->pdf->width : 0;
+    gboolean saved = ioc_report_image(&r->media, data, width, &figure);
+    if (!saved && (!r->media.slides || !ioc_report_plot(&r->media, data, width, &figure)))
         return FALSE;
     g_autoptr(GdkTexture) texture = figure.texture;
-    const char *note = ioc_report_static_note(data, TRUE, figure.animation);
+    const char *note = saved ? ioc_report_static_note(data, TRUE, figure.animation) : "Plotly: initial view only.";
     if (r->pdf) {
         ioc_pdf_figure(r->pdf, &figure, label, note);
         return TRUE;
@@ -467,10 +472,21 @@ static void output(Report *r, const IocBlock *block, const char *label)
         return;
     if (label)
         ioc_pdf_text(r->pdf, label, IOC_PDF_LABEL, 0, 0, NULL);
-    notice(r, ioc_report_static_note(data, FALSE, FALSE));
+    if (r->media.slides && yyjson_is_obj(yyjson_obj_get(data, IOC_MESH_MIME)))
+        notice(r, "Plotly: figure unavailable for this slide.");
+    else
+        notice(r, ioc_report_static_note(data, FALSE, FALSE));
     g_autoptr(GString) tex = ioc_report_payload(yyjson_obj_get(data, "text/latex"), IOC_TEX_LIMIT);
     if (tex && formula(r, tex, TRUE))
         return;
+    if (r->media.slides) {
+        g_autoptr(IocTable) table = ioc_table_slide(block->record);
+        if (table)
+            ioc_pdf_table(r->pdf, table);
+        else
+            literal(r, block);
+        return;
+    }
     /* Never reinterpret a selected plain/JSON alternative or a truncated
      * prefix as Markdown just because the bundle also advertises Markdown. */
     if (!tex && !block->truncated && !yyjson_obj_get(data, "text/html") && !yyjson_obj_get(data, "application/json")) {
@@ -550,6 +566,52 @@ static gboolean cell_report(Report *r, const IocCell *cell, guint number, IocRep
     return TRUE;
 }
 
+static void slide_item(Report *r, const IocNotebook *book, const IocDeckItem *item)
+{
+    const IocCell *cell = ioc_notebook_cell(book, item->cell);
+    r->pdf->cell = item->cell + 1;
+    if (item->source) {
+        const GString *source = ioc_cell_source(cell);
+        if (g_str_equal(ioc_cell_kind(cell), "markdown"))
+            markdown(r, source, ioc_cell_attachments(cell));
+        else
+            code(r, source);
+    }
+    if (item->outputs && active(r)) {
+        g_autoptr(GPtrArray) blocks = ioc_output_report_blocks(ioc_cell_outputs(cell));
+        if (!blocks->len)
+            notice(r, "[No static preview]");
+        for (guint i = 0; i < blocks->len && active(r); i++)
+            output(r, blocks->pdata[i], NULL);
+    }
+}
+
+static GBytes *slide_pdf(Report *r, const IocNotebook *book, const IocSlidePdf *slides, GError **error)
+{
+    g_autoptr(IocDeck) deck = ioc_deck_new(book, slides->levels, slides->depth, slides->headings, slides->code, error);
+    if (!deck)
+        return NULL;
+    if ((slides->handout ? deck->n_slides : deck->n_steps) > IOC_PDF_MAX_PAGES) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "The PDF exceeds the 2,000 page limit.");
+        return NULL;
+    }
+    r->media.slides = TRUE;
+    for (guint i = 0; i < deck->n_slides && active(r); i++) {
+        const IocDeckSlide *slide = &deck->slides[i];
+        guint next = slide->begin;
+        /* A handout records the entire slide in a single step. Even a step
+         * without any items needs its own page in a presentation. */
+        guint first = slides->handout ? slide->end_step - 1 : slide->begin_step;
+        for (guint k = first; k < slide->end_step && active(r); k++) {
+            ioc_pdf_begin_step(r->pdf);
+            while (next < deck->steps[k].end && active(r))
+                slide_item(r, book, &deck->items[next++]);
+            ioc_pdf_end_step(r->pdf, k + 1 == slide->end_step);
+        }
+    }
+    return ioc_pdf_finish(r->pdf, error);
+}
+
 static gboolean valid_options(const IocReportOptions *o, guint n)
 {
     if (!o || (guint)o->format > IOC_REPORT_HTML || (guint)o->content > IOC_REPORT_RESULTS ||
@@ -557,6 +619,16 @@ static gboolean valid_options(const IocReportOptions *o, guint n)
         (o->title && !g_utf8_validate(o->title, -1, NULL)) || (o->author && !g_utf8_validate(o->author, -1, NULL)) ||
         (o->indices != NULL) != (o->count != 0) || o->count > n)
         return FALSE;
+    const IocSlidePdf *s = o->slides;
+    if (s) {
+        if (o->format != IOC_REPORT_PDF || o->indices || o->content != IOC_REPORT_ALL ||
+            s->count != n || (n && !s->levels) || s->depth < 1 || s->depth > 6 ||
+            (guint)s->code > IOC_DECK_CODE_AND_RESULTS)
+            return FALSE;
+        for (guint i = 0; i < n; i++)
+            if (s->levels[i] > 6)
+                return FALSE;
+    }
     for (guint i = 0; i < o->count; i++)
         if (o->indices[i] >= n || (i && o->indices[i] <= o->indices[i - 1]))
             return FALSE;
@@ -584,6 +656,8 @@ GBytes *ioc_report_render(const IocNotebook *snapshot, const IocReportOptions *o
     g_autoptr(IocPdf) pdf = NULL;
     if (options->format == IOC_REPORT_PDF) {
         r.pdf = pdf = ioc_pdf_new(options, title, &r.media);
+        if (options->slides)
+            return slide_pdf(&r, snapshot, options->slides, error);
     } else {
         r.html = html = g_string_new(NULL);
         r.css = css = g_string_new(style);

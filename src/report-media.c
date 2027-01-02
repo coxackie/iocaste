@@ -1,7 +1,9 @@
 #include "report-media.h"
 #include "image.h"
+#include "mesh.h"
 #include "nbjson.h"
 #include "tex.h"
+#include "viewer.h"
 
 #include <glycin.h>
 #include <math.h>
@@ -61,11 +63,30 @@ gboolean ioc_report_math(IocReportMedia *media, const GString *tex, gboolean dis
     media->pixels_left -= g_bytes_get_size(pixels) / 4;
     guint w = size.width * scale, h = size.height * scale;
     figure->texture = gdk_memory_texture_new(w, h, GDK_MEMORY_DEFAULT, pixels, w * 4);
-    figure->width = width > 0 ? MIN(width, size.width * 12.0 / IOC_TEX_PRINT_EM) : size.width;
+    figure->formula = TRUE;
+    figure->width = width > 0 ? size.width * 12.0 / IOC_TEX_PRINT_EM : size.width;
+    if (width > 0 && !media->slides)
+        figure->width = MIN(width, figure->width);
     double unit = figure->width / size.width;
     figure->height = size.height * unit;
     figure->baseline = size.baseline * unit;
     return TRUE;
+}
+
+gboolean ioc_report_plot(IocReportMedia *media, yyjson_val *data, double width, IocFigure *figure)
+{
+    yyjson_val *plot = yyjson_obj_get(data, IOC_MESH_MIME);
+    static_assert(IOC_STILL_WIDTH <= MAX_SIDE && IOC_STILL_HEIGHT <= MAX_SIDE &&
+                  IOC_STILL_WIDTH * IOC_STILL_HEIGHT <= MAX_PIXELS);
+    const guint pixels = IOC_STILL_WIDTH * IOC_STILL_HEIGHT;
+    if (!ioc_mesh_candidate(plot) || !admit(media, media->images) ||
+        pixels > media->pixels_left || !gtk_is_initialized())
+        return FALSE;
+    media->images++;
+    media->pixels_left -= pixels;
+    *figure = (IocFigure){ .texture = ioc_viewer_still(plot, media->cancel), .width = width,
+                           .height = width * IOC_STILL_HEIGHT / IOC_STILL_WIDTH };
+    return figure->texture != NULL;
 }
 
 static GBytes *image_bytes(yyjson_val *value, const char *mime)

@@ -145,7 +145,7 @@ static GQueue pending = G_QUEUE_INIT;
 static guint active, viewers;
 static gsize snapshots, reserved;
 
-/* GTK supplies a current context, depth attachment and physical viewport. */
+/* Both targets supply a current context, depth attachment and physical viewport. */
 static const char vertex[] =
     "layout(location=0) in vec3 position;\n"
     "layout(location=1) in vec3 color; layout(location=2) in vec3 normal;\n"
@@ -397,17 +397,21 @@ static void release_pipeline(Pipeline *gl)
     glDeleteProgram(gl->program);
 }
 
+static void release_gl(Viewer *viewer)
+{
+    glUseProgram(0);
+    release_pipeline(&viewer->gl);
+    release_pipeline(&viewer->lines);
+    release_pipeline(&viewer->markers);
+}
+
 static void unrealize(GtkGLArea *area, Viewer *viewer)
 {
     GdkGLContext *context = gtk_gl_area_get_context(area);
     if (context && (viewer->gl.program || viewer->lines.program || viewer->markers.program)) {
         gdk_gl_context_make_current(context);
-        if (gdk_gl_context_get_current() == context) {
-            glUseProgram(0);
-            release_pipeline(&viewer->gl);
-            release_pipeline(&viewer->lines);
-            release_pipeline(&viewer->markers);
-        }
+        if (gdk_gl_context_get_current() == context)
+            release_gl(viewer);
     }
     viewer->gl = viewer->lines = viewer->markers = (Pipeline){ 0 };
 }
@@ -436,14 +440,17 @@ static void fail(GtkGLArea *area, Viewer *viewer)
     }
 }
 
-static void realize(GtkGLArea *area, Viewer *viewer)
+static gboolean supported_gl(GdkGLContext *context)
 {
-    GdkGLContext *context = gtk_gl_area_get_context(area);
     int major = 0, minor = 0;
     if (context)
         gdk_gl_context_get_version(context, &major, &minor);
-    if (gtk_gl_area_get_error(area) || major < 3 ||
-        (major == 3 && minor < 3 && gdk_gl_context_get_api(context) != GDK_GL_API_GLES))
+    return major > 3 || (major == 3 && (minor >= 3 || gdk_gl_context_get_api(context) == GDK_GL_API_GLES));
+}
+
+static void realize(GtkGLArea *area, Viewer *viewer)
+{
+    if (gtk_gl_area_get_error(area) || !supported_gl(gtk_gl_area_get_context(area)))
         fail(area, viewer);
 }
 
@@ -577,10 +584,13 @@ static void draw_solids(const Pipeline *gl, const IocMesh *mesh)
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
 }
 
-static gboolean draw_scene(Viewer *viewer, const GLint viewport[4], const IocSegment *guides, guint n)
+static gboolean draw_scene(Viewer *viewer, const GLint viewport[4], GtkWidget *frame)
 {
     const IocMesh *mesh = viewer->mesh;
     const IocScene *scene = &mesh->scene;
+    IocSegment guides[IOC_MAX_GUIDES];
+    guint n = ioc_guides_prepare(&viewer->view, scene, &viewer->camera, frame, guides);
+    fit_markers(&viewer->view, &viewer->camera, mesh->max_diameter);
     gboolean lines = n || mesh->n_segments;
     gboolean overlays = lines || mesh->n_markers;
     if (n) {
@@ -659,10 +669,7 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
     GtkWidget *frame = gtk_widget_get_parent(GTK_WIDGET(area));
     if (viewport[2] <= 0 || viewport[3] <= 0 || gtk_widget_get_width(frame) <= 0 || gtk_widget_get_height(frame) <= 0)
         return TRUE;
-    IocSegment guides[IOC_MAX_GUIDES];
-    guint n = ioc_guides_prepare(&viewer->view, &viewer->mesh->scene, &viewer->camera, frame, guides);
-    fit_markers(&viewer->view, &viewer->camera, viewer->mesh->max_diameter);
-    if (!draw_scene(viewer, viewport, guides, n))
+    if (!draw_scene(viewer, viewport, frame))
         fail(area, viewer);
     return TRUE;
 }
@@ -1116,20 +1123,31 @@ static void panel_parent(GtkWidget *panel, GParamSpec *spec, gpointer data)
     }
 }
 
+/* The fixed-buffer writer cannot grow past the figure limit, even on deeply
+ * nested metadata. Export only needs the size check, not the copy. */
+static gsize encode_plot(yyjson_val *plot, gsize room, char **copy)
+{
+    room = MIN(room, MAX_ENCODED + YYJSON_PADDING_SIZE);
+    if (room <= YYJSON_PADDING_SIZE)
+        return 0;
+    g_autofree char *json = g_try_malloc(room);
+    gsize len = json ? yyjson_val_write_buf(json, room, plot, 0, NULL) : 0;
+    if (!len || len + YYJSON_PADDING_SIZE > room)
+        return 0;
+    if (copy)
+        *copy = g_steal_pointer(&json);
+    return len;
+}
+
 static GtkWidget *viewer_new(yyjson_val *plot, GtkWidget *original, GtkWidget *column, void (*settled)(GtkWidget *))
 {
     if (!ioc_mesh_candidate(plot) || pending.length + active >= MAX_PENDING || viewers >= MAX_VIEWERS ||
         !gdk_display_prepare_gl(gtk_widget_get_display(original), NULL))
         return original;
 
-    /* The document is borrowed only during render(). The fixed-buffer writer
-     * cannot grow past our scratch limit, even on deeply nested metadata. */
-    gsize room = MIN(MAX_ENCODED + YYJSON_PADDING_SIZE, MAX_SNAPSHOTS - snapshots);
-    if (room <= YYJSON_PADDING_SIZE)
-        return original;
-    g_autofree char *json = g_try_malloc(room);
-    gsize len = json ? yyjson_val_write_buf(json, room, plot, 0, NULL) : 0;
-    if (!len || len + YYJSON_PADDING_SIZE > room)
+    g_autofree char *json = NULL;
+    gsize len = encode_plot(plot, MAX_SNAPSHOTS - snapshots, &json);
+    if (!len)
         return original;
     json = g_realloc(json, len + YYJSON_PADDING_SIZE);
     memset(json + len, 0, YYJSON_PADDING_SIZE);
@@ -1166,4 +1184,187 @@ GtkWidget *ioc_viewer_slide(yyjson_val *plot, GtkWidget *original, GtkWidget *co
         settled(column);
     }
     return panel;
+}
+
+enum { STILL_SCALE = 2, STILL_WIDTH = IOC_STILL_WIDTH, STILL_HEIGHT = IOC_STILL_HEIGHT };
+static_assert(STILL_WIDTH <= IOC_PLOT_MAX_SIDE && STILL_HEIGHT <= IOC_PLOT_MAX_SIDE &&
+              STILL_WIDTH * STILL_HEIGHT <= IOC_PLOT_MAX_PIXELS);
+
+static gboolean read_scene(Viewer *viewer, GtkWidget *frame, GdkGLAPI api, guint32 *pixels, GCancellable *cancel)
+{
+    const GLint viewport[] = { 0, 0, STILL_WIDTH, STILL_HEIGHT };
+    GLuint fbo = 0, buffers[2] = { 0 };
+    glGenFramebuffers(1, &fbo);
+    glGenRenderbuffers(2, buffers);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, buffers[0]);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, STILL_WIDTH, STILL_HEIGHT);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, buffers[0]);
+    glBindRenderbuffer(GL_RENDERBUFFER, buffers[1]);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, STILL_WIDTH, STILL_HEIGHT);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, buffers[1]);
+    glViewport(0, 0, STILL_WIDTH, STILL_HEIGHT);
+    gboolean ok = glGetError() == GL_NO_ERROR && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                  upload(viewer, api) && !g_cancellable_is_cancelled(cancel) && draw_scene(viewer, viewport, frame);
+    if (ok) {
+        glReadPixels(0, 0, STILL_WIDTH, STILL_HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        ok = glGetError() == GL_NO_ERROR;
+    }
+    release_gl(viewer);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(2, buffers);
+    return ok;
+}
+
+static guint32 opaque_argb(const guint32 *pixel)
+{
+    const guint8 *rgba = (const guint8 *)pixel;
+    return 0xff000000u | rgba[0] << 16 | rgba[1] << 8 | rgba[2];
+}
+
+static gboolean composite_still(Viewer *viewer, GtkWidget *frame, guint32 *pixels)
+{
+    /* GL and GLES both support RGBA readback. Flip bottom-up rows in place
+     * and pack the opaque scene into Cairo's native-endian ARGB32. */
+    for (int y = 0; y < (STILL_HEIGHT + 1) / 2; y++) {
+        guint32 *top = pixels + y * STILL_WIDTH, *bottom = pixels + (STILL_HEIGHT - 1 - y) * STILL_WIDTH;
+        for (int x = 0; x < STILL_WIDTH; x++) {
+            guint32 tmp = opaque_argb(&top[x]);
+            top[x] = opaque_argb(&bottom[x]);
+            bottom[x] = tmp;
+        }
+    }
+    GtkSnapshot *snapshot = gtk_snapshot_new();
+    ioc_guides_snapshot(&viewer->view, &viewer->mesh->scene, frame, snapshot);
+    g_autoptr(GskRenderNode) labels = gtk_snapshot_free_to_node(snapshot);
+    if (!labels)
+        return TRUE;
+    cairo_surface_t *surface = cairo_image_surface_create_for_data((guint8 *)pixels, CAIRO_FORMAT_ARGB32,
+                                                                   STILL_WIDTH, STILL_HEIGHT, STILL_WIDTH * 4);
+    cairo_t *cr = cairo_create(surface);
+    cairo_scale(cr, STILL_SCALE, STILL_SCALE);
+    gsk_render_node_draw(labels, cr);
+    cairo_surface_flush(surface);
+    gboolean ok = cairo_status(cr) == CAIRO_STATUS_SUCCESS && cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS;
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    return ok;
+}
+
+static GdkTexture *render_still(IocMesh *mesh, GCancellable *cancel)
+{
+    GdkDisplay *display = gdk_display_get_default();
+    if (!display || gdk_display_is_closed(display) || g_cancellable_is_cancelled(cancel))
+        return NULL;
+    /* An unrooted allocation supplies only the logical size and Pango context.
+     * Neither layout nor GL needs a window, a frame clock or a live preview. */
+    g_autoptr(GtkWidget) frame = g_object_ref_sink(gtk_drawing_area_new());
+    gtk_widget_allocate(frame, STILL_WIDTH / STILL_SCALE, STILL_HEIGHT / STILL_SCALE, -1, NULL);
+    Viewer viewer = { .mesh = mesh, .camera = home_camera(&mesh->scene) };
+    g_autofree guint32 *pixels = g_try_new(guint32, STILL_WIDTH * STILL_HEIGHT);
+    g_autoptr(GdkGLContext) previous = NULL;
+    g_set_object(&previous, gdk_gl_context_get_current());
+    g_autoptr(GdkGLContext) context = gdk_display_create_gl_context(display, NULL);
+    gboolean ok = FALSE;
+    if (context)
+        gdk_gl_context_set_required_version(context, 3, 0);
+    if (context && pixels && gdk_gl_context_realize(context, NULL) && supported_gl(context)) {
+        gdk_gl_context_make_current(context);
+        ok = gdk_gl_context_get_current() == context && !g_cancellable_is_cancelled(cancel) &&
+             read_scene(&viewer, frame, gdk_gl_context_get_api(context), pixels, cancel);
+    }
+    if (previous)
+        gdk_gl_context_make_current(previous);
+    else
+        gdk_gl_context_clear_current();
+    if (!ok || g_cancellable_is_cancelled(cancel) || !composite_still(&viewer, frame, pixels))
+        return NULL;
+    g_autoptr(GBytes) bytes = g_bytes_new_take(g_steal_pointer(&pixels), STILL_WIDTH * STILL_HEIGHT * 4);
+    return gdk_memory_texture_new(STILL_WIDTH, STILL_HEIGHT, GDK_MEMORY_DEFAULT, bytes, STILL_WIDTH * 4);
+}
+
+typedef struct {
+    IocMesh *mesh;
+    GCancellable *cancel;
+    GMutex mutex;
+    GCond ready;
+    gboolean done;
+    GdkTexture *image;
+} Still;
+
+static void still_clear(gpointer data)
+{
+    Still *still = data;
+    ioc_mesh_free(still->mesh);
+    g_clear_object(&still->cancel);
+    g_clear_object(&still->image);
+    g_cond_clear(&still->ready);
+    g_mutex_clear(&still->mutex);
+}
+
+static void still_unref(gpointer data)
+{
+    g_atomic_rc_box_release_full(data, still_clear);
+}
+
+static gboolean still_dispatch(gpointer data)
+{
+    Still *still = data;
+    GdkTexture *image = render_still(still->mesh, still->cancel);
+    g_mutex_lock(&still->mutex);
+    still->image = image;
+    still->done = TRUE;
+    g_cond_signal(&still->ready);
+    g_mutex_unlock(&still->mutex);
+    return G_SOURCE_REMOVE;
+}
+
+static void still_cancelled(GCancellable *cancel, Still *still)
+{
+    (void)cancel;
+    g_mutex_lock(&still->mutex);
+    g_cond_signal(&still->ready);
+    g_mutex_unlock(&still->mutex);
+}
+
+/* Takes the mesh. Never acquire/iterate GTK's context on the worker. The
+ * idle owns its inputs even if cancellation or a stopped loop wins the race
+ * with dispatch. Destroying the source also drops an unstarted job. */
+static GdkTexture *wait_still(IocMesh *mesh, GCancellable *cancel)
+{
+    Still *still = g_atomic_rc_box_new0(Still);
+    still->mesh = mesh;
+    g_set_object(&still->cancel, cancel);
+    g_mutex_init(&still->mutex);
+    g_cond_init(&still->ready);
+    g_autoptr(GSource) source = g_idle_source_new();
+    g_source_set_callback(source, still_dispatch, g_atomic_rc_box_acquire(still), still_unref);
+    g_source_attach(source, NULL);
+    gulong id = cancel ? g_cancellable_connect(cancel, G_CALLBACK(still_cancelled), still, NULL) : 0;
+    gint64 deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&still->mutex);
+    while (!still->done && !g_cancellable_is_cancelled(cancel)) {
+        if (!g_cond_wait_until(&still->ready, &still->mutex, deadline))
+            break;
+    }
+    GdkTexture *image = g_steal_pointer(&still->image);
+    g_mutex_unlock(&still->mutex);
+    if (id)
+        g_cancellable_disconnect(cancel, id);
+    g_source_destroy(source);
+    still_unref(still);
+    return image;
+}
+
+GdkTexture *ioc_viewer_still(yyjson_val *plot, GCancellable *cancel)
+{
+    if (g_cancellable_is_cancelled(cancel) || !ioc_mesh_candidate(plot) ||
+        !encode_plot(plot, MAX_ENCODED + YYJSON_PADDING_SIZE, NULL) || g_cancellable_is_cancelled(cancel))
+        return NULL;
+    g_autoptr(IocMesh) mesh = ioc_mesh_decode(plot);
+    if (!mesh || cost(mesh) > MAX_MESH_STAGE || g_cancellable_is_cancelled(cancel))
+        return NULL;
+    g_autoptr(GdkTexture) image = g_main_context_is_owner(g_main_context_default())
+        ? render_still(mesh, cancel) : wait_still(g_steal_pointer(&mesh), cancel);
+    return g_cancellable_is_cancelled(cancel) ? NULL : g_steal_pointer(&image);
 }

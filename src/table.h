@@ -39,6 +39,8 @@ yyjson_val *ioc_table_value(yyjson_val *data, IocTableKind kind);
 
 /* Parse a borrowed MIME bundle (YYJSON_READ_NUMBER_AS_RAW); never retain its storage. */
 IocTable *ioc_table_parse(yyjson_val *data, IocTableKind kind);
+/* Complete small grid for an audience slide, or NULL to use the alternative. */
+IocTable *ioc_table_slide(yyjson_val *record);
 void ioc_table_free(IocTable *table);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(IocTable, ioc_table_free)
 

@@ -1,6 +1,7 @@
 #include "report-ui.h"
 #include "outline.h"
 #include "report.h"
+#include "slide-settings.h"
 
 #include <string.h>
 
@@ -8,6 +9,7 @@ typedef struct {
     IocNotebook *snapshot;
     GFile *destination;
     IocReportOptions options;
+    IocSlidePdf slides;
     struct stat candidate;
 } Export;
 
@@ -32,6 +34,7 @@ static void request_free(Request *r)
     g_free((gpointer)r->job.options.indices);
     g_free((gpointer)r->job.options.title);
     g_free((gpointer)r->job.options.author);
+    g_free((gpointer)r->job.slides.levels);
     g_clear_pointer(&r->job.snapshot, ioc_notebook_free);
     g_clear_object(&r->job.destination);
     g_free(r);
@@ -88,6 +91,14 @@ static void capture(IocWindow *self, Request *r)
     /* Freeze the report at chooser acceptance. Keep the members to validate
      * the scope again if the worker needs replacement confirmation. */
     r->job.snapshot = ioc_notebook_snapshot(self->book);
+    if (options->slides) {
+        guint count = ioc_notebook_count(r->job.snapshot);
+        guint *levels = g_new(guint, count);
+        for (guint i = 0; i < count; i++)
+            levels[i] = ioc_outline_heading_level(self, i);
+        r->job.slides.levels = levels;
+        r->job.slides.count = count;
+    }
 }
 
 static void notify(IocWindow *self, const char *message)
@@ -95,6 +106,12 @@ static void notify(IocWindow *self, const char *message)
     AdwToast *toast = adw_toast_new(message);
     adw_toast_set_use_markup(toast, FALSE);
     adw_toast_overlay_add_toast(self->overlay, toast);
+}
+
+static void changed(IocWindow *self, Request *r)
+{
+    notify(self, r->job.options.slides ? "Notebook changed. Export the slides again." :
+                                        "Notebook or selection changed. Export the report again.");
 }
 
 enum { EXPORTED, ASK_REPLACE };
@@ -130,7 +147,7 @@ static void replace_response(AdwAlertDialog *alert, const char *response, IocWin
         !gtk_widget_get_visible(GTK_WIDGET(self)))
         return;
     if (!current(self, r) || self->picker || g_object_get_data(G_OBJECT(self), "ioc-report-export")) {
-        notify(self, "Notebook or selection changed. Export the report again.");
+        changed(self, r);
         return;
     }
     r->job.options.confirmed_pdf = &r->job.candidate;
@@ -141,7 +158,8 @@ static void confirm_replace(IocWindow *self, Request *r)
 {
     g_autofree char *name = g_file_get_parse_name(r->job.destination);
     g_autofree char *size = g_format_size(r->job.candidate.st_size);
-    g_autofree char *body = g_strdup_printf("The PDF report will replace “%s” (%s). This cannot be undone.", name, size);
+    const char *document = r->job.options.slides ? "slide PDF" : "PDF report";
+    g_autofree char *body = g_strdup_printf("The %s will replace “%s” (%s). This cannot be undone.", document, name, size);
     AdwDialog *dialog = adw_alert_dialog_new("Replace Existing File?", body);
     AdwAlertDialog *alert = ADW_ALERT_DIALOG(dialog);
     adw_alert_dialog_add_responses(alert, "cancel", "_Cancel", "replace", "_Replace", NULL);
@@ -162,6 +180,7 @@ static void written(GObject *app, GAsyncResult *result, gpointer data)
     if (status == ASK_REPLACE)
         g_cancellable_set_error_if_cancelled(g_task_get_cancellable(G_TASK(result)), &error);
     gboolean cancelled = g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    gboolean slides = r->job.options.slides != NULL;
     if (self) {
         AdwToast *progress = g_object_get_data(G_OBJECT(self), "ioc-report-export");
         if (progress)
@@ -170,23 +189,28 @@ static void written(GObject *app, GAsyncResult *result, gpointer data)
     }
     if (self && gtk_window_get_application(GTK_WINDOW(self)) && gtk_widget_get_visible(GTK_WIDGET(self))) {
         if (status == EXPORTED)
-            notify(self, r->job.options.format == IOC_REPORT_PDF ? "PDF report exported" : "HTML report exported");
+            notify(self, slides ? "Slides exported as PDF" :
+                         r->job.options.format == IOC_REPORT_PDF ? "PDF report exported" : "HTML report exported");
         else if (cancelled)
-            notify(self, "Report export cancelled");
+            notify(self, slides ? "Slide export cancelled" : "Report export cancelled");
         else if (status == ASK_REPLACE) {
             if (!current(self, r) || self->picker ||
                 adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)))
-                notify(self, "Notebook or selection changed. Export the report again.");
+                changed(self, r);
             else
                 confirm_replace(self, g_steal_pointer(&r));
         } else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS))
-            notify(self, "File already exists. Choose a new name for the report.");
+            notify(self, slides ? "File already exists. Choose a new name for the slides." :
+                                  "File already exists. Choose a new name for the report.");
         else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG))
-            notify(self, "Report destination changed. Check the file before exporting again.");
+            notify(self, slides ? "Slide destination changed. Check the file before exporting again." :
+                                  "Report destination changed. Check the file before exporting again.");
+        else if (slides)
+            ioc_window_error(self, "Could Not Export Slides", error->message);
         else
             notify(self, error->message);
     } else if (error && !cancelled) {
-        g_printerr("Report export: %s\n", error->message);
+        g_printerr("%s export: %s\n", slides ? "Slide" : "Report", error->message);
     }
     if (self && gtk_window_get_application(GTK_WINDOW(self)))
         ioc_window_update(self);
@@ -214,7 +238,7 @@ static void chosen(GObject *source, GAsyncResult *result, gpointer data)
     }
     if (!current(self, r)) {
         ioc_window_update(self);
-        notify(self, "Notebook or selection changed. Export the report again.");
+        changed(self, r);
         return;
     }
     capture(self, r);
@@ -225,8 +249,8 @@ static void start_export(IocWindow *self, Request *r)
 {
     GtkApplication *app = gtk_window_get_application(GTK_WINDOW(self));
     g_autoptr(GCancellable) cancel = g_cancellable_new();
-    AdwToast *progress = adw_toast_new(r->job.options.format == IOC_REPORT_PDF ?
-                                       "Exporting PDF report…" : "Exporting HTML report…");
+    AdwToast *progress = adw_toast_new(r->job.options.slides ? "Exporting slides as PDF…" :
+        r->job.options.format == IOC_REPORT_PDF ? "Exporting PDF report…" : "Exporting HTML report…");
     adw_toast_set_timeout(progress, 0);
     adw_toast_set_priority(progress, ADW_TOAST_PRIORITY_HIGH);
     adw_toast_set_button_label(progress, "Cancel");
@@ -249,15 +273,18 @@ static void choose(IocWindow *self, Request *r, AdwDialog *options)
         adw_dialog_close(options);
     ioc_window_update(self);
     gboolean pdf = r->job.options.format == IOC_REPORT_PDF;
+    const IocSlidePdf *slides = r->job.options.slides;
     g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
-    if (options)
+    if (slides)
+        gtk_file_dialog_set_title(dialog, "Export Slides as PDF");
+    else if (options)
         gtk_file_dialog_set_title(dialog, pdf ? "Export PDF Report" : "Export HTML Report");
     else
         gtk_file_dialog_set_title(dialog, r->job.options.content == IOC_REPORT_ALL ?
                                    "Export HTML Report with Code" : "Export HTML Report without Code");
     gtk_file_dialog_set_accept_label(dialog, "_Export");
     g_autoptr(GtkFileFilter) filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, pdf ? "PDF reports" : "HTML reports");
+    gtk_file_filter_set_name(filter, slides ? "PDF files" : pdf ? "PDF reports" : "HTML reports");
     gtk_file_filter_add_suffix(filter, pdf ? "pdf" : "html");
     g_autoptr(GListStore) filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
     g_list_store_append(filters, filter);
@@ -269,7 +296,10 @@ static void choose(IocWindow *self, Request *r, AdwDialog *options)
     g_autofree char *base = path ? g_filename_display_basename(path) : g_strdup("Untitled");
     if (g_str_has_suffix(base, ".ipynb"))
         base[strlen(base) - strlen(".ipynb")] = 0;
-    g_autofree char *name = g_strconcat(base, pdf ? ".pdf" : ".html", NULL);
+    const char *suffix = pdf ? ".pdf" : ".html";
+    if (slides)
+        suffix = slides->handout ? "-handout.pdf" : "-slides.pdf";
+    g_autofree char *name = g_strconcat(base, suffix, NULL);
     gtk_file_dialog_set_initial_name(dialog, name);
     gtk_file_dialog_save(dialog, GTK_WINDOW(self), NULL, chosen, r);
 }
@@ -289,6 +319,7 @@ typedef struct {
     AdwSwitchRow *landscape;
     AdwSpinRow *margin;
     AdwEntryRow *title, *author;
+    AdwComboRow *layout, *grouping, *depth, *code;
 } Form;
 
 static AdwComboRow *combo(AdwPreferencesGroup *group, const char *title, const char *const *labels)
@@ -354,23 +385,8 @@ static void format_changed(AdwComboRow *row, GParamSpec *spec, GtkWidget *paper)
     gtk_widget_set_visible(paper, adw_combo_row_get_selected(row) == IOC_REPORT_PDF);
 }
 
-static void submit(GtkButton *button, AdwDialog *dialog)
+static void report_options(Form *form, IocReportOptions *options)
 {
-    (void)button;
-    Form *form = g_object_get_data(G_OBJECT(dialog), "report-form");
-    g_autoptr(Request) r = g_object_steal_data(G_OBJECT(dialog), "report-request");
-    if (!r)
-        return;
-    g_autoptr(IocWindow) self = g_weak_ref_get(&r->window);
-    if (!self || self->picker || adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)) != dialog)
-        return;
-    r->scope = adw_combo_row_get_selected(form->scope);
-    if (!current(self, r)) {
-        adw_dialog_close(dialog);
-        notify(self, "Notebook or selection changed. Export the report again.");
-        return;
-    }
-    IocReportOptions *options = &r->job.options;
     options->format = adw_combo_row_get_selected(form->format);
     options->content = adw_combo_row_get_selected(form->content);
     options->title = single_line(form->title);
@@ -381,10 +397,60 @@ static void submit(GtkButton *button, AdwDialog *dialog)
         options->landscape = adw_switch_row_get_active(form->landscape);
         options->margin_mm = adw_spin_row_get_value(form->margin);
     }
+}
+
+static void submit(GtkButton *button, AdwDialog *dialog)
+{
+    (void)button;
+    Form *form = g_object_get_data(G_OBJECT(dialog), "report-form");
+    g_autoptr(Request) r = g_object_steal_data(G_OBJECT(dialog), "report-request");
+    if (!r)
+        return;
+    g_autoptr(IocWindow) self = g_weak_ref_get(&r->window);
+    if (!self || self->picker || adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(self)) != dialog)
+        return;
+    if (form->scope)
+        r->scope = adw_combo_row_get_selected(form->scope);
+    if (!current(self, r)) {
+        adw_dialog_close(dialog);
+        changed(self, r);
+        return;
+    }
+    if (r->job.options.slides) {
+        static const IocDeckCode codes[] = { IOC_DECK_DEFAULT, IOC_DECK_CODE_AND_RESULTS, IOC_DECK_RESULTS_ONLY };
+        r->job.slides.handout = adw_combo_row_get_selected(form->layout) == 1;
+        r->job.slides.headings = adw_combo_row_get_selected(form->grouping) == 1;
+        r->job.slides.depth = adw_combo_row_get_selected(form->depth) + 1;
+        r->job.slides.code = codes[adw_combo_row_get_selected(form->code)];
+    } else
+        report_options(form, &r->job.options);
     choose(self, g_steal_pointer(&r), dialog);
 }
 
-void ioc_report_dialog(IocWindow *self)
+static void layout_changed(AdwComboRow *row, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), adw_combo_row_get_selected(row) == 1 ?
+                                "One page per completed slide" : "One page per step");
+}
+
+static void slide_fields(AdwPreferencesPage *page, Form *form)
+{
+    AdwPreferencesGroup *group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+    adw_preferences_page_add(page, group);
+    form->layout = combo(group, "Layout", (const char *[]){ "Presentation", "Handout", NULL });
+    g_signal_connect(form->layout, "notify::selected", G_CALLBACK(layout_changed), NULL);
+    layout_changed(form->layout, NULL, NULL);
+    form->grouping = combo(group, "Grouping", (const char *[]){ "Auto", "By headings", NULL });
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(form->grouping), "Auto uses slide markers if present, otherwise headings.");
+    form->depth = combo(group, "Heading levels", (const char *[]){ "H1", "H1–2", "H1–3", "H1–4", "H1–5", "H1–6", NULL });
+    adw_combo_row_set_selected(form->depth, ioc_slide_settings()->depth - 1);
+    form->code = combo(group, "Code", (const char *[]){ "Auto", "Show", "Hide", NULL });
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(form->code), "Auto shows code only when using slide markers.");
+}
+
+static void export_dialog(IocWindow *self, gboolean slides)
 {
     Request *r = request_new(self);
     if (!r)
@@ -393,9 +459,9 @@ void ioc_report_dialog(IocWindow *self)
     Form *form = g_new0(Form, 1);
     g_object_set_data_full(G_OBJECT(dialog), "report-form", form, g_free);
     g_object_set_data_full(G_OBJECT(dialog), "report-request", r, (GDestroyNotify)request_free);
-    adw_dialog_set_title(dialog, "Export Report");
+    adw_dialog_set_title(dialog, slides ? "Export Slides as PDF" : "Export Report");
     adw_dialog_set_content_width(dialog, 440);
-    adw_dialog_set_content_height(dialog, 640);
+    adw_dialog_set_content_height(dialog, slides ? 360 : 640);
     AdwToolbarView *view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
     adw_dialog_set_child(dialog, GTK_WIDGET(view));
     AdwHeaderBar *bar = ADW_HEADER_BAR(adw_header_bar_new());
@@ -413,6 +479,13 @@ void ioc_report_dialog(IocWindow *self)
 
     AdwPreferencesPage *page = ADW_PREFERENCES_PAGE(adw_preferences_page_new());
     adw_toolbar_view_set_content(view, GTK_WIDGET(page));
+    if (slides) {
+        r->job.options = (IocReportOptions){ .format = IOC_REPORT_PDF, .slides = &r->job.slides };
+        slide_fields(page, form);
+        adw_dialog_set_focus(dialog, GTK_WIDGET(form->layout));
+        adw_dialog_present(dialog, GTK_WIDGET(self));
+        return;
+    }
     AdwPreferencesGroup *report = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
     adw_preferences_page_add(page, report);
     form->format = combo(report, "Format", (const char *[]){ "PDF", "HTML", NULL });
@@ -441,4 +514,14 @@ void ioc_report_dialog(IocWindow *self)
     g_signal_connect_object(form->format, "notify::selected", G_CALLBACK(format_changed), paper, 0);
     adw_dialog_set_focus(dialog, GTK_WIDGET(form->format));
     adw_dialog_present(dialog, GTK_WIDGET(self));
+}
+
+void ioc_report_dialog(IocWindow *self)
+{
+    export_dialog(self, FALSE);
+}
+
+void ioc_slide_pdf_dialog(IocWindow *self)
+{
+    export_dialog(self, TRUE);
 }

@@ -248,6 +248,7 @@ void ioc_window_update(IocWindow *self)
     zoom_actions(self, ready);
     gboolean can_export = ready && self->book && !g_object_get_data(G_OBJECT(self), "ioc-report-export");
     ioc_window_enable(self, "export-report", can_export);
+    ioc_window_enable(self, "export-slides", can_export && self->rows->len);
     ioc_window_enable(self, "export-html", can_export);
     ioc_window_enable(self, "export-html-no-code", can_export);
     ioc_window_enable(self, "reading", ready);
@@ -685,6 +686,7 @@ static GtkWidget *header(IocWindow *self)
     g_menu_append(slides, "From _Start", "win.present");
     g_menu_append(slides, "From _Current Cell", "win.present-here");
     g_menu_append(slides, "Present by _Headings", "win.present-headings");
+    g_menu_append(slides, "_Export Slides as PDF…", "win.export-slides");
     g_menu_append(slides, "Show Presentation _Markers", "win.slide-markers");
     g_menu_append_submenu(search, "_Presentation", G_MENU_MODEL(slides));
 
@@ -1063,6 +1065,8 @@ static void export_report(GSimpleAction *action, GVariant *parameter, gpointer d
     const char *name = g_action_get_name(G_ACTION(action));
     if (g_str_equal(name, "export-report"))
         ioc_report_dialog(data);
+    else if (g_str_equal(name, "export-slides"))
+        ioc_slide_pdf_dialog(data);
     else
         ioc_report_export(data, g_str_equal(name, "export-html"));
 }
@@ -1182,6 +1186,7 @@ static void ioc_window_init(IocWindow *self)
         { .name = "zoom-out", .activate = zoom },
         { .name = "zoom-reset", .activate = zoom },
         { .name = "export-report", .activate = export_report },
+        { .name = "export-slides", .activate = export_report },
         { .name = "export-html", .activate = export_report },
         { .name = "export-html-no-code", .activate = export_report },
         { .name = "drafts", .state = "false", .change_state = ioc_recovery_toggle },

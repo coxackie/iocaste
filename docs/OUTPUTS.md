@@ -96,6 +96,14 @@ Reports allow 1 MiB of output text per cell, independently of the 32 KiB editor 
 
 **Omitting code is not redaction.** Outputs can include tracebacks, echoed code or sensitive values. Review before sharing and keep the `.ipynb` as the original.
 
+### Slide PDFs
+
+[Export Slides as PDF](GUIDE.md#exporting-slides-as-pdf) follows the audience view, not the report’s content and scope settings. Text and code remain searchable. Equations and SVG use the same sandboxed print rendering as reports. A complete small Data Resource or CSV grid can appear in place of the text alternative. Animation uses the first decoded frame. Widgets use committed alternatives, never live state.
+
+For a 3D plot, a usable saved image takes priority. Otherwise Iocaste tries to render a still from supported saved Plotly geometry at the initial camera, not a view you rotated during the talk. If rendering isn’t available, look for the missing-figure notice and the producer’s fallback. No kernel or network access is needed.
+
+The same 64 MiB, 2,000-page and media limits apply. A slide that doesn’t fit stops export rather than shrinking text, clipping the slide or adding pages. As with a PDF report, replacement requires confirmation and generation must succeed before writing.
+
 ### Preview formats and limits
 
 The result view (`src/results.c`) uses the same ordered blocks for provisional, completed and reopened results. Each `display_data` or `execute_result` gets one slot, not one widget per representation. Stream updates do not restart unchanged image decodes. When a live plot is replaced, the previous graphic stays visible until the new image, mesh or fallback is ready. Moving a cell moves its output. Clearing, replacing or closing a slot cancels pending image work.

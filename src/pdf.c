@@ -5,7 +5,7 @@
 #include <string.h>
 
 #define MAX_PDF (64u * 1024 * 1024)
-#define MAX_PAGES 2000u
+
 #define WINDOW 4096u
 #define MM (72.0 / 25.4)
 #define INK 0x182b38
@@ -171,7 +171,7 @@ static void end_page(IocPdf *pdf)
 {
     if (!ioc_pdf_ok(pdf) || pdf->y <= pdf->top)
         return;
-    if (pdf->page > MAX_PAGES) {
+    if (pdf->page > IOC_PDF_MAX_PAGES) {
         fail(pdf, G_IO_ERROR_NO_SPACE, "The PDF exceeds the 2,000 page limit.");
         return;
     }
@@ -192,18 +192,59 @@ static void end_page(IocPdf *pdf)
     }
 }
 
+/* Cairo's PDF groups record drawing commands, not page-sized bitmaps. Keep
+ * one physical slide so every reveal gets the same final vertical offset. */
+void ioc_pdf_begin_step(IocPdf *pdf)
+{
+    cairo_push_group(pdf->cr);
+}
+
+void ioc_pdf_end_step(IocPdf *pdf, gboolean last)
+{
+    cairo_pattern_t *step = cairo_pop_group(pdf->cr);
+    g_ptr_array_add(pdf->steps, step);
+    if (!check(pdf, cairo_pattern_status(step)) || !last)
+        return;
+    for (guint i = 0; i < pdf->steps->len && ioc_pdf_ok(pdf); i++) {
+        cairo_save(pdf->cr);
+        cairo_translate(pdf->cr, 0, (pdf->bottom - pdf->y) / 2);
+        cairo_set_source(pdf->cr, pdf->steps->pdata[i]);
+        cairo_paint(pdf->cr);
+        cairo_restore(pdf->cr);
+        /* Retain the painted prefix, never draw future answers and mask them. */
+        if (i + 1 < pdf->steps->len)
+            cairo_copy_page(pdf->cr);
+        else
+            cairo_show_page(pdf->cr);
+        pdf->page++;
+    }
+    g_ptr_array_set_size(pdf->steps, 0);
+    pdf->slide++;
+    pdf->y = pdf->top;
+}
+
+static gboolean overflow(IocPdf *pdf)
+{
+    g_set_error(&pdf->error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                "Slide %u does not fit at cell %u. Split the slide or shorten its content, then export again.",
+                pdf->slide, pdf->cell);
+    return FALSE;
+}
+
 static void flush_heading(IocPdf *pdf, double following);
 
 gboolean ioc_pdf_fit(IocPdf *pdf, double height)
 {
     if (!ioc_pdf_ok(pdf))
         return FALSE;
+    if (pdf->slide)
+        return (height >= 0 && height <= pdf->bottom - pdf->y) || overflow(pdf);
     if (!isfinite(height) || height < 0 || height > pdf->bottom - pdf->top)
         return fail(pdf, G_IO_ERROR_NO_SPACE, "A PDF item does not fit on a page.");
     flush_heading(pdf, height);
     if (height > pdf->bottom - pdf->y)
         end_page(pdf);
-    if (pdf->page > MAX_PAGES)
+    if (pdf->page > IOC_PDF_MAX_PAGES)
         return fail(pdf, G_IO_ERROR_NO_SPACE, "The PDF exceeds the 2,000 page limit.");
     return ioc_pdf_ok(pdf);
 }
@@ -221,7 +262,13 @@ void ioc_pdf_figure(IocPdf *pdf, const IocFigure *figure, const char *label, con
      * A modest reduction can avoid stranding the preceding heading as well. */
     double overhead = 12 + (label ? 24 : 0) + (note ? 24 : 0);
     double available = pdf->bottom - pdf->top - overhead;
+    if (pdf->slide && !figure->formula)
+        available = MIN(available, (pdf->bottom - pdf->top) * 2 / 3);
     double scale = MIN(1., MIN(pdf->width / w, available / h));
+    if (pdf->slide && figure->formula && scale < 1.) {
+        overflow(pdf);
+        return;
+    }
     double minimum = (label || note ? 0.75 : 1.) * h * scale;
     flush_heading(pdf, minimum + overhead);
     double remaining = pdf->bottom - pdf->y - overhead;
@@ -311,6 +358,8 @@ static gboolean draw_line(IocPdf *pdf, PangoLayoutIter *it, const Style *style, 
      * perfectly short printed line a logical width of thousands of points. */
     double scale = MIN(1., MIN(width * PANGO_SCALE / MAX(1, ink.width),
                                (page - style->leading) * PANGO_SCALE / MAX(1, bottom - top)));
+    if (pdf->slide && scale < 1.)
+        return overflow(pdf);
     if (scale < 0.8)
         return fail(pdf, G_IO_ERROR_NO_SPACE, "An unbreakable PDF line cannot fit legibly on a page.");
     double height = scale * (bottom - top) / PANGO_SCALE + style->leading;
@@ -331,7 +380,7 @@ static gboolean draw_line(IocPdf *pdf, PangoLayoutIter *it, const Style *style, 
         return FALSE;
     if (pdf->y > pdf->top)
         pdf->y += before;
-    if (first && level)
+    if (first && level && !pdf->slide)
         bookmark(pdf, first, level);
     double left = pdf->left + indent;
     if (style->background)
@@ -356,6 +405,8 @@ static void block(IocPdf *pdf, const char *text, Style style, guint level, doubl
 {
     if (!ioc_pdf_ok(pdf) || !text || !*text)
         return;
+    if (pdf->slide)
+        style.keep = 0;
     gsize length = strlen(text);
     if (length > G_MAXINT || !g_utf8_validate(text, length, NULL) || !isfinite(indent)) {
         fail(pdf, G_IO_ERROR_INVALID_DATA, "Invalid PDF text or indentation.");
@@ -393,7 +444,10 @@ static void block(IocPdf *pdf, const char *text, Style style, guint level, doubl
         int lines = pango_layout_get_line_count(layout);
         int used = end < length ? pango_layout_get_line_readonly(layout, lines - 1)->start_index : (int)(end - start);
         if (!used) {
-            fail(pdf, G_IO_ERROR_NO_SPACE, "A PDF text run cannot be wrapped within 4 KiB.");
+            if (pdf->slide)
+                overflow(pdf);
+            else
+                fail(pdf, G_IO_ERROR_NO_SPACE, "A PDF text run cannot be wrapped within 4 KiB.");
             return;
         }
         g_autoptr(PangoLayoutIter) it = pango_layout_get_iter(layout);
@@ -444,6 +498,8 @@ void ioc_pdf_text(IocPdf *pdf, const char *text, IocPdfStyle style, guint level,
         pdf->heading_attrs = attrs ? pango_attr_list_ref(attrs) : NULL;
         pdf->heading_level = level;
         pdf->heading_indent = indent;
+        if (pdf->slide)
+            flush_heading(pdf, 0);
     }
 }
 
@@ -456,9 +512,15 @@ IocPdf *ioc_pdf_new(const IocReportOptions *options, const char *title, IocRepor
     guint margin = options->margin_mm ? options->margin_mm : 20;
     pdf->media = media;
     pdf->title = title && *title ? title : "Untitled Notebook";
-    pdf->left = margin * MM;
+    if (options->slides) {
+        width = 576;
+        height = 324;
+        pdf->slide = 1;
+        pdf->steps = g_ptr_array_new_with_free_func((GDestroyNotify)cairo_pattern_destroy);
+    }
+    pdf->left = pdf->slide ? 28 : margin * MM;
     pdf->width = width - 2 * pdf->left;
-    pdf->y = pdf->top = pdf->left + 26;
+    pdf->y = pdf->top = pdf->slide ? 18 : pdf->left + 26;
     pdf->bottom = height - pdf->top;
     pdf->page = 1;
     pdf->bytes = g_byte_array_new();
@@ -475,6 +537,8 @@ IocPdf *ioc_pdf_new(const IocReportOptions *options, const char *title, IocRepor
 
     cairo_pdf_surface_set_metadata(pdf->surface, CAIRO_PDF_METADATA_CREATOR, "Iocaste");
     cairo_pdf_surface_set_metadata(pdf->surface, CAIRO_PDF_METADATA_TITLE, pdf->title);
+    if (pdf->slide)
+        return pdf;
     block(pdf, pdf->title, (Style){ "DejaVu Serif Bold 22", INK, 0, 0, 4, 0, 7, 42 }, 0, 0, NULL);
     if (options->author && *options->author && ioc_pdf_ok(pdf)) {
         cairo_pdf_surface_set_metadata(pdf->surface, CAIRO_PDF_METADATA_AUTHOR, options->author);
@@ -485,8 +549,10 @@ IocPdf *ioc_pdf_new(const IocReportOptions *options, const char *title, IocRepor
 
 GBytes *ioc_pdf_finish(IocPdf *pdf, GError **error)
 {
-    flush_heading(pdf, 0);
-    end_page(pdf);
+    if (!pdf->slide) {
+        flush_heading(pdf, 0);
+        end_page(pdf);
+    }
     cairo_surface_finish(pdf->surface);
     if (!ioc_pdf_ok(pdf)) {
         fail(pdf, G_IO_ERROR_CLOSED, "This PDF has already been finished.");
@@ -502,6 +568,7 @@ void ioc_pdf_free(IocPdf *pdf)
     if (!pdf)
         return;
     g_clear_pointer(&pdf->bytes, g_byte_array_unref);
+    g_clear_pointer(&pdf->steps, g_ptr_array_unref);
     g_free(pdf->heading);
     g_clear_pointer(&pdf->heading_attrs, pango_attr_list_unref);
     g_object_unref(pdf->context);
