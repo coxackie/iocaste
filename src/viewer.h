@@ -6,8 +6,15 @@
 /* Takes the unparented ordinary MIME widget. Returns it or a preview panel
  * containing it. No references to the borrowed figure survive this call. */
 GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original);
+/* As above, without editor controls. Notify the detached column once the
+ * mesh or its image fallback has been selected, possibly synchronously. */
+GtkWidget *ioc_viewer_slide(yyjson_val *plot, GtkWidget *original, GtkWidget *column, void (*settled)(GtkWidget *));
 /* Before first layout, carry user adjustments between two valid 3D panels. */
 void ioc_viewer_inherit(GtkWidget *panel, GtkWidget *previous);
+
+/* Use the same pixel limits for the GL target and its PNG snapshot. */
+#define IOC_PLOT_MAX_SIDE 8192
+#define IOC_PLOT_MAX_PIXELS 16777216
 
 /* Capture on the GTK thread. The returned image is independent of the viewer. */
 GdkTexture *ioc_plot_capture(GtkWidget *area, GError **error);

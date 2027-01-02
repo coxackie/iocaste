@@ -3580,7 +3580,8 @@ static GtkWidget *area_at(IocWindow *window, guint index, guint position)
     if (!GTK_IS_BOX(panel))
         return NULL;
     GtkWidget *first = gtk_widget_get_first_child(panel);
-    GtkWidget *area = first ? gtk_widget_get_next_sibling(first) : NULL;
+    GtkWidget *frame = first ? gtk_widget_get_next_sibling(first) : NULL;
+    GtkWidget *area = frame ? gtk_widget_get_first_child(frame) : NULL;
     return GTK_IS_GL_AREA(area) ? area : NULL;
 }
 
@@ -3602,13 +3603,19 @@ static void m3_fallback(void)
     gtk_window_destroy(GTK_WINDOW(window));
 }
 
+static GtkWidget *plot_panel(GtkWidget *area)
+{
+    return gtk_widget_get_parent(gtk_widget_get_parent(area));
+}
+
 /* Force an actual snapshot even if the compositor has suspended the window. */
 static GBytes *mesh_pixels(GtkWidget *area, int width)
 {
     g_assert_true(gtk_widget_get_mapped(area));
     int height;
-    gtk_widget_get_size_request(area, NULL, &height);
-    gtk_widget_allocate(area, width, height, -1, NULL);
+    GtkWidget *frame = gtk_widget_get_parent(area);
+    gtk_widget_get_size_request(frame, NULL, &height);
+    gtk_widget_allocate(frame, width, height, -1, NULL);
     GtkSnapshot *snapshot = gtk_snapshot_new();
     gtk_widget_snapshot_child(gtk_widget_get_parent(area), area, snapshot);
     g_autoptr(GskRenderNode) node = gtk_snapshot_free_to_node(snapshot);
@@ -3827,14 +3834,14 @@ static void mesh_controls(GtkWidget *area, GtkWidget *other)
     g_assert_false(handled);
     g_autoptr(GBytes) escaped = mesh_pixels(area, 480);
     g_assert_true(g_bytes_equal(zoomed, escaped));
-    GtkWidget *panel = gtk_widget_get_parent(area);
+    GtkWidget *panel = plot_panel(area);
     g_signal_emit_by_name(find_button(panel, "Reset"), "clicked");
     g_autoptr(GBytes) restored = mesh_pixels(area, 480);
     g_assert_true(g_bytes_equal(before, restored));
     g_autoptr(GBytes) resized = mesh_pixels(area, 260);
     g_assert_cmpuint(g_bytes_get_size(resized), <, g_bytes_get_size(before));
     g_assert_null(find_button(panel, "Show original"));
-    GtkWidget *original = gtk_widget_get_next_sibling(area);
+    GtkWidget *original = gtk_widget_get_next_sibling(gtk_widget_get_parent(area));
     g_assert_null(adw_clamp_get_child(ADW_CLAMP(original)));
     g_assert_false(gtk_widget_get_visible(original));
     g_signal_emit_by_name(drag, "drag-begin", 0., 0.);
@@ -3903,7 +3910,7 @@ static void mesh_updates(IocWindow *window)
     g_assert_true(plot_wheel(prior));
     g_autoptr(GBytes) zoomed = mesh_pixels(prior, 480);
     g_assert_false(g_bytes_equal(orbited, zoomed));
-    GtkWidget *grip = gtk_widget_get_last_child(gtk_widget_get_parent(prior));
+    GtkWidget *grip = gtk_widget_get_last_child(plot_panel(prior));
     g_autoptr(GtkEventController) resize = controller_of(grip, GTK_TYPE_GESTURE_DRAG);
     g_signal_emit_by_name(resize, "drag-update", 0., 60.);
     g_autoptr(GBytes) latest = mesh_pixels(prior, 480);
@@ -3974,10 +3981,10 @@ static void mesh_updates(IocWindow *window)
     g_autoptr(GBytes) defaults = mesh_pixels(fresh, 480);
     g_assert_cmpint(gtk_widget_get_height(fresh), ==, 340);
     g_assert_false(g_bytes_equal(initial, defaults));
-    gtk_widget_set_size_request(fresh, -1, 400);
+    gtk_widget_set_size_request(gtk_widget_get_parent(fresh), -1, 400);
     g_autoptr(GBytes) expected = mesh_pixels(fresh, 480);
     g_assert_false(g_bytes_equal(swapped, expected));
-    g_signal_emit_by_name(find_button(gtk_widget_get_parent(kept), "Reset"), "clicked");
+    g_signal_emit_by_name(find_button(plot_panel(kept), "Reset"), "clicked");
     g_autoptr(GBytes) restored = mesh_pixels(kept, 480);
     g_assert_true(g_bytes_equal(expected, restored));
     g_assert_true(ioc_output_push(out, "stream", "{\"text\":\"more\"}", NULL));
@@ -4153,10 +4160,10 @@ static void line_overlays(void)
     g_autoptr(GBytes) below = mesh_pixels(area, 480);
     overlay_pixels(below, TRUE);
     check_export(area, below, NULL);
-    GtkWidget *panel = gtk_widget_get_parent(area);
+    GtkWidget *panel = plot_panel(area);
     g_signal_emit_by_name(find_button(panel, "Reset"), "clicked");
     g_assert_null(find_button(panel, "Show original"));
-    g_assert_false(gtk_widget_get_visible(gtk_widget_get_next_sibling(area)));
+    g_assert_false(gtk_widget_get_visible(gtk_widget_get_next_sibling(gtk_widget_get_parent(area))));
     gtk_widget_set_visible(area, FALSE);
     gtk_widget_unrealize(area);
     gtk_widget_set_visible(area, TRUE);
@@ -4251,7 +4258,7 @@ static void scene_controls(void)
         g_autoptr(GBytes) below = mesh_pixels(area, 480);
         check_export(area, below, NULL);
         g_assert_false(g_bytes_equal(before, below));
-        g_signal_emit_by_name(find_button(gtk_widget_get_parent(area), "Reset"), "clicked");
+        g_signal_emit_by_name(find_button(plot_panel(area), "Reset"), "clicked");
         g_autoptr(GBytes) reset = mesh_pixels(area, 480);
         g_assert_true(g_bytes_equal(before, reset));
         check_export(area, reset, NULL);
@@ -4295,9 +4302,9 @@ static void overlay_notebook(void)
         g_autoptr(GBytes) below = mesh_pixels(area, 480);
         scene_snapshot(area, below, i, "below");
         g_assert_false(g_bytes_equal(image, below));
-        g_assert_false(gtk_widget_get_visible(gtk_widget_get_next_sibling(area)));
-        g_assert_null(find_button(gtk_widget_get_parent(area), "Show original"));
-        g_signal_emit_by_name(find_button(gtk_widget_get_parent(area), "Reset"), "clicked");
+        g_assert_false(gtk_widget_get_visible(gtk_widget_get_next_sibling(gtk_widget_get_parent(area))));
+        g_assert_null(find_button(plot_panel(area), "Show original"));
+        g_signal_emit_by_name(find_button(plot_panel(area), "Reset"), "clicked");
         g_autoptr(GBytes) reset = mesh_pixels(area, 480);
         g_assert_true(g_bytes_equal(image, reset));
         check_export(area, reset, NULL);
@@ -6563,7 +6570,7 @@ static void m7_wolfram_3d(void)
 static void m8_torus(IocWindow *window, guint index)
 {
     GtkWidget *area = widget_area(window, index);
-    GtkWidget *grip = gtk_widget_get_last_child(gtk_widget_get_parent(area));
+    GtkWidget *grip = gtk_widget_get_last_child(plot_panel(area));
     g_autoptr(GtkEventController) resize = controller_of(grip, GTK_TYPE_GESTURE_DRAG);
     g_signal_emit_by_name(resize, "drag-update", 0., 60.);
     g_autoptr(GBytes) home = mesh_pixels(area, 480);

@@ -196,7 +196,8 @@ static void plot(void)
     GtkWindow *window = show(panel);
     WAIT_UNTIL(!ioc_result_pending(panel));
     GtkWidget *bar = gtk_widget_get_first_child(panel);
-    GtkWidget *area = gtk_widget_get_next_sibling(bar);
+    GtkWidget *frame = gtk_widget_get_next_sibling(bar);
+    GtkWidget *area = gtk_widget_get_first_child(frame);
     g_assert_true(GTK_IS_GL_AREA(area));
     WAIT_UNTIL(gtk_widget_get_width(area) > 0);
     tab_to(window, gtk_widget_get_last_child(bar));
@@ -217,7 +218,7 @@ static void plot(void)
     g_assert_true(plot_key(area, GDK_KEY_Home, 0));
     g_assert_true(plot_key(area, GDK_KEY_Page_Down, 0));
     int height;
-    gtk_widget_get_size_request(area, NULL, &height);
+    gtk_widget_get_size_request(frame, NULL, &height);
     g_assert_cmpint(height, >, 340);
     menu(area, "<Shift>F10");
     menu(area, "Menu");

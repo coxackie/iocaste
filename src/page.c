@@ -12,6 +12,8 @@ typedef GtkWidgetClass IocPageClass;
 G_DEFINE_FINAL_TYPE(IocPage, ioc_page, GTK_TYPE_WIDGET)
 
 
+static guint zoom_changed;
+
 static GtkSizeRequestMode request_mode(GtkWidget *page)
 {
     (void)page;
@@ -59,6 +61,8 @@ static void ioc_page_class_init(IocPageClass *klass)
     klass->measure = measure;
     klass->size_allocate = allocate;
     gtk_widget_class_set_accessible_role(klass, GTK_ACCESSIBLE_ROLE_GENERIC);
+    zoom_changed = g_signal_new("zoom-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+                                NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void ioc_page_init(IocPage *page)
@@ -92,12 +96,48 @@ static gboolean margin_scroll(GtkEventControllerScroll *scroll, double dx, doubl
     return TRUE;
 }
 
+/* Texture-backed children need the page transform as well as GTK's scale.
+ * Detached slides carry a numeric hint, never a pointer back to the window. */
+guint ioc_page_density(GtkWidget *widget)
+{
+    GtkWidget *top = widget;
+    for (GtkWidget *p = widget; p; p = gtk_widget_get_parent(p)) {
+        if (G_TYPE_CHECK_INSTANCE_TYPE(p, ioc_page_get_type()))
+            return ((IocPage *)p)->percent * gtk_widget_get_scale_factor(p);
+        top = p;
+    }
+    guint hint = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(top), "ioc-page-density"));
+    return hint ? hint : 100u * gtk_widget_get_scale_factor(widget);
+}
+
+void ioc_page_stage(GtkWidget *page, GtkWidget *column)
+{
+    g_object_set_data(G_OBJECT(column), "ioc-page-density", GUINT_TO_POINTER(ioc_page_density(page)));
+}
+
+static void unwatch(GtkWidget *child, GtkWidget *page)
+{
+    g_signal_handlers_disconnect_by_data(page, child);
+    g_signal_handlers_disconnect_by_data(child, page);
+}
+
+void ioc_page_watch(GtkWidget *child, GCallback changed)
+{
+    GtkWidget *page = gtk_widget_get_ancestor(child, ioc_page_get_type());
+    if (page) {
+        g_signal_connect_object(page, "zoom-changed", changed, child, G_CONNECT_SWAPPED);
+        g_signal_connect_object(page, "notify::scale-factor", changed, child, G_CONNECT_SWAPPED);
+        g_signal_connect_object(child, "unmap", G_CALLBACK(unwatch), page, 0);
+    }
+}
+
 void ioc_page_set_zoom(GtkWidget *page, guint percent)
 {
     g_return_if_fail(percent > 0);
     if (((IocPage *)page)->percent != percent) {
         ((IocPage *)page)->percent = percent;
         gtk_widget_queue_resize(page);
+        g_signal_emit(page, zoom_changed, 0);
     }
 }
 

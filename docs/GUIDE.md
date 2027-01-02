@@ -102,6 +102,12 @@ Open [How tall is the wreck?](slides.ipynb) and press **F5**. Advance through fi
 
 Slides reserve space for later reveals. A new step scrolls into view if needed; going back restores your earlier position. The arrows at the bottom work even when another control has keyboard focus. **Auto** uses one zoom for the whole presentation based on window width. Use **Ctrl++** and **Ctrl+−** to adjust it (50–400%) or **Ctrl+0** to return to Auto. Notebook zoom is independent.
 
+In either view, zooming in redraws interactive 3D plots and SVG images at higher resolution within [preview limits](OUTPUTS.md#inline-results). It cannot add samples to a surface or recover detail missing from a saved PNG or GIF.
+
+**Explore a saved 3D plot.** Try `tests/fixtures/scene-layout.ipynb` with **F5**. Click, drag or **Tab** to a plot. An outline and a toolbar hint show when it has focus. Drag or use the arrows to rotate, hold **Shift** to pan, press **+ / −** to zoom and **Home** to reset. Scrolling moves the slide unless you hold **Ctrl** over the plot or click it first. **Page Up / Down** still change steps. **Escape** returns from slide content to navigation; press it again to end the show.
+
+The [3D view](OUTPUTS.md#interactive-3d-previews) and [animation controls](OUTPUTS.md#playing-animations) are independent of the notebook. They need no kernel. If the plot is unsupported, OpenGL is unavailable or the preview budget is full, the slide uses a saved alternative or a notice.
+
 **With markers**, F5 uses the notebook’s slides, subslides and fragments and shows code with its results. **Without those markers**, it groups cells by Markdown headings and shows results without code. Try [Free fall, frame by frame](report.ipynb): the default **H1–2** starts a slide at each level 1 or 2 heading. Choose **H1** for fewer breaks. **F10 → Presentation → Present by Headings** also works on a marked notebook, without changing its markers.
 
 **Show Code** applies only to this presentation. If a notebook contains only code with no results, mark its first cell **Slide** to present the source. Iocaste remembers slide zoom, heading depth and marker visibility locally, not the current step.

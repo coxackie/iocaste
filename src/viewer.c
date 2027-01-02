@@ -1,5 +1,7 @@
 #include "viewer.h"
+#include "window.h"
 #include "guides.h"
+#include "image.h"
 #include "results.h"
 #include "nbjson.h"
 
@@ -35,11 +37,11 @@ typedef struct {
     gulong watch, modifiers;
 } Viewer;
 
-/* Let GTK composite crisp upright text over the GL depth-tested frame. Keep
- * one widget for input, allocation, fallback and the lifetime of the scene. */
+/* GTK composites upright text over the GL depth-tested frame. */
 typedef struct {
     GtkGLArea parent;
     GtkWidget *menu;
+    gboolean slide;
 } IocPlotArea;
 typedef GtkGLAreaClass IocPlotAreaClass;
 G_DEFINE_TYPE(IocPlotArea, ioc_plot_area, GTK_TYPE_GL_AREA)
@@ -50,9 +52,13 @@ static void plot_snapshot(GtkWidget *area, GtkSnapshot *snapshot)
     Viewer *viewer = g_object_get_data(G_OBJECT(area), "viewer");
     if (!viewer || !viewer->mesh || viewer->failed || !viewer->view.width)
         return;
+    gtk_snapshot_save(snapshot);
+    gtk_snapshot_scale(snapshot, (float)gtk_widget_get_width(area) / viewer->view.width,
+                       (float)gtk_widget_get_height(area) / viewer->view.height);
     gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, viewer->view.width, viewer->view.height));
     ioc_guides_snapshot(&viewer->view, &viewer->mesh->scene, area, snapshot);
     gtk_snapshot_pop(snapshot);
+    gtk_snapshot_restore(snapshot);
 }
 
 static void plot_menu(IocPlotArea *area, int x, int y)
@@ -80,6 +86,8 @@ static gboolean context_key(GtkWidget *widget, GVariant *args, gpointer data)
 {
     (void)args;
     (void)data;
+    if (((IocPlotArea *)widget)->slide)
+        return FALSE;
     plot_menu((IocPlotArea *)widget, gtk_widget_get_width(widget) / 2, gtk_widget_get_height(widget) / 2);
     return TRUE;
 }
@@ -118,10 +126,6 @@ static void ioc_plot_area_class_init(IocPlotAreaClass *klass)
 static void ioc_plot_area_init(IocPlotArea *area)
 {
     gtk_widget_set_focusable(GTK_WIDGET(area), TRUE);
-    GtkGesture *click = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
-    g_signal_connect_object(click, "pressed", G_CALLBACK(context_click), area, 0);
-    gtk_widget_add_controller(GTK_WIDGET(area), GTK_EVENT_CONTROLLER(click));
 }
 
 static IocCamera home_camera(const IocScene *scene)
@@ -133,6 +137,8 @@ typedef struct {
     GtkWidget *panel; /* Weak, used only on the GTK thread. */
     char *json;
     gsize len, pool, staging;
+    GWeakRef column;
+    void (*settled)(GtkWidget *);
 } Job;
 
 static GQueue pending = G_QUEUE_INIT;
@@ -409,12 +415,15 @@ static void unrealize(GtkGLArea *area, Viewer *viewer)
 /* Never unparent a GLArea during realization or a snapshot. */
 static gboolean fallback(gpointer data)
 {
-    GtkWidget *area = data, *panel = gtk_widget_get_parent(area);
+    GtkWidget *area = data, *frame = gtk_widget_get_parent(area);
+    GtkWidget *panel = frame ? gtk_widget_get_parent(frame) : NULL;
     if (panel) {
-        gtk_widget_set_visible(gtk_widget_get_next_sibling(area), TRUE);
-        gtk_box_remove(GTK_BOX(panel), gtk_widget_get_last_child(panel));
-        gtk_box_remove(GTK_BOX(panel), gtk_widget_get_prev_sibling(area));
-        gtk_box_remove(GTK_BOX(panel), area);
+        gtk_widget_set_visible(gtk_widget_get_next_sibling(frame), TRUE);
+        if (!((IocPlotArea *)area)->slide) {
+            gtk_box_remove(GTK_BOX(panel), gtk_widget_get_last_child(panel));
+            gtk_box_remove(GTK_BOX(panel), gtk_widget_get_prev_sibling(frame));
+        }
+        gtk_box_remove(GTK_BOX(panel), frame);
     }
     return G_SOURCE_REMOVE;
 }
@@ -647,11 +656,11 @@ static gboolean render(GtkGLArea *area, GdkGLContext *context, Viewer *viewer)
     }
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
-    int width = gtk_widget_get_width(GTK_WIDGET(area)), height = gtk_widget_get_height(GTK_WIDGET(area));
-    if (viewport[2] <= 0 || viewport[3] <= 0 || width <= 0 || height <= 0)
+    GtkWidget *frame = gtk_widget_get_parent(GTK_WIDGET(area));
+    if (viewport[2] <= 0 || viewport[3] <= 0 || gtk_widget_get_width(frame) <= 0 || gtk_widget_get_height(frame) <= 0)
         return TRUE;
     IocSegment guides[IOC_MAX_GUIDES];
-    guint n = ioc_guides_prepare(&viewer->view, &viewer->mesh->scene, &viewer->camera, GTK_WIDGET(area), guides);
+    guint n = ioc_guides_prepare(&viewer->view, &viewer->mesh->scene, &viewer->camera, frame, guides);
     fit_markers(&viewer->view, &viewer->camera, viewer->mesh->max_diameter);
     if (!draw_scene(viewer, viewport, guides, n))
         fail(area, viewer);
@@ -716,7 +725,7 @@ static gboolean zoom(GtkEventControllerScroll *scroll, double dx, double dy, Gtk
 
 static void set_height(GtkWidget *area, double height)
 {
-    gtk_widget_set_size_request(area, -1, CLAMP(height, 180, 900));
+    gtk_widget_set_size_request(gtk_widget_get_parent(area), -1, CLAMP(height, 180, 900));
 }
 
 static void resize_preview(GtkGestureDrag *drag, double dx, double dy, GtkWidget *area)
@@ -725,7 +734,7 @@ static void resize_preview(GtkGestureDrag *drag, double dx, double dy, GtkWidget
     (void)dx;
     /* The grip moves with the allocated bottom edge, so its local offset
      * is the remaining distance, not a delta from the previous event. */
-    set_height(area, gtk_widget_get_height(area) + dy);
+    set_height(area, gtk_widget_get_height(gtk_widget_get_parent(area)) + dy);
 }
 
 static void reset(GtkButton *button, GtkGLArea *area)
@@ -760,9 +769,9 @@ static gboolean plot_key(GtkEventControllerKey *keys, guint key, guint code, Gdk
         stop_wheel_zoom(area);
     } else if (key == GDK_KEY_Home) {
         reset(NULL, GTK_GL_AREA(area));
-    } else if (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down) {
+    } else if (!((IocPlotArea *)area)->slide && (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down)) {
         int height;
-        gtk_widget_get_size_request(area, NULL, &height);
+        gtk_widget_get_size_request(gtk_widget_get_parent(area), NULL, &height);
         set_height(area, height + (key == GDK_KEY_Page_Up ? -40 : 40));
     } else {
         return FALSE;
@@ -772,9 +781,11 @@ static gboolean plot_key(GtkEventControllerKey *keys, guint key, guint code, Gdk
 
 static GtkWidget *plot_area(GtkWidget *panel)
 {
-    for (GtkWidget *child = gtk_widget_get_first_child(panel); child; child = gtk_widget_get_next_sibling(child))
-        if (G_TYPE_CHECK_INSTANCE_TYPE(child, ioc_plot_area_get_type()))
-            return child;
+    for (GtkWidget *child = gtk_widget_get_first_child(panel); child; child = gtk_widget_get_next_sibling(child)) {
+        GtkWidget *area = ADW_IS_BIN(child) ? adw_bin_get_child(ADW_BIN(child)) : NULL;
+        if (G_TYPE_CHECK_INSTANCE_TYPE(area, ioc_plot_area_get_type()))
+            return area;
+    }
     return NULL;
 }
 
@@ -794,8 +805,8 @@ void ioc_viewer_inherit(GtkWidget *panel, GtkWidget *previous)
         viewer->adjusted = TRUE;
     }
     int height;
-    gtk_widget_get_size_request(old, NULL, &height);
-    gtk_widget_set_size_request(area, -1, height);
+    gtk_widget_get_size_request(gtk_widget_get_parent(old), NULL, &height);
+    set_height(area, height);
 }
 
 static gsize mesh_budget(guint64 len)
@@ -852,7 +863,11 @@ static void area_parent(GtkWidget *area, GParamSpec *spec, Viewer *viewer)
 
 static void describe_plot(GtkWidget *area, const IocMesh *mesh)
 {
-    const char *hint = "Arrow keys or drag to orbit · Shift+arrows or Shift+drag to pan\n"
+    gboolean slide = ((IocPlotArea *)area)->slide;
+    const char *hint = slide ? "Drag or use arrows to rotate · Hold Shift to pan\n"
+                               "Click then scroll or press +/− to zoom · Home to reset\n"
+                               "Page Up/Down to change steps · Escape to return to the slide" :
+                       "Arrow keys or drag to orbit · Shift+arrows or Shift+drag to pan\n"
                        "+/−, Ctrl+scroll or click then scroll to zoom\n"
                        "Escape or leave the plot to scroll the notebook again\n"
                        "Home to reset · Page Up/Down to resize\n"
@@ -870,38 +885,66 @@ static void describe_plot(GtkWidget *area, const IocMesh *mesh)
             g_string_append_printf(description, " %s: %g to %g.", *axis->title ? axis->title : names[i],
                                    axis->low, axis->high);
     }
-    gtk_widget_set_tooltip_text(area, hint);
     gtk_accessible_update_property(GTK_ACCESSIBLE(area), GTK_ACCESSIBLE_PROPERTY_LABEL, "3D plot",
                                    GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description->str,
-                                   GTK_ACCESSIBLE_PROPERTY_HELP_TEXT, hint, GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, TRUE,
-                                   GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "Shift+F10 Menu", -1);
+                                   GTK_ACCESSIBLE_PROPERTY_HELP_TEXT, hint, -1);
+    if (!slide) {
+        gtk_widget_set_tooltip_text(area, hint);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(area), GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, TRUE,
+                                       GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "Shift+F10 Menu", -1);
+    }
 }
 
-static void install(GtkWidget *panel, IocMesh *mesh)
+static void measure_plot(GtkWidget *frame, GtkOrientation direction, int size, int *minimum, int *natural,
+                         int *min_baseline, int *nat_baseline)
+{
+    gtk_widget_measure(adw_bin_get_child(ADW_BIN(frame)), direction, size, minimum, natural, min_baseline, nat_baseline);
+}
+
+/* GLArea sizes its attachments from the allocation, ignoring ancestor
+ * transforms. Cancel just the page magnification, not GTK's device scale.
+ * The frame stays in notebook units for layout, guides and the resize grip. */
+static void allocate_plot(GtkWidget *frame, int width, int height, int baseline)
+{
+    GtkWidget *area = adw_bin_get_child(ADW_BIN(frame));
+    if (!width || !height)
+        return;
+    int scale = gtk_widget_get_scale_factor(frame);
+    double factor = MAX(1., ioc_page_density(frame) / (100. * scale));
+    double limit = MIN((double)IOC_PLOT_MAX_SIDE / MAX(width, height),
+                       sqrt((double)IOC_PLOT_MAX_PIXELS / width / height)) / scale;
+    int w = MAX(1, (int)MIN(round(width * factor), floor(width * limit)));
+    int h = MAX(1, (int)MIN(round(height * factor), floor(height * limit)));
+    GskTransform *transform = w == width && h == height ? NULL :
+        gsk_transform_scale(NULL, (float)width / w, (float)height / h);
+    gtk_widget_allocate(area, w, h, baseline, transform);
+}
+
+static void frame_mapped(GtkWidget *frame)
+{
+    ioc_page_watch(frame, G_CALLBACK(gtk_widget_queue_allocate));
+    gtk_widget_queue_allocate(frame);
+}
+
+static void install(GtkWidget *panel, IocMesh *mesh, gboolean slide)
 {
     Viewer *viewer = g_new0(Viewer, 1);
     viewer->camera = home_camera(&mesh->scene);
     viewer->mesh = mesh;
     reserved += cost(mesh);
     viewers++;
-    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *title = gtk_label_new("3D preview");
-    gtk_widget_set_hexpand(title, TRUE);
-    gtk_label_set_xalign(GTK_LABEL(title), 0);
-    GtkWidget *home = gtk_button_new_with_label("Reset");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(home), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reset 3D view", -1);
-
-    gtk_box_append(GTK_BOX(toolbar), title);
-    gtk_box_append(GTK_BOX(toolbar), home);
-
-
     GtkWidget *area = g_object_new(ioc_plot_area_get_type(), NULL);
+    ((IocPlotArea *)area)->slide = slide;
     g_object_set_data_full(G_OBJECT(area), "viewer", viewer, viewer_free);
     gtk_gl_area_set_allowed_apis(GTK_GL_AREA(area), GDK_GL_API_GL | GDK_GL_API_GLES);
     gtk_gl_area_set_required_version(GTK_GL_AREA(area), 3, 0);
     gtk_gl_area_set_has_depth_buffer(GTK_GL_AREA(area), TRUE);
     gtk_gl_area_set_auto_render(GTK_GL_AREA(area), FALSE);
-    gtk_widget_set_size_request(area, -1, 340);
+    GtkWidget *frame = adw_bin_new();
+    gtk_widget_set_layout_manager(frame, gtk_custom_layout_new(NULL, measure_plot, allocate_plot));
+    adw_bin_set_child(ADW_BIN(frame), area);
+    gtk_widget_set_size_request(frame, -1, 340);
+    g_signal_connect(frame, "map", G_CALLBACK(frame_mapped), NULL);
     describe_plot(area, mesh);
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect_object(keys, "key-pressed", G_CALLBACK(plot_key), area, 0);
@@ -928,10 +971,29 @@ static void install(GtkWidget *panel, IocMesh *mesh)
     GtkEventController *scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
     g_signal_connect_object(scroll, "scroll", G_CALLBACK(zoom), area, 0);
     gtk_widget_add_controller(area, scroll);
-    g_signal_connect_object(home, "clicked", G_CALLBACK(reset), area, 0);
+    gtk_box_prepend(GTK_BOX(panel), frame);
+    if (slide) {
+        /* Style the container. A focus-only resnapshot of the manually
+         * rendered GLArea can lose its framebuffer until the camera moves. */
+        gtk_widget_add_css_class(panel, "slide-plot");
+        gtk_widget_action_set_enabled(area, "plot.export", FALSE);
+        return;
+    }
 
+    GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
+    g_signal_connect_object(click, "pressed", G_CALLBACK(context_click), area, 0);
+    gtk_widget_add_controller(area, GTK_EVENT_CONTROLLER(click));
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *title = gtk_label_new("3D preview");
+    gtk_widget_set_hexpand(title, TRUE);
+    gtk_label_set_xalign(GTK_LABEL(title), 0);
+    GtkWidget *home = gtk_button_new_with_label("Reset");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(home), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reset 3D view", -1);
+    g_signal_connect_object(home, "clicked", G_CALLBACK(reset), area, 0);
+    gtk_box_append(GTK_BOX(toolbar), title);
+    gtk_box_append(GTK_BOX(toolbar), home);
     gtk_box_prepend(GTK_BOX(panel), toolbar);
-    gtk_box_insert_child_after(GTK_BOX(panel), area, toolbar);
 
     GtkWidget *grip = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *handle = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
@@ -972,6 +1034,12 @@ static void job_free(Job *job)
         g_object_weak_unref(G_OBJECT(job->panel), panel_gone, job);
     snapshots -= job->len + YYJSON_PADDING_SIZE;
     g_free(job->json);
+    if (job->settled) {
+        g_autoptr(GtkWidget) column = g_weak_ref_get(&job->column);
+        g_weak_ref_clear(&job->column);
+        if (column)
+            job->settled(column);
+    }
     g_free(job);
 }
 
@@ -986,24 +1054,31 @@ static void panel_gone(gpointer data, GObject *object)
         job_free(job);
 }
 
-static void ready(GObject *source, GAsyncResult *result, gpointer data)
+static void finish(Job *job, IocMesh *mesh)
 {
-    (void)source;
-    Job *job = data;
-    IocMesh *mesh = g_task_propagate_pointer(G_TASK(result), NULL);
-    active--;
-    reserved -= job->staging;
     GtkWidget *original = job->panel ? gtk_widget_get_first_child(job->panel) : NULL;
     if (original && mesh && viewers < MAX_VIEWERS && cost(mesh) <= MAX_GEOMETRY - reserved)
-        install(job->panel, mesh);
+        install(job->panel, mesh, job->settled != NULL);
     else {
         ioc_mesh_free(mesh);
-        if (original)
+        if (original) {
             gtk_widget_set_visible(original, TRUE);
+            if (job->settled)
+                ioc_image_start_alternative(original, FALSE);
+        }
     }
     if (original)
         ioc_result_ready(job->panel);
     job_free(job);
+}
+
+static void ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)source;
+    Job *job = data;
+    active--;
+    reserved -= job->staging;
+    finish(job, g_task_propagate_pointer(G_TASK(result), NULL));
     dispatch();
 }
 
@@ -1017,11 +1092,7 @@ static void dispatch(void)
         g_queue_pop_head(&pending);
         GtkWidget *original = job->panel ? gtk_widget_get_first_child(job->panel) : NULL;
         if (!original || viewers >= MAX_VIEWERS || !fits) {
-            if (original) {
-                gtk_widget_set_visible(original, TRUE);
-                ioc_result_ready(job->panel);
-            }
-            job_free(job);
+            finish(job, NULL);
             continue;
         }
         active++;
@@ -1045,7 +1116,7 @@ static void panel_parent(GtkWidget *panel, GParamSpec *spec, gpointer data)
     }
 }
 
-GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original)
+static GtkWidget *viewer_new(yyjson_val *plot, GtkWidget *original, GtkWidget *column, void (*settled)(GtkWidget *))
 {
     if (!ioc_mesh_candidate(plot) || pending.length + active >= MAX_PENDING || viewers >= MAX_VIEWERS ||
         !gdk_display_prepare_gl(gtk_widget_get_display(original), NULL))
@@ -1068,7 +1139,9 @@ GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original)
     gtk_box_append(GTK_BOX(panel), original);
     g_signal_connect(panel, "notify::parent", G_CALLBACK(panel_parent), NULL);
     Job *job = g_new0(Job, 1);
-    *job = (Job){ .panel = panel, .json = g_steal_pointer(&json), .len = len };
+    *job = (Job){ .panel = panel, .json = g_steal_pointer(&json), .len = len, .settled = settled };
+    if (column)
+        g_weak_ref_init(&job->column, column);
     /* The in-situ input copy is already charged to snapshots. Reserve the
      * actual parser pool plus mesh storage through main-context delivery. */
     job->pool = MIN(PARSE_POOL, yyjson_read_max_memory_usage(len, YYJSON_READ_INSITU));
@@ -1077,5 +1150,20 @@ GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original)
     snapshots += len + YYJSON_PADDING_SIZE;
     g_queue_push_tail(&pending, job);
     dispatch();
+    return panel;
+}
+
+GtkWidget *ioc_viewer_new(yyjson_val *plot, GtkWidget *original)
+{
+    return viewer_new(plot, original, NULL, NULL);
+}
+
+GtkWidget *ioc_viewer_slide(yyjson_val *plot, GtkWidget *original, GtkWidget *column, void (*settled)(GtkWidget *))
+{
+    GtkWidget *panel = viewer_new(plot, original, column, settled);
+    if (panel == original) {
+        ioc_image_start_alternative(original, FALSE);
+        settled(column);
+    }
     return panel;
 }

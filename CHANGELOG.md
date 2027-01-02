@@ -4,6 +4,8 @@
 
 - Open [Cell Actions](docs/GUIDE.md#editing-cells) by right-clicking either margin beside a cell, its number or unselected Markdown preview text. Source editors and selected text keep their native menus without an extra submenu.
 - [Present a notebook](docs/GUIDE.md#presenting-a-notebook) offline with **F5** or start at the active cell with **Shift+F5**. Follow Jupyter slides, subslides and incremental reveals, or use Markdown headings. Slides wait for images and equations, keep a consistent zoom and restore your place when stepping back.
+- Rotate and zoom supported saved 3D plots in slides without changing the notebook view. **Page Up / Down** still navigate, and **Escape** returns focus to the slide.
+- Render 3D plots and SVG images at higher resolution when zooming in on notebooks and slides.
 - [Mark cells](docs/GUIDE.md#marking-cells) from the cell menu or optional gutter buttons. Undo role changes, keep notes and skipped cells excluded on split, and refuse merges that would lose boundaries or change what the audience sees.
 
 ## 0.2.0 — Beta (2026-12-31)

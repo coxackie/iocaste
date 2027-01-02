@@ -10,7 +10,7 @@ GdkTexture *ioc_plot_capture(GtkWidget *area, GError **error)
     int scale = gtk_widget_get_scale_factor(area);
     gint64 width = (gint64)gtk_widget_get_width(area) * scale;
     gint64 height = (gint64)gtk_widget_get_height(area) * scale;
-    if (width > 8192 || height > 8192 || width * height > 16777216) {
+    if (width > IOC_PLOT_MAX_SIDE || height > IOC_PLOT_MAX_SIDE || width * height > IOC_PLOT_MAX_PIXELS) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "Reduce the plot size before exporting.");
         return NULL;
     }

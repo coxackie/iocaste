@@ -1,4 +1,5 @@
 #include "image.h"
+#include "window.h"
 #include "animation.h"
 #include "results.h"
 #include "nbjson.h"
@@ -49,6 +50,13 @@ typedef struct {
 } Batch;
 
 typedef struct {
+    GBytes *bytes;
+    gsize cost;
+    guint width, height, scale;
+    gboolean busy;
+} Svg;
+
+typedef struct {
     GtkWidget *slot;  /* Weak, GTK thread only. The queue or the current callback owns the job. */
     Batch *batch;
     char *fallback;
@@ -63,8 +71,9 @@ typedef struct {
     guint timeout;
     GArray *frames;
     guint frame_bytes;  /* Animation total, saved PNG charge or in-flight restore estimate. */
-    enum { DECODE, SAVED_RESULT, RESTORE_PNG } kind;
+    enum { DECODE, SAVED_RESULT, RESTORE_PNG, REFRESH_SVG } kind;
     GBytes *png;
+    Svg svg;
 } Job;
 
 static GQueue pending = G_QUEUE_INIT, active = G_QUEUE_INIT;
@@ -509,6 +518,81 @@ static void restored(GtkWidget *slot, GdkPaintable *image)
     }
 }
 
+/* Whole multiples of the intrinsic dimensions preserve the exact aspect
+ * ratio across swaps. A smaller MIME hint needs fewer pixels. */
+static guint svg_scale(GtkWidget *slot, const Svg *svg, guint width)
+{
+    guint density = MIN(4u * 400, ioc_page_density(slot));  /* 4× display at 400% slide zoom */
+    guint scale = 1 + (width * density - 1) / (100 * svg->width);
+    while (scale > 1 && !valid_size(svg->width * scale, svg->height * scale))
+        scale--;
+    return scale;
+}
+
+static void enqueue(Job *job, GtkWidget *slot, const char *fallback, gboolean defer);
+
+static void refresh_svg(GtkWidget *slot)
+{
+    Svg *svg = g_object_get_data(G_OBJECT(slot), "ioc-svg");
+    if (svg->busy || !gtk_widget_get_mapped(slot) || pending.length >= MAX_PENDING || svg->cost > MAX_BUFFERED - buffered)
+        return;
+    guint width = adw_clamp_get_maximum_size(ADW_CLAMP(slot));
+    guint scale = svg_scale(slot, svg, width);
+    if (scale == svg->scale)
+        return;
+    svg->busy = TRUE;
+    Job *job = g_new0(Job, 1);
+    job->kind = REFRESH_SVG;
+    job->cost = svg->cost;
+    job->svg.bytes = g_bytes_ref(svg->bytes);
+    job->svg.scale = scale;
+    job->sources[job->count++] = (Source){ .format = SVG, .width = width, .height = MAX_SIDE };
+    enqueue(job, slot, NULL, FALSE);
+}
+
+static void svg_mapped(GtkWidget *slot)
+{
+    ioc_page_watch(slot, G_CALLBACK(refresh_svg));
+    refresh_svg(slot);
+}
+
+static void svg_free(gpointer data)
+{
+    Svg *svg = data;
+    saved_bytes -= svg->cost;
+    g_bytes_unref(svg->bytes);
+    g_free(svg);
+}
+
+static void remember_svg(Job *job)
+{
+    if (job->svg.cost > MAX_SAVED_BYTES - saved_bytes)
+        return;
+    Svg *svg = g_memdup2(&job->svg, sizeof *svg);
+    job->svg.bytes = NULL;
+    saved_bytes += svg->cost;
+    g_object_set_data_full(G_OBJECT(job->slot), "ioc-svg", svg, svg_free);
+    g_signal_connect(job->slot, "map", G_CALLBACK(svg_mapped), NULL);
+    if (gtk_widget_get_mapped(job->slot))
+        svg_mapped(job->slot);
+}
+
+static void refreshed_svg(Job *job, GdkPaintable *image)
+{
+    GtkWidget *slot = job->slot;
+    Svg *svg = g_object_get_data(G_OBJECT(slot), "ioc-svg");
+    guint width = adw_clamp_get_maximum_size(ADW_CLAMP(slot));
+    /* Keep the old picture through errors and coalesce zoom changes during
+     * decoding into one request for the latest density. */
+    if (job->svg.scale != svg_scale(slot, svg, width)) {
+        refresh_svg(slot);
+    } else if (image) {
+        svg->scale = job->svg.scale;
+        GtkWidget *picture = adw_clamp_get_child(ADW_CLAMP(slot));
+        gtk_picture_set_paintable(GTK_PICTURE(picture), image);
+    }
+}
+
 static void batch_done(gpointer data)
 {
     Batch *batch = data;
@@ -547,6 +631,7 @@ static void job_free(Job *job)
     }
     g_clear_pointer(&job->frames, g_array_unref);
     g_clear_pointer(&job->png, g_bytes_unref);
+    g_clear_pointer(&job->svg.bytes, g_bytes_unref);
     g_free(job->fallback);
     g_free(job->plain);
     g_clear_pointer(&job->spans, g_array_unref);
@@ -570,6 +655,10 @@ static void slot_gone(gpointer data, GObject *object)
 
 static void detach(Job *job)
 {
+    if (job->kind == REFRESH_SVG) {
+        Svg *svg = g_object_get_data(G_OBJECT(job->slot), "ioc-svg");
+        svg->busy = FALSE;
+    }
     if (job->on_map)
         g_object_set_data(G_OBJECT(job->slot), "ioc-deferred-image", NULL);
     g_object_weak_unref(G_OBJECT(job->slot), slot_gone, job);
@@ -598,13 +687,16 @@ static void complete(Job *job, GdkPaintable *image)
     if (job->slot && !image && ++job->current < job->count) {
         g_clear_pointer(&job->frames, g_array_unref);
         g_clear_pointer(&job->png, g_bytes_unref);
+        g_clear_pointer(&job->svg.bytes, g_bytes_unref);
         job->frame_bytes = 0;
         g_queue_push_tail(&pending, job);
     } else {
         if (job->slot) {
             g_autoptr(GtkWidget) slot = g_object_ref(job->slot);
             detach(job);
-            if (job->kind == RESTORE_PNG) {
+            if (job->kind == REFRESH_SVG) {
+                refreshed_svg(job, image);
+            } else if (job->kind == RESTORE_PNG) {
                 restored(slot, image);
             } else if (!image) {
                 if (ADW_IS_CLAMP(slot))
@@ -616,10 +708,13 @@ static void complete(Job *job, GdkPaintable *image)
                                  source->start, source->size);
                 else {
                     show_picture(ADW_CLAMP(slot), image, source->width, job->notice ? "" : job->fallback, job->frames);
-                    remember_png(job, image);
+                    if (source->format == SVG)
+                        remember_svg(job);
+                    else
+                        remember_png(job, image);
                 }
             }
-            if (job->kind != RESTORE_PNG)
+            if (job->kind != RESTORE_PNG && job->kind != REFRESH_SVG)
                 ioc_result_ready(job->notify_parent ? gtk_widget_get_parent(slot) : slot);
         }
         job_free(job);
@@ -740,8 +835,21 @@ static void image_ready(GObject *object, GAsyncResult *result, gpointer data)
         return;
     }
     source->width = MIN(source->width, (w * MIN(h, source->height) + h - 1) / h);
-    guint scale = CLAMP(gtk_widget_get_scale_factor(GTK_WIDGET(job->slot)), 1, 4);
-    request_frame(job, image, source->format == SVG && valid_size(w * scale, h * scale) ? scale : 1);
+    guint scale = 1;
+    if (source->format == SVG) {
+        job->svg.width = w;
+        job->svg.height = h;
+        scale = svg_scale(job->slot, &job->svg, source->width);
+        if (job->kind != REFRESH_SVG) {
+            while (scale > 1 && !fits_pixels((guint64)w * h * scale * scale * 4))
+                scale--;
+        } else if (!fits_pixels((guint64)w * h * scale * scale * 4)) {
+            complete(job, NULL);
+            return;
+        }
+        job->svg.scale = scale;
+    }
+    request_frame(job, image, scale);
 }
 
 static void timed_out(gpointer data)
@@ -793,6 +901,8 @@ static void bytes_ready(GObject *object, GAsyncResult *result, gpointer data)
         complete(job, GDK_PAINTABLE(texture));
         return;
     }
+    if (source->format == SVG)
+        job->svg.bytes = g_bytes_ref(bytes);
     if (job->kind == SAVED_RESULT && source->format == PNG && !source->apng_frames)
         job->png = g_bytes_ref(bytes);
     load_image(job, bytes);
@@ -804,8 +914,8 @@ static void dispatch(void)
         g_queue_push_tail_link(&active, g_queue_pop_head_link(&pending));
         Job *job = g_queue_peek_tail(&active);
         job->cancel = g_cancellable_new();
-        if (job->kind == RESTORE_PNG) {
-            load_image(job, job->png);
+        if (job->kind == RESTORE_PNG || job->kind == REFRESH_SVG) {
+            load_image(job, job->png ? job->png : job->svg.bytes);
             continue;
         }
         /* Closing the last window must not interrupt a math sandbox launch.
@@ -961,6 +1071,9 @@ static GtkWidget *image_new(const IocBlock *block, const char *fallback, const c
         if (!text || !text->len || text->allocated_len > room)
             continue;
         job->cost += sizeof(GString) + text->allocated_len;
+        /* A refresh retains just this allocation, not its MIME siblings. */
+        if (i == SVG)
+            job->svg.cost = sizeof(Job) + text->allocated_len;
         yyjson_val *size = yyjson_obj_get(block->metadata, mime[i]);
         job->sources[job->count++] = (Source){
             .format = i, .encoded = g_steal_pointer(&text), .width = hint(size, "width"), .height = hint(size, "height")

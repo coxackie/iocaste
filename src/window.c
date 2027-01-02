@@ -149,7 +149,7 @@ void ioc_window_setup(GtkApplication *app)
         ".notebook-cell textview, .notebook-cell textview text { background-color: transparent; }"
         ".notebook-cell .cell-input:focus-visible, .markdown-preview:focus-visible {"
         "  outline: 2px solid var(--accent-color); outline-offset: -2px; border-radius: 6px; }"
-        ".notebook-cell picture:focus-visible, .notebook-cell glarea:focus-visible {"
+        ".notebook-cell picture:focus-visible, .notebook-cell glarea:focus-visible, .slide-plot:focus-within {"
         "  outline: 2px solid var(--accent-color); outline-offset: 2px; }"
         ".notebook-cell .source-row { background: alpha(currentColor, 0.045); }"
         ".notebook-cell .cell-rail { min-width: 36px; padding-top: 9px; font-weight: 600;"

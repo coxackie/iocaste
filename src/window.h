@@ -118,6 +118,10 @@ void ioc_editor_update_marker(IocWindow *self, guint index);
 void ioc_editor_anchor_page(IocWindow *self);
 GtkWidget *ioc_page_new(GtkWidget *clamp, gboolean margin_zoom);
 void ioc_page_set_zoom(GtkWidget *page, guint percent);
+/* Physical pixels per 100 logical units. Watch from map until unmap. */
+guint ioc_page_density(GtkWidget *widget);
+void ioc_page_stage(GtkWidget *page, GtkWidget *column);
+void ioc_page_watch(GtkWidget *child, GCallback changed);
 void ioc_slides_present(IocWindow *self, guint start, gboolean headings);
 void ioc_editor_toggle_source(IocWindow *self);
 void ioc_editor_highlight(IocWindow *self, const CylleneKernelInfo *info);

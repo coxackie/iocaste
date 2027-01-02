@@ -2,9 +2,11 @@
 #include "deck.h"
 #include "image.h"
 #include "markdown.h"
+#include "mesh.h"
 #include "outline.h"
 #include "results.h"
 #include "slide-settings.h"
+#include "viewer.h"
 
 #include <string.h>
 
@@ -13,7 +15,7 @@ typedef struct {
     guint *levels, depth;
     IocDeck *deck;
     guint current, displayed;  /* Requested and mounted steps, not slide numbers. */
-    guint staged, staged_end, next, pending, placement;
+    guint staged, staged_end, next, pending, unsettled, placement;
     gboolean ready, reverse, position;
     double *offsets, top, bottom;
     GtkWidget **rows;  /* Borrowed, indexed by deck item in the mounted and staged slides only. */
@@ -24,7 +26,7 @@ typedef struct {
     guint automatic, zoom;  /* Zero zoom follows the presentation surface. */
     GtkScrolledWindow *scroll;
     AdwClamp *clamp;
-    GtkBox *incoming;  /* Owned, detached until the last image or formula settles. */
+    GtkBox *incoming;  /* Owned, detached until plots, images and formulas settle. */
     GtkLabel *counter;
 } Slides;
 
@@ -108,18 +110,35 @@ static void append_source(GtkBox *column, IocCell *cell)
     }
 }
 
-static void append_outputs(GtkBox *column, IocCell *cell)
+static void prepared(GtkWidget *column);
+
+/* Construction and each plot hold one count. A rejected mesh can start a
+ * deferred fallback, so collect the image jobs only after the last choice. */
+static void settled(GtkWidget *column)
+{
+    Slides *s = g_object_get_data(G_OBJECT(column), "slides");
+    if (s && --s->unsettled == 0)
+        ioc_image_when_ready(column, prepared);
+}
+
+static void append_outputs(Slides *s, GtkBox *column, IocCell *cell)
 {
     /* Use saved alternatives, never the editor's live widget registry. */
     g_autoptr(GPtrArray) blocks = ioc_output_saved_blocks(ioc_cell_outputs(cell));
     for (guint i = 0; i < blocks->len; i++) {
         IocBlock *block = g_ptr_array_index(blocks, i);
         const char *notice = *block->text ? NULL : "[No static preview]";
-        GtkWidget *view = block->data ? ioc_image_result(block, NULL, notice, IOC_IMAGE_RESULT) : NULL;
+        yyjson_val *plot = yyjson_obj_get(block->data, IOC_MESH_MIME);
+        IocImageMode mode = yyjson_is_obj(plot) ? IOC_IMAGE_ALTERNATIVE : IOC_IMAGE_RESULT;
+        GtkWidget *view = block->data ? ioc_image_result(block, NULL, notice, mode) : NULL;
         if (!view && block->data)
             view = grid(block);
         if (!view)
             view = ioc_result_text(notice ? notice : block->text, block->spans, NULL, NULL);
+        if (yyjson_is_obj(plot)) {
+            s->unsettled++;
+            view = ioc_viewer_slide(plot, view, GTK_WIDGET(s->incoming), settled);
+        }
         gtk_box_append(column, view);
     }
     if (!blocks->len)
@@ -200,6 +219,7 @@ static void prepare(Slides *s, guint slide)
 {
     discard(s);
     s->staged = slide;
+    s->unsettled = 1;
     const IocDeckStep *step = &s->deck->steps[s->current];
     s->staged_end = step->slide == slide ? step->end : s->deck->steps[s->deck->slides[slide].begin_step].end;
     s->next = s->deck->slides[slide].begin;
@@ -271,6 +291,8 @@ static void prepared(GtkWidget *column)
 static gboolean build(gpointer data)
 {
     Slides *s = data;
+    /* The first prepare() precedes the initial surface and Auto zoom. */
+    ioc_page_stage(s->page, GTK_WIDGET(s->incoming));
     gint64 until = g_get_monotonic_time() + 4000;
     guint end = s->deck->slides[s->staged].end;
     for (guint n = 0; s->next < end && n < BATCH_CELLS; n++) {
@@ -280,7 +302,7 @@ static gboolean build(gpointer data)
         if (item->source)
             append_source(GTK_BOX(row), cell);
         if (item->outputs)
-            append_outputs(GTK_BOX(row), cell);
+            append_outputs(s, GTK_BOX(row), cell);
         gtk_box_append(s->incoming, row);
         if (s->next >= s->staged_end)
             expose(row, FALSE);
@@ -291,7 +313,7 @@ static gboolean build(gpointer data)
     if (s->next < end)
         return G_SOURCE_CONTINUE;
     s->pending = 0;
-    ioc_image_when_ready(GTK_WIDGET(s->incoming), prepared);
+    settled(GTK_WIDGET(s->incoming));
     return G_SOURCE_REMOVE;
 }
 
@@ -432,6 +454,10 @@ static gboolean key_pressed(GtkEventControllerKey *keys, guint key, guint code, 
     GtkWidget *focus = gtk_window_get_focus(s->window);
     if (adw_window_get_visible_dialog(ADW_WINDOW(s->window)) || (focus && gtk_widget_get_ancestor(focus, GTK_TYPE_POPOVER)))
         return FALSE;
+    if (!state && key == GDK_KEY_Escape && focus && gtk_widget_is_ancestor(focus, s->page)) {
+        gtk_window_set_focus(s->window, GTK_WIDGET(s->scroll));
+        return TRUE;
+    }
     if ((!state && key == GDK_KEY_Escape) || (state == GDK_CONTROL_MASK && key == GDK_KEY_w)) {
         gtk_window_close(s->window);
         return TRUE;
@@ -460,7 +486,12 @@ static gboolean key_pressed(GtkEventControllerKey *keys, guint key, guint code, 
     } else if (key == GDK_KEY_b || key == GDK_KEY_w) {
         gtk_widget_set_css_classes(s->blank, (const char *[]){ key == GDK_KEY_b ? "slide-black" : "slide-white", NULL });
         gtk_stack_set_visible_child(s->stack, s->blank);
-    } else if (focus && focus != GTK_WIDGET(s->scroll)) {
+    } else if (key == GDK_KEY_Tab && focus == GTK_WIDGET(s->scroll)) {
+        /* From a focused GtkScrolledWindow GTK would visit the entire
+         * toolbar before entering its viewport. Start in the slide. */
+        return gtk_widget_child_focus(s->page, GTK_DIR_TAB_FORWARD);
+    } else if (focus && focus != GTK_WIDGET(s->scroll) &&
+               !(GTK_IS_GL_AREA(focus) && (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down))) {
         return FALSE;  /* Preserve Space and arrow behavior in focused controls. */
     } else if (key == GDK_KEY_Up || key == GDK_KEY_Down) {
         /* Consume even at either edge: GTK would otherwise move focus
@@ -507,6 +538,12 @@ static GtkWidget *hint(GtkOverlay *overlay, gboolean above)
     return icon;
 }
 
+static void plot_focus(GtkWindow *window, GParamSpec *spec, GtkWidget *label)
+{
+    (void)spec;
+    gtk_widget_set_visible(label, GTK_IS_GL_AREA(gtk_window_get_focus(window)));
+}
+
 static GtkWidget *controls(Slides *s)
 {
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -543,6 +580,12 @@ static GtkWidget *controls(Slides *s)
     for (GtkWidget *c = gtk_widget_get_first_child(row); c; c = gtk_widget_get_next_sibling(c))
         g_signal_connect(c, "clicked", G_CALLBACK(zoom_clicked), s);
     gtk_box_append(GTK_BOX(bar), row);
+    GtkWidget *help = gtk_label_new("3D plot · Esc to return · Drag or use arrows to rotate · Home to reset");
+    gtk_label_set_ellipsize(GTK_LABEL(help), PANGO_ELLIPSIZE_END);
+    gtk_widget_add_css_class(help, "dim-label");
+    gtk_widget_set_visible(help, FALSE);
+    gtk_box_append(GTK_BOX(bar), help);
+    g_signal_connect_object(s->window, "notify::focus-widget", G_CALLBACK(plot_focus), help, 0);
     s->previous = button("go-previous-symbolic", "Previous Step (Page Up)");
     s->forward = button("go-next-symbolic", "Next Step (Page Down)");
     g_signal_connect(s->previous, "clicked", G_CALLBACK(step), s);

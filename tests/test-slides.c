@@ -1,8 +1,10 @@
 #include "window.h"
 #include "slide-settings.h"
+#include "viewer.h"
 #include "broadway.h"
 #include "gui-wait.h"
 
+#include <epoxy/gl.h>
 #include <string.h>
 
 static GtkApplication *app;
@@ -369,12 +371,205 @@ static void frozen(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static char *saved_output(const char *path)
+{
+    g_autoptr(IocNotebook) book = ioc_notebook_open(path, NULL);
+    g_assert_nonnull(book);
+    yyjson_val *outputs = ioc_cell_outputs(ioc_notebook_cell(book, 0));
+    return yyjson_val_write(yyjson_arr_get_first(outputs), 0, NULL);
+}
+
+static GtkEventController *plot_controller(GtkWidget *area, GType type)
+{
+    g_autoptr(GListModel) list = gtk_widget_observe_controllers(area);
+    for (guint i = 0; i < g_list_model_get_n_items(list); i++) {
+        g_autoptr(GtkEventController) c = g_list_model_get_item(list, i);
+        if (G_TYPE_CHECK_INSTANCE_TYPE(c, type))
+            return g_steal_pointer(&c);
+    }
+    g_error("Missing %s", g_type_name(type));
+}
+
+static GBytes *plot_pixels(GtkWidget *area)
+{
+    next_frame(GTK_WIDGET(gtk_widget_get_root(area)));
+    g_autoptr(GdkTexture) image = ioc_plot_capture(area, NULL);
+    g_assert_nonnull(image);
+    g_autoptr(GdkTextureDownloader) download = gdk_texture_downloader_new(image);
+    gsize stride;
+    return gdk_texture_downloader_download_bytes(download, &stride);
+}
+
+static void plot_resolution(GtkWidget *screen, GtkWidget *area)
+{
+    next_frame(screen);
+    graphene_rect_t bounds;
+    g_assert_true(gtk_widget_compute_bounds(area, screen, &bounds));
+    int density = gtk_widget_get_scale_factor(area);
+    gtk_gl_area_make_current(GTK_GL_AREA(area));
+    GLint viewport[4];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    g_test_message("GL %d×%d, displayed %.1f×%.1f at %d×", viewport[2], viewport[3],
+                   bounds.size.width, bounds.size.height, density);
+    g_assert_cmpfloat_with_epsilon(viewport[2], bounds.size.width * density, density);
+    g_assert_cmpfloat_with_epsilon(viewport[3], bounds.size.height * density, density);
+}
+
+static void plot_controls(IocWindow *w, GtkWidget *area)
+{
+    GtkWidget *screen = presentation(w);
+    GtkWidget *scroll = locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL);
+    g_assert_true(gtk_widget_is_focus(scroll));
+    GtkWidget *hint = locate(screen, GTK_TYPE_LABEL, "3D plot · Esc");
+    g_assert_nonnull(hint);
+    g_assert_false(gtk_widget_get_visible(hint));
+    g_assert_true(press(screen, GDK_KEY_Tab, 0));
+    for (guint i = 0; i < 3 && !gtk_widget_is_focus(area); i++)
+        g_assert_true(gtk_widget_child_focus(screen, GTK_DIR_TAB_FORWARD));
+    g_assert_true(gtk_widget_is_focus(area));
+    g_assert_true(gtk_widget_get_visible(hint));
+
+    /* A focus-only redraw must not blank the plot until the camera moves. */
+    g_autoptr(GBytes) focused = plot_pixels(area);
+    g_autoptr(GtkEventController) keys = plot_controller(area, GTK_TYPE_EVENT_CONTROLLER_KEY);
+    const guint local[] = { GDK_KEY_Right, GDK_KEY_Left, GDK_KEY_Down, GDK_KEY_Up, GDK_KEY_Home };
+    for (guint i = 0; i < G_N_ELEMENTS(local); i++) {
+        g_assert_false(press(screen, local[i], 0));
+        gboolean handled = FALSE;
+        g_signal_emit_by_name(keys, "key-pressed", local[i], 0u, 0, &handled);
+        g_assert_true(handled);
+        if (i == 0) {
+            g_autoptr(GBytes) rotated = plot_pixels(area);
+            g_assert_false(g_bytes_equal(focused, rotated));
+        }
+    }
+    g_autoptr(GBytes) reset = plot_pixels(area);
+    g_assert_true(g_bytes_equal(focused, reset));
+    g_assert_true(has(screen, "Step 2 of 3"));
+    int height = gtk_widget_get_height(area);
+    g_assert_true(press(screen, GDK_KEY_Page_Down, 0));
+    WAIT(has(screen, "Step 3 of 3"));
+    g_assert_true(gtk_widget_is_focus(scroll));
+    g_assert_false(gtk_widget_get_visible(hint));
+    next_frame(screen);
+    g_assert_cmpint(gtk_widget_get_height(area), ==, height);
+    g_assert_true(gtk_widget_grab_focus(area));
+    g_assert_true(press(screen, GDK_KEY_Page_Up, 0));
+    WAIT(has(screen, "Step 2 of 3"));
+    next_frame(screen);
+    g_assert_cmpint(gtk_widget_get_height(area), ==, height);
+
+    /* Hover alone must leave scrolling to the slide. A stationary primary
+     * click starts the plot's drag gesture and opts in to wheel zoom. */
+    g_autoptr(GtkEventController) motion = plot_controller(area, GTK_TYPE_EVENT_CONTROLLER_MOTION);
+    g_signal_emit_by_name(motion, "enter", 10., 10.);
+    g_assert_true(gtk_widget_is_focus(scroll));
+    g_autoptr(GtkEventController) wheel = plot_controller(area, GTK_TYPE_EVENT_CONTROLLER_SCROLL);
+    gboolean zoomed;
+    g_signal_emit_by_name(wheel, "scroll", 0., -1., &zoomed);
+    g_assert_false(zoomed);
+    g_autoptr(GtkEventController) drag = plot_controller(area, GTK_TYPE_GESTURE_DRAG);
+    g_assert_cmpuint(gtk_gesture_single_get_button(GTK_GESTURE_SINGLE(drag)), ==, GDK_BUTTON_PRIMARY);
+    g_signal_emit_by_name(drag, "drag-begin", 10., 10.);
+    g_signal_emit_by_name(drag, "drag-end", 0., 0.);
+    g_assert_true(gtk_widget_is_focus(area));
+    g_signal_emit_by_name(wheel, "scroll", 0., -1., &zoomed);
+    g_assert_true(zoomed);
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
+    g_signal_emit_by_name(wheel, "scroll", 0., -1., &zoomed);
+    g_assert_false(zoomed);
+    g_assert_true(presentation(w) == screen);
+    g_assert_false(gtk_widget_get_visible(hint));
+    g_assert_true(gtk_widget_is_focus(scroll));
+}
+
+static void plot(void)
+{
+    g_autofree char *scene = saved_output("tests/fixtures/scene-layout.ipynb");
+    g_autofree char *slider = saved_output("tests/fixtures/m7-saved.ipynb");
+    g_autofree char *list = g_strdup_printf(MD(ROLE("slide"), "Intro") ","
+        CODE(ROLE("fragment"), "", "%s,%s") "," MD(ROLE("fragment"), "Details"), scene, slider);
+    IocWindow *w = cells(list);
+    g_autofree char *before = ioc_notebook_serialize(w->book, NULL);
+    guint64 revision = ioc_notebook_revision(w->book);
+    if (gdk_display_prepare_gl(gtk_widget_get_display(GTK_WIDGET(w)), NULL)) {
+        GtkWidget *editor = NULL;
+        WAIT((editor = locate(GTK_WIDGET(w), GTK_TYPE_GL_AREA, NULL)) && gtk_widget_get_height(editor));
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.zoom-in", NULL));
+        plot_resolution(GTK_WIDGET(w), editor);
+        g_assert_cmpint(gtk_widget_get_height(editor), ==, 374);
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.zoom-reset", NULL));
+        plot_resolution(GTK_WIDGET(w), editor);
+        g_assert_cmpint(gtk_widget_get_height(editor), ==, 340);
+    }
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Step 1 of 3"));
+    GtkWidget *result = row(screen, "Saved slider: 4");
+    g_assert_false(gtk_widget_get_mapped(result));
+    GtkWidget *area = locate(result, GTK_TYPE_GL_AREA, NULL);
+    if (gdk_display_prepare_gl(gtk_widget_get_display(screen), NULL)) {
+        g_assert_nonnull(area);  /* Even an unrevealed mesh must already reserve its space. */
+        g_assert_false(gtk_widget_grab_focus(area));
+        g_assert_false(has(result, "3D preview"));
+    }
+    g_assert_true(press(screen, GDK_KEY_Page_Down, 0));
+    WAIT(has(screen, "Step 2 of 3"));
+    g_assert_true(gtk_widget_get_mapped(result));
+    g_assert_null(locate(result, GTK_TYPE_SCALE, NULL));
+    if (area) {
+        WAIT(gtk_widget_get_height(area) > 0);
+        g_assert_true(gtk_widget_get_mapped(area));
+        g_assert_null(gtk_gl_area_get_error(GTK_GL_AREA(area)));
+        g_object_add_weak_pointer(G_OBJECT(area), (gpointer *)&area);
+        plot_resolution(screen, area);
+        int height = gtk_widget_get_height(area);
+        g_assert_true(press(screen, GDK_KEY_plus, GDK_CONTROL_MASK));
+        plot_resolution(screen, area);
+        g_assert_cmpint(gtk_widget_get_height(area), >, height);
+        for (int i = 0; i < 24; i++)
+            g_assert_true(press(screen, GDK_KEY_plus, GDK_CONTROL_MASK));
+        plot_resolution(screen, area);
+        g_assert_cmpint(gtk_widget_get_height(area), ==, 1360);
+        g_assert_true(press(screen, GDK_KEY_0, GDK_CONTROL_MASK));
+        plot_resolution(screen, area);
+        g_assert_cmpint(gtk_widget_get_height(area), ==, height);
+        plot_controls(w, area);
+        g_assert_true(gtk_widget_grab_focus(area));
+        g_assert_true(press(screen, GDK_KEY_b, 0));
+        g_assert_false(gtk_widget_get_mapped(area));
+        g_assert_true(press(screen, GDK_KEY_b, 0));
+        g_assert_true(gtk_widget_get_mapped(area));
+        g_assert_true(gtk_widget_is_focus(locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL)));
+
+        /* The slide panel has no editor toolbar or grip to remove on GL loss. */
+        g_autoptr(GError) error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "lost GL");
+        gtk_gl_area_set_error(GTK_GL_AREA(area), error);
+        gboolean rendered;
+        g_signal_emit_by_name(area, "render", gtk_gl_area_get_context(GTK_GL_AREA(area)), &rendered);
+        WAIT(!area);
+    }
+    GtkWidget *fallback = locate(result, GTK_TYPE_LABEL, "Standing wave: sin(2x) cos(y)");
+    g_assert_nonnull(fallback);
+    g_assert_true(gtk_widget_get_mapped(fallback));
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
+    WAIT(!presentation(w) && !area);
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_cmpuint(ioc_notebook_revision(w->book), ==, revision);
+    g_assert_false(ioc_window_needs_save(w));
+    g_autofree char *after = ioc_notebook_serialize(w->book, NULL);
+    g_assert_cmpstr(after, ==, before);
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void staging(void)
 {
     IocWindow *w = cells(MD("", "# First") "," MD("", "# Middle") ","
         MD("", "# Last\\n\\nTwo formulas $x$ and $y$.") ","
-        "{\"cell_type\":\"code\",\"metadata\":{},\"source\":\"\",\"execution_count\":1,\"outputs\":["
-        "{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"image/png\":\"invalid\",\"text/plain\":\"Final fallback\"}}]}");
+        /* A candidate surface rejected by the mesh worker selects a deferred
+         * image. Both that and the text fallback must settle before mounting. */
+        CODE("", "", "{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{"
+            "\"application/vnd.plotly.v1+json\":{\"data\":[{\"type\":\"surface\",\"z\":[[]]}]},"
+            "\"image/png\":\"invalid\",\"text/plain\":\"Final fallback\"}}"));
     GtkWidget *screen = launch(w, "win.present");
     WAIT(has(screen, "Slide 1 of 3"));
     /* Jump past the next slide. No decoder can deliver on the main context
@@ -443,6 +638,71 @@ static void long_slide(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static int texture_width(GtkWidget *picture)
+{
+    GdkPaintable *image = gtk_picture_get_paintable(GTK_PICTURE(picture));
+    return GDK_IS_TEXTURE(image) ? gdk_texture_get_width(GDK_TEXTURE(image)) : 0;
+}
+
+static void svg_zoom(void)
+{
+    IocWindow *w = cells(CODE(ROLE("slide"), "", "{\"output_type\":\"display_data\","
+        "\"metadata\":{\"image/svg+xml\":{\"height\":80}},\"data\":{\"text/plain\":\"curve\","
+        "\"image/svg+xml\":\"<svg xmlns='http://www.w3.org/2000/svg' width='240' height='120'>"
+        "<path d='M0 0L240 120' stroke='red'/></svg>\"}}"));
+    GtkWidget *editor = NULL;
+    WAIT((editor = locate(GTK_WIDGET(w), GTK_TYPE_PICTURE, NULL)) && gtk_widget_get_width(editor));
+    g_assert_cmpint(gtk_widget_get_width(editor), ==, 160);
+    for (int i = 0; i < 10; i++)
+        g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.zoom-in", NULL));
+    WAIT(texture_width(editor) >= 320 * gtk_widget_get_scale_factor(editor));
+    g_test_message("Zoomed editor SVG: %d px", texture_width(editor));
+    g_assert_cmpint(gtk_widget_get_width(editor), ==, 160);
+    ioc_slide_settings()->zoom = 200;
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 1"));
+    GtkWidget *picture = locate(column(screen), GTK_TYPE_PICTURE, NULL);
+    g_assert_nonnull(picture);
+    int density = gtk_widget_get_scale_factor(picture);
+    g_assert_cmpint(texture_width(picture), >=, 320 * density);
+    GdkPaintable *initial = gtk_picture_get_paintable(GTK_PICTURE(picture));
+    for (int i = 0; i < 15; i++)
+        g_assert_true(press(screen, GDK_KEY_plus, GDK_CONTROL_MASK));
+    g_assert_true(gtk_picture_get_paintable(GTK_PICTURE(picture)) == initial);
+    WAIT(texture_width(picture) >= 560 * density);
+    g_test_message("350%% slide SVG: %d px at %d×", texture_width(picture), density);
+    next_frame(screen);
+    GtkWidget *slot = gtk_widget_get_parent(picture);
+    g_assert_cmpint(adw_clamp_get_maximum_size(ADW_CLAMP(slot)), ==, 160);
+    int width = MIN(160, gtk_widget_get_width(slot));
+    g_assert_cmpint(gtk_widget_get_width(picture), ==, width);
+    g_assert_cmpint(ABS(gtk_widget_get_height(picture) * 2 - width), <=, 1);
+    g_assert_cmpstr(gtk_picture_get_alternative_text(GTK_PICTURE(picture)), ==, "curve");
+    g_assert_true(press(screen, GDK_KEY_0, GDK_CONTROL_MASK));
+    gtk_window_close(GTK_WINDOW(screen));
+    WAIT(!presentation(w));
+    g_assert_true(gtk_widget_activate_action(GTK_WIDGET(w), "win.zoom-reset", NULL));
+    WAIT(texture_width(editor) == 240 * gtk_widget_get_scale_factor(editor));
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
+static void svg_limit(void)
+{
+    IocWindow *w = cells(CODE(ROLE("slide"), "", "{\"output_type\":\"display_data\",\"data\":{"
+        "\"image/svg+xml\":\"<svg xmlns='http://www.w3.org/2000/svg' width='2500' height='50'>"
+        "<path d='M0 0L2500 50' stroke='red'/></svg>\"}}"));
+    ioc_slide_settings()->zoom = 400;
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 1"));
+    GtkWidget *picture = locate(column(screen), GTK_TYPE_PICTURE, NULL);
+    g_assert_nonnull(picture);
+    /* 4× exceeds the side limit. Keep the best valid scale, not 1×. */
+    g_assert_cmpint(texture_width(picture), ==, 7500);
+    g_assert_true(press(screen, GDK_KEY_0, GDK_CONTROL_MASK));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void demo(void)
 {
     IocWindow *w = open_book(ioc_notebook_open("docs/slides.ipynb", NULL));
@@ -455,6 +715,8 @@ static void demo(void)
     GtkWidget *picture = locate(column(screen), GTK_TYPE_PICTURE, NULL);
     g_assert_nonnull(picture);
     g_assert_nonnull(gtk_picture_get_paintable(GTK_PICTURE(picture)));
+    /* The first slide's Markdown attachment is decoded while detached. */
+    g_assert_cmpint(texture_width(picture), >=, 900 * gtk_widget_get_scale_factor(picture));
     g_assert_true(gtk_toggle_button_get_active(code_toggle(screen)));
     g_assert_null(locate(screen, GTK_TYPE_DROP_DOWN, NULL));
     g_assert_true(press(screen, GDK_KEY_Right, 0));
@@ -698,8 +960,11 @@ int main(int argc, char **argv)
     g_test_add_func("/slides/zoom", zoom);
     g_test_add_func("/slides/rejected", rejected);
     g_test_add_func("/slides/frozen", frozen);
+    g_test_add_func("/slides/plot", plot);
     g_test_add_func("/slides/long", long_slide);
     g_test_add_func("/slides/staging", staging);
+    g_test_add_func("/slides/svg-zoom", svg_zoom);
+    g_test_add_func("/slides/svg-limit", svg_limit);
     g_test_add_func("/slides/demo", demo);
     g_test_add_func("/slides/reveals", reveals);
     g_test_add_func("/slides/visibility", visibility);
