@@ -25,7 +25,7 @@ static const struct { const char *action, *key, *title, *hint; } keys[] = {
     { "win.go-cell", "<Control>g", "Go to Cell by Number", "Alt+A adds a cell, Alt+R removes it, Alt+T adds a range." },
     { "win.go-back", "<Alt>Left", "Back to Previous Location", NULL },
     { "win.reading", "<Control><Shift>r", "Toggle Reading Mode", NULL },
-    { "win.present", "F5", "Present from Start", "Use slide markers or, if none, Markdown headings. Escape ends the presentation." },
+    { "win.present", "F5", "Present from Start", "Use slide markers or, if none, Markdown headings. Press Ctrl+? during a presentation for help." },
     { "win.present-here", "<Shift>F5", "Present from Current Cell", NULL },
     { "win.zoom-in", "<Control>plus", "Zoom In", "Or Ctrl+=. Ctrl+scroll in either side margin zooms the notebook." },
     { "win.zoom-out", "<Control>minus", "Zoom Out", NULL },
@@ -91,6 +91,7 @@ static void shortcuts(GSimpleAction *action, GVariant *parameter, gpointer data)
         adw_shortcuts_section_add(section, item);
     }
     adw_shortcuts_dialog_add(ADW_SHORTCUTS_DIALOG(dialog), ioc_assist_shortcuts());
+    adw_shortcuts_dialog_add(ADW_SHORTCUTS_DIALOG(dialog), ioc_slides_shortcuts());
     adw_dialog_present(dialog, GTK_WIDGET(data));
 }
 

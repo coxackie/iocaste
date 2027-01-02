@@ -22,7 +22,7 @@ typedef struct {
     GtkWindow *window;
     GtkStack *stack;
     GtkWidget *blank, *previous, *forward, *above, *below;
-    GtkWidget *page, *smaller, *reset, *larger;
+    GtkWidget *page, *toolbar, *smaller, *reset, *larger;
     guint automatic, zoom;  /* Zero zoom follows the presentation surface. */
     GtkScrolledWindow *scroll;
     AdwClamp *clamp;
@@ -60,11 +60,8 @@ static void slides_free(gpointer data)
 
 /* Don't mount the interactive data browser on a slide. Show a complete
  * small grid or use the producer's alternative, never a sampled dataset. */
-static GtkWidget *grid(const IocBlock *block)
+static GtkWidget *grid(const IocTable *table)
 {
-    g_autoptr(IocTable) table = ioc_table_slide(block->record);
-    if (!table)
-        return NULL;
     GtkWidget *view = gtk_grid_new();
     gtk_widget_set_halign(view, GTK_ALIGN_CENTER);
     g_object_set(view, "accessible-role", GTK_ACCESSIBLE_ROLE_TABLE, NULL);
@@ -87,6 +84,17 @@ static GtkWidget *grid(const IocBlock *block)
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
     return scroll;
+}
+
+/* Keep only the parsed alternative until the image or formula resolves.
+ * A later texture eviction must not replace an already selected picture. */
+static void grid_fallback(AdwClamp *slot, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    g_autoptr(IocTable) table = g_object_steal_data(G_OBJECT(slot), "slide-table");
+    if (table && ioc_result_is_text(adw_clamp_get_child(slot)))
+        adw_clamp_set_child(slot, grid(table));
 }
 
 static void append_source(GtkBox *column, IocCell *cell)
@@ -128,8 +136,16 @@ static void append_outputs(Slides *s, GtkBox *column, IocCell *cell)
         yyjson_val *plot = yyjson_obj_get(block->data, IOC_MESH_MIME);
         IocImageMode mode = yyjson_is_obj(plot) ? IOC_IMAGE_ALTERNATIVE : IOC_IMAGE_RESULT;
         GtkWidget *view = block->data ? ioc_image_result(block, NULL, notice, mode) : NULL;
-        if (!view && block->data)
-            view = grid(block);
+        g_autoptr(IocTable) table = ioc_table_slide(block->record);
+        if (table && !view) {
+            view = grid(table);
+        } else if (table) {
+            g_object_set_data_full(G_OBJECT(view), "slide-table", g_steal_pointer(&table), (GDestroyNotify)ioc_table_free);
+            if (adw_clamp_get_child(ADW_CLAMP(view)))
+                grid_fallback(ADW_CLAMP(view), NULL, NULL);
+            else
+                g_signal_connect(view, "notify::child", G_CALLBACK(grid_fallback), NULL);
+        }
         if (!view)
             view = ioc_result_text(notice ? notice : block->text, block->spans, NULL, NULL);
         if (yyjson_is_obj(plot)) {
@@ -264,10 +280,18 @@ static void display(Slides *s, gboolean mounting)
     g_autoptr(GString) label = g_string_new(NULL);
     g_string_printf(label, "Slide %u of %u", step->slide + 1, s->deck->n_slides);
     guint count = slide->end_step - slide->begin_step;
-    if (count > 1)
-        g_string_append_printf(label, " · Step %u of %u", s->current - slide->begin_step + 1, count);
+    if (count > 1) {
+        /* Reserve the last step's digits so a reveal cannot wrap the toolbar. */
+        char total[16];
+        int digits = g_snprintf(total, sizeof total, "%u", count);
+        g_string_append(label, " · Step ");
+        gtk_label_set_width_chars(s->counter, g_utf8_strlen(label->str, -1) + 2 * digits + strlen(" of "));
+        g_string_append_printf(label, "%u of %s", s->current - slide->begin_step + 1, total);
+    } else {
+        gtk_label_set_width_chars(s->counter, -1);
+    }
     gtk_label_set_text(s->counter, label->str);
-    if (gtk_stack_get_visible_child(s->stack) != s->blank) {
+    if (gtk_stack_get_visible_child(s->stack) != s->blank && !adw_window_get_visible_dialog(ADW_WINDOW(s->window))) {
         gtk_accessible_announce(GTK_ACCESSIBLE(s->counter), label->str, GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
         gtk_window_set_focus(s->window, GTK_WIDGET(s->scroll));
     }
@@ -443,6 +467,28 @@ static void zoom_clicked(GtkButton *button, Slides *s)
     zoom(s, GTK_WIDGET(button) == s->smaller ? -10 : GTK_WIDGET(button) == s->larger ? 10 : 0);
 }
 
+AdwShortcutsSection *ioc_slides_shortcuts(void)
+{
+    static const struct { const char *title, *keys; } items[] = {
+        { "Next Step", "Right Page_Down space" },
+        { "Previous Step", "Left Page_Up <Shift>space" },
+        { "Previous or Next Main Slide", "<Control>Left <Control>Right" },
+        { "Move Between Subslides", "<Control>Up <Control>Down" },
+        { "Scroll Within a Slide", "Up Down" },
+        { "First or Last Step", "Home End" },
+        { "Blank to Black or White", "b w" },
+        { "Zoom In or Out", "<Control>plus <Control>minus" },
+        { "Automatic Slide Zoom", "<Control>0" },
+        { "Focus Slide Content", "Tab" },
+        { "Switch Between Slide and Toolbar", "F6" },
+        { "Return to Navigation or End Presentation", "Escape" },
+    };
+    AdwShortcutsSection *section = adw_shortcuts_section_new("During a Presentation");
+    for (guint i = 0; i < G_N_ELEMENTS(items); i++)
+        adw_shortcuts_section_add(section, adw_shortcuts_item_new(items[i].title, items[i].keys));
+    return section;
+}
+
 static gboolean key_pressed(GtkEventControllerKey *keys, guint key, guint code, GdkModifierType state, Slides *s)
 {
     (void)keys;
@@ -451,7 +497,18 @@ static gboolean key_pressed(GtkEventControllerKey *keys, guint key, guint code, 
     GtkWidget *focus = gtk_window_get_focus(s->window);
     if (adw_window_get_visible_dialog(ADW_WINDOW(s->window)) || (focus && gtk_widget_get_ancestor(focus, GTK_TYPE_POPOVER)))
         return FALSE;
-    if (!state && key == GDK_KEY_Escape && focus && gtk_widget_is_ancestor(focus, s->page)) {
+    gboolean blank = gtk_stack_get_visible_child(s->stack) == s->blank;
+    if (!blank && key == GDK_KEY_question && (state & ~GDK_SHIFT_MASK) == GDK_CONTROL_MASK) {
+        AdwDialog *dialog = adw_shortcuts_dialog_new();
+        adw_shortcuts_dialog_add(ADW_SHORTCUTS_DIALOG(dialog), ioc_slides_shortcuts());
+        adw_dialog_present(dialog, GTK_WIDGET(s->window));
+        return TRUE;
+    }
+    gboolean toolbar = focus && gtk_widget_is_ancestor(focus, s->toolbar);
+    if (!blank && !state && key == GDK_KEY_F6 && !toolbar)
+        return gtk_widget_child_focus(s->toolbar, GTK_DIR_TAB_FORWARD);
+    if (!state && ((key == GDK_KEY_Escape && focus && gtk_widget_is_ancestor(focus, s->page)) ||
+                   (toolbar && (key == GDK_KEY_Escape || key == GDK_KEY_F6)))) {
         gtk_window_set_focus(s->window, GTK_WIDGET(s->scroll));
         return TRUE;
     }
@@ -478,7 +535,7 @@ static gboolean key_pressed(GtkEventControllerKey *keys, guint key, guint code, 
     }
     if (state && !(key == GDK_KEY_space && state == GDK_SHIFT_MASK))
         return FALSE;
-    if (gtk_stack_get_visible_child(s->stack) == s->blank) {
+    if (blank) {
         unblank(s);
     } else if (key == GDK_KEY_b || key == GDK_KEY_w) {
         gtk_widget_set_css_classes(s->blank, (const char *[]){ key == GDK_KEY_b ? "slide-black" : "slide-white", NULL });
@@ -543,8 +600,12 @@ static void plot_focus(GtkWindow *window, GParamSpec *spec, GtkWidget *label)
 
 static GtkWidget *controls(Slides *s)
 {
-    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *bar = adw_wrap_box_new();
+    g_object_set(bar, "accessible-role", GTK_ACCESSIBLE_ROLE_TOOLBAR, NULL);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(bar), GTK_ACCESSIBLE_PROPERTY_LABEL, "Presentation",
+                                   GTK_ACCESSIBLE_PROPERTY_KEY_SHORTCUTS, "F6", -1);
     gtk_widget_add_css_class(bar, "toolbar");
+    adw_wrap_box_set_child_spacing(ADW_WRAP_BOX(bar), 6);
     if (!s->deck->markers) {
         const char *levels[] = { "H1", "H1–2", "H1–3", "H1–4", "H1–5", "H1–6", NULL };
         GtkWidget *depth = gtk_drop_down_new_from_strings(levels);
@@ -552,7 +613,7 @@ static GtkWidget *controls(Slides *s)
         gtk_widget_set_tooltip_text(depth, "Start a slide at these heading levels");
         gtk_accessible_update_property(GTK_ACCESSIBLE(depth), GTK_ACCESSIBLE_PROPERTY_LABEL, "Slide heading levels", -1);
         g_signal_connect(depth, "notify::selected", G_CALLBACK(regroup), s);
-        gtk_box_append(GTK_BOX(bar), depth);
+        adw_wrap_box_append(ADW_WRAP_BOX(bar), depth);
     }
     GtkWidget *code = gtk_toggle_button_new_with_label("Show Code");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(code), s->deck->code);
@@ -561,7 +622,7 @@ static GtkWidget *controls(Slides *s)
     gtk_widget_set_tooltip_text(code, tip);
     gtk_accessible_update_property(GTK_ACCESSIBLE(code), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, tip, -1);
     g_signal_connect(code, "toggled", G_CALLBACK(toggle_code), s);
-    gtk_box_append(GTK_BOX(bar), code);
+    adw_wrap_box_append(ADW_WRAP_BOX(bar), code);
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     s->smaller = button("zoom-out-symbolic", "Zoom Out (Ctrl+−)");
     s->larger = button("zoom-in-symbolic", "Zoom In (Ctrl++)");
@@ -576,26 +637,31 @@ static GtkWidget *controls(Slides *s)
     gtk_box_append(GTK_BOX(row), s->larger);
     for (GtkWidget *c = gtk_widget_get_first_child(row); c; c = gtk_widget_get_next_sibling(c))
         g_signal_connect(c, "clicked", G_CALLBACK(zoom_clicked), s);
-    gtk_box_append(GTK_BOX(bar), row);
+    adw_wrap_box_append(ADW_WRAP_BOX(bar), row);
+    GtkBox *nav = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+    adw_wrap_box_append(ADW_WRAP_BOX(bar), GTK_WIDGET(nav));
+    /* A focus hint must not wrap the toolbar and move the focused plot. */
+    GtkWidget *space = gtk_overlay_new();
+    gtk_widget_set_hexpand(space, TRUE);
+    gtk_box_append(nav, space);
     GtkWidget *help = gtk_label_new("3D plot · Esc to return · Drag or use arrows to rotate · Home to reset");
     gtk_label_set_ellipsize(GTK_LABEL(help), PANGO_ELLIPSIZE_END);
     gtk_widget_add_css_class(help, "dim-label");
     gtk_widget_set_visible(help, FALSE);
-    gtk_box_append(GTK_BOX(bar), help);
+    gtk_overlay_add_overlay(GTK_OVERLAY(space), help);
+    gtk_overlay_set_clip_overlay(GTK_OVERLAY(space), help, TRUE);
     g_signal_connect_object(s->window, "notify::focus-widget", G_CALLBACK(plot_focus), help, 0);
     s->previous = button("go-previous-symbolic", "Previous Step (Page Up)");
     s->forward = button("go-next-symbolic", "Next Step (Page Down)");
     g_signal_connect(s->previous, "clicked", G_CALLBACK(step), s);
     g_signal_connect(s->forward, "clicked", G_CALLBACK(step), s);
-    gtk_widget_set_hexpand(s->previous, TRUE);
-    gtk_widget_set_halign(s->previous, GTK_ALIGN_END);
-    gtk_box_append(GTK_BOX(bar), s->previous);
+    gtk_box_append(nav, s->previous);
     s->counter = GTK_LABEL(gtk_label_new(NULL));
-    gtk_box_append(GTK_BOX(bar), GTK_WIDGET(s->counter));
-    gtk_box_append(GTK_BOX(bar), s->forward);
+    gtk_box_append(nav, GTK_WIDGET(s->counter));
+    gtk_box_append(nav, s->forward);
     GtkWidget *close = button("view-restore-symbolic", "End Presentation (Escape)");
     g_signal_connect_swapped(close, "clicked", G_CALLBACK(gtk_window_close), s->window);
-    gtk_box_append(GTK_BOX(bar), close);
+    gtk_box_append(nav, close);
     return bar;
 }
 
@@ -668,6 +734,8 @@ void ioc_slides_present(IocWindow *self, guint start_cell, gboolean headings)
     gtk_scrolled_window_set_policy(s->scroll, GTK_POLICY_AUTOMATIC, GTK_POLICY_EXTERNAL);
     gtk_widget_set_vexpand(GTK_WIDGET(s->scroll), TRUE);
     gtk_widget_set_focusable(GTK_WIDGET(s->scroll), TRUE);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(s->scroll), GTK_ACCESSIBLE_PROPERTY_LABEL, "Slide navigation",
+        GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Left and Right change steps. Up and Down scroll. F6 focuses the toolbar.", -1);
     s->clamp = ADW_CLAMP(adw_clamp_new());
     adw_clamp_set_unit(s->clamp, ADW_LENGTH_UNIT_PX);
     adw_clamp_set_maximum_size(s->clamp, 1000);
@@ -684,7 +752,8 @@ void ioc_slides_present(IocWindow *self, guint start_cell, gboolean headings)
     g_signal_connect_object(gtk_scrolled_window_get_vadjustment(s->scroll), "value-changed",
                             G_CALLBACK(overflow), s->window, 0);
     gtk_box_append(GTK_BOX(body), GTK_WIDGET(overlay));
-    gtk_box_append(GTK_BOX(body), controls(s));
+    s->toolbar = controls(s);
+    gtk_box_append(GTK_BOX(body), s->toolbar);
     if (s->zoom)
         apply_zoom(s);
     GtkEventController *keys = gtk_event_controller_key_new();

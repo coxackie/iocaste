@@ -6,7 +6,9 @@
 #define RAW(meta, text) "{\"cell_type\":\"raw\",\"metadata\":{" meta "},\"source\":\"" text "\"}"
 #define CODE(meta, text, out) "{\"cell_type\":\"code\",\"metadata\":{" meta "},\"source\":\"" text "\"," \
                               "\"execution_count\":null,\"outputs\":[" out "]}"
-#define OUT "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"result\"}"
+#define STREAM(text) "{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":" text "}"
+#define OUT STREAM("\"result\"")
+#define BLANK STREAM("\"\\n\"")
 #define ROLE(type) "\"slideshow\":{\"slide_type\":\"" type "\"}"
 #define MARK(type) MD(ROLE(type), "text")
 #define MIME(type) "\"raw_mimetype\":\"" type "\""
@@ -257,6 +259,63 @@ static void visibility(void)
     g_assert_false(ioc_notebook_is_dirty(book));
 }
 
+static void raw_formats(void)
+{
+    g_autoptr(IocNotebook) book = snapshot(RAW(ROLE("slide") ",\"format\":\"text/latex\"", "target") ","
+        RAW(ROLE("fragment") ",\"format\":\"text/html\"," MIME("text/plain"), "target") ","
+        RAW("\"format\":\"text/plain\"," MIME("text/html"), "target") ","
+        RAW("\"format\":false", "invalid") "," RAW("\"format\":\"\"", "literal") ","
+        RAW("\"format\":\"text/plain\"," MIME(""), "literal") "," MD("\"format\":\"text/html\"", "public"));
+    g_autoptr(IocDeck) marked = project(book, NULL, 2, FALSE, IOC_DECK_DEFAULT);
+    states(marked, "|4 5 6");
+    g_assert_cmpuint(marked->steps[1].cell, ==, 1);
+    g_autoptr(IocDeck) headings = project(book, NULL, 2, TRUE, IOC_DECK_DEFAULT);
+    states(headings, "4 5 6");
+}
+
+static void blank_streams(void)
+{
+    g_autoptr(IocNotebook) book = snapshot(CODE("", "print()", BLANK) "," MD("", "# Title") ","
+        CODE(HIDE_SOURCE, "private", STREAM("[\"\",\" \\t\",\"\\u2003\\n\"]") "," BLANK));
+    const guint levels[] = { 0, 1, 0 };
+    g_autoptr(IocDeck) results = project(book, levels, 2, FALSE, IOC_DECK_DEFAULT);
+    states(results, "1");
+    g_assert_cmpuint(results->steps[0].cell, ==, 1);
+    g_autoptr(IocDeck) both = project(book, levels, 2, FALSE, IOC_DECK_CODE_AND_RESULTS);
+    states(both, "0|1");
+
+    g_autoptr(IocNotebook) marked = snapshot(CODE(ROLE("slide"), "print()", BLANK) ","
+        CODE(ROLE("fragment"), "print()", STREAM("[]")) "," MARK("fragment"));
+    g_autoptr(IocDeck) steps = project(marked, NULL, 2, FALSE, IOC_DECK_RESULTS_ONLY);
+    states(steps, "||2");
+}
+
+static void other_outputs(void)
+{
+    g_autoptr(IocNotebook) book = snapshot(CODE("", "", BLANK "," OUT) ","
+        CODE("", "", STREAM("[\" \",\"tail\"]")) "," CODE("", "", STREAM("\" \\u0000\"")) ","
+        CODE("", "", BLANK ",{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{\"text/plain\":\" \"}}") ","
+        CODE("", "", BLANK ",{\"output_type\":\"error\",\"ename\":\"E\",\"evalue\":\"\",\"traceback\":[]}") ","
+        CODE("", "", STREAM("[\" \",null]")) "," CODE("", "", STREAM("null")) ","
+        CODE("", "", "{\"output_type\":\"stream\",\"text\":\" \"}") ","
+        CODE("", "", "{\"output_type\":\"stream\",\"name\":false,\"text\":\" \"}") ","
+        CODE("", "", STREAM("\" \",\"text\":\"visible\"")) "," CODE("", "", BLANK ",{}") ","
+        CODE("", "", BLANK ",{\"output_type\":\"stream\",\"name\":\"stderr\",\"text\":\"warning\"}"));
+    g_autoptr(IocDeck) d = project(book, NULL, 2, FALSE, IOC_DECK_DEFAULT);
+    states(d, "R0 R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11");
+}
+
+static void stream_budget(void)
+{
+    /* An oversized part must not hide a later result or consume the next cell's scan. */
+    g_autofree char *spaces = g_strnfill(1u << 20, ' ');
+    g_autofree char *cells = g_strdup_printf(CODE("", "", STREAM("[\"%s\",\"tail\"]")) ","
+                                            CODE("", "", BLANK), spaces);
+    g_autoptr(IocNotebook) book = snapshot(cells);
+    g_autoptr(IocDeck) d = project(book, NULL, 2, FALSE, IOC_DECK_DEFAULT);
+    states(d, "R0");
+}
+
 static void malformed(void)
 {
     const char *bad[] = {
@@ -290,6 +349,8 @@ static void empty(void)
 {
     const char *cases[] = {
         "", MARK("notes") "," MARK("skip"), CODE("", "source only", ""),
+        CODE("", "print()", BLANK), CODE("", "", STREAM("\"\"") "," STREAM("[\" \",\"\\n\"]")),
+        CODE(ROLE("slide") "," HIDE_SOURCE, "private", BLANK), RAW("\"format\":\"text/html\"", "target"),
         MD("", "\\t \\n") "," RAW(MIME("text/html"), "target"),
         MD(ROLE("slide"), "") "," MD(ROLE("subslide"), " ") "," MD(ROLE("fragment"), ""),
         MD(HIDE_SOURCE, "secret") "," CODE(ROLE("slide") "," HIDE_BOTH, "secret", OUT)
@@ -353,6 +414,10 @@ int main(int argc, char **argv)
     g_test_add_func("/deck/headings", headings);
     g_test_add_func("/deck/override", override);
     g_test_add_func("/deck/visibility", visibility);
+    g_test_add_func("/deck/raw-formats", raw_formats);
+    g_test_add_func("/deck/blank-streams", blank_streams);
+    g_test_add_func("/deck/other-outputs", other_outputs);
+    g_test_add_func("/deck/stream-budget", stream_budget);
     g_test_add_func("/deck/malformed", malformed);
     g_test_add_func("/deck/empty", empty);
     g_test_add_func("/deck/audit", audit);

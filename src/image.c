@@ -304,11 +304,6 @@ static GQueue saved = G_QUEUE_INIT;
 static gsize saved_bytes;
 static guint trim_source, evicted, restoring_pixels;
 
-static GtkPicture *picture_of(Saved *item)
-{
-    return GTK_PICTURE(adw_clamp_get_child(ADW_CLAMP(item->slot)));
-}
-
 /* GtkViewport maps even very distant children. Keep a wider margin on
  * eviction than on prefetch so a boundary never causes decode churn. */
 static double pages_away(GtkWidget *slot)
@@ -333,13 +328,38 @@ static gboolean current(GtkWidget *slot)
 
 static void evict(Saved *item)
 {
-    GtkPicture *picture = picture_of(item);
-    GdkPaintable *p = gtk_picture_get_paintable(picture);
-    g_autoptr(GdkPaintable) empty = gdk_paintable_new_empty(gdk_paintable_get_intrinsic_width(p),
-                                                           gdk_paintable_get_intrinsic_height(p));
     item->state = EVICTED;
     evicted++;
-    gtk_picture_set_paintable(picture, empty);
+    AdwClamp *slot = ADW_CLAMP(item->slot);
+    GtkWidget *child = adw_clamp_get_child(slot);
+    if (GTK_IS_OVERLAY(child))
+        return;  /* A restore lost the race for pixels. Keep its caption. */
+    g_autoptr(GtkPicture) picture = g_object_ref(GTK_PICTURE(child));
+    GdkPaintable *p = gtk_picture_get_paintable(picture);
+    if (GDK_IS_TEXTURE(p)) {
+        g_autoptr(GdkPaintable) empty = gdk_paintable_new_empty(gdk_paintable_get_intrinsic_width(p),
+                                                               gdk_paintable_get_intrinsic_height(p));
+        gtk_picture_set_paintable(picture, empty);
+    }
+
+    /* Nearby images can pin the budget indefinitely. Only the empty picture
+     * measures the slot; keep even multiline alternatives inside its bounds. */
+    const char *alt = gtk_picture_get_alternative_text(picture);
+    g_autofree char *text = alt ? g_utf8_substring(alt, 0, g_utf8_strlen(alt, 256)) : NULL;
+    const char *caption = text ? g_strdelimit(text, "\r\n\t", ' ') : "";
+    while (*caption && !g_unichar_isgraph(g_utf8_get_char(caption)))
+        caption = g_utf8_next_char(caption);
+    if (!*caption || g_str_equal(caption, "Notebook image"))
+        caption = "[Image unavailable]";
+    GtkWidget *label = gtk_label_new(caption);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_can_target(label, FALSE);
+    GtkWidget *overlay = gtk_overlay_new();
+    adw_clamp_set_child(slot, overlay);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), child);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), label);
+    gtk_overlay_set_clip_overlay(GTK_OVERLAY(overlay), label, TRUE);
 }
 
 /* Prefer the far end, not the next row in a scroll. Bound the trim by
@@ -399,11 +419,17 @@ static void view_changed(GtkAdjustment *adj, GtkWidget *view)
 
 static void after_layout(GdkFrameClock *clock, GtkWidget *view)
 {
-    (void)clock;
-    /* Reordering rows can move an empty picture into view without changing
-     * either adjustment. Observe allocations, not every paint or a timer. */
-    if (evicted && gtk_widget_get_mapped(view))
-        restore_nearby();
+    /* Reordering rows can bring a picture into view without scrolling.
+     * Adding captions can request another layout before the same paint
+     * releases the evicted textures. Don't evict again on each pass. */
+    if (!evicted || !gtk_widget_get_mapped(view))
+        return;
+    gint64 *last = g_object_get_data(G_OBJECT(view), "ioc-png-watch");
+    gint64 frame = gdk_frame_clock_get_frame_counter(clock);
+    if (*last == frame)
+        return;
+    *last = frame;
+    restore_nearby();
 }
 
 static void watch_view(GtkWidget *slot, Saved *item)
@@ -421,7 +447,9 @@ static void watch_view(GtkWidget *slot, Saved *item)
         g_signal_connect_object(adj, "value-changed", G_CALLBACK(view_changed), view, 0);
         g_signal_connect_object(adj, "changed", G_CALLBACK(view_changed), view, 0);
         g_signal_connect_object(gtk_widget_get_frame_clock(view), "layout", G_CALLBACK(after_layout), view, G_CONNECT_AFTER);
-        g_object_set_data(G_OBJECT(view), "ioc-png-watch", GINT_TO_POINTER(1));
+        gint64 *last = g_new(gint64, 1);
+        *last = -1;
+        g_object_set_data_full(G_OBJECT(view), "ioc-png-watch", last, g_free);
     }
     delay_trim();
 }
@@ -477,10 +505,8 @@ static void remember_png(Job *job, GdkPaintable *image)
     item->png = g_steal_pointer(&job->png);
     item->cost = job->cost;
     item->pixels = job->frame_bytes;
-    if (!GDK_IS_TEXTURE(image)) {
-        item->state = EVICTED;
-        evicted++;
-    }
+    if (!GDK_IS_TEXTURE(image))
+        evict(item);
     saved_bytes += item->cost;
     g_queue_push_tail(&saved, item);
     g_object_set_data_full(G_OBJECT(slot), "ioc-saved-png", item, saved_free);
@@ -497,23 +523,17 @@ static void restored(GtkWidget *slot, GdkPaintable *image)
         forget_png(item);
         return;
     }
-    GtkPicture *picture = picture_of(item);
     if (GDK_IS_TEXTURE(image)) {
+        GtkOverlay *overlay = GTK_OVERLAY(adw_clamp_get_child(ADW_CLAMP(slot)));
+        g_autoptr(GtkWidget) picture = g_object_ref(gtk_overlay_get_child(overlay));
         item->state = RESIDENT;
-        gtk_picture_set_paintable(picture, image);
+        gtk_picture_set_paintable(GTK_PICTURE(picture), image);
+        gtk_overlay_set_child(overlay, NULL);
+        adw_clamp_set_child(ADW_CLAMP(slot), picture);
         delay_trim();
     } else if (image) {
-        /* Another decoder used the available pixels while we were running. */
-        item->state = EVICTED;
-        evicted++;
+        evict(item);
     } else {
-        /* Keep the empty picture measuring the result even on failure. */
-        GtkWidget *overlay = gtk_overlay_new();
-        g_object_ref(picture);
-        adw_clamp_set_child(ADW_CLAMP(slot), overlay);
-        gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(picture));
-        g_object_unref(picture);
-        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), gtk_label_new("[Image unavailable]"));
         forget_png(item);
     }
 }

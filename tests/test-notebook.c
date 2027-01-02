@@ -690,6 +690,7 @@ static void split_merge(void)
 #define ROLE(type) "\"slideshow\":{\"slide_type\":\"" type "\"}"
 #define HIDDEN "\"jupyter\":{\"source_hidden\":true,\"outputs_hidden\":true}"
 #define LATEX "\"raw_mimetype\":\"text/latex\""
+#define FORMAT(type) "\"format\":\"" type "\""
 
 static void slide_markers(void)
 {
@@ -739,6 +740,12 @@ static void raw_targets(void)
         { "\"raw_mimetype\":\"text/plain\\u0000\"", FALSE, FALSE },
         { "\"raw_mimetype\":null", FALSE, FALSE },
         { "\"raw_mime\\u0074ype\":\"\"," LATEX, FALSE, FALSE },
+        { FORMAT("text/html"), FALSE, TRUE }, { FORMAT("text/plain"), TRUE, TRUE },
+        { FORMAT(""), TRUE, TRUE }, { FORMAT("text/plain\\u0000"), FALSE, FALSE },
+        { "\"format\":null", FALSE, FALSE }, { "\"for\\u006dat\":\"\"," FORMAT(""), FALSE, FALSE },
+        { FORMAT("text/plain") ",\"raw_mimetype\":\"\"", TRUE, TRUE },
+        { FORMAT("text/plain") "," LATEX, FALSE, TRUE },
+        { FORMAT("text/html") ",\"raw_mimetype\":\"text/plain\"", FALSE, TRUE },
         { "\"jupyter\":{\"source_hidden\":false,\"source_hidden\":true}", TRUE, FALSE },
         { "\"jupyter\":{\"outputs_hidden\":1}", TRUE, FALSE },
     };
@@ -758,6 +765,12 @@ static void raw_targets(void)
         g_assert_cmpuint(ioc_cells_count(split), ==, 2);
         g_assert_true(ioc_notebook_exchange(book, 0, 1, &split, NULL));
         g_assert_cmpint(ioc_cell_raw_plain(ioc_notebook_cell(book, 1)), ==, cases[i].plain);
+        g_autoptr(IocCells) merge = ioc_cells_transform(book, 0, 2, "merge", 0, &error);
+        g_assert_no_error(error);
+        g_assert_true(ioc_notebook_exchange(book, 0, 2, &merge, NULL));
+        g_autofree char *after = ioc_notebook_copy_cells(book, 0, 1, NULL);
+        g_autofree char *metadata = g_strdup_printf("\"metadata\":{%s}", cases[i].meta);
+        g_assert_nonnull(strstr(after, metadata));
     }
 }
 
@@ -766,7 +779,8 @@ static void slide_split(void)
     const char *roles[] = { "notes", "skip", "slide", "subslide", "fragment", "-", "" };
     for (guint i = 0; i < G_N_ELEMENTS(roles); i++) {
         g_autofree char *before = g_strdup_printf(V4("{\"cell_type\":\"raw\",\"id\":\"keep\",\"source\":\"ab\","
-            "\"metadata\":{" LATEX "," HIDDEN ",\"slideshow\":{\"owner\":1.200e400,\"slide_type\":\"%s\"},\"extra\":1}}"), roles[i]);
+            "\"metadata\":{" LATEX "," FORMAT("text/html") "," HIDDEN ","
+            "\"slideshow\":{\"owner\":1.200e400,\"slide_type\":\"%s\"},\"extra\":1}}"), roles[i]);
         g_autoptr(IocNotebook) book = parse(before);
         IocCell *original = ioc_notebook_cell(book, 0);
         g_autoptr(IocCells) split = ioc_cells_transform(book, 0, 1, "split", 1, NULL);
@@ -783,6 +797,7 @@ static void slide_split(void)
         g_assert_true(ioc_cell_outputs_hidden(a) && ioc_cell_outputs_hidden(b));
         g_autofree char *tail = ioc_notebook_copy_cells(copy, 1, 1, NULL);
         g_assert_nonnull(strstr(tail, LATEX));
+        g_assert_nonnull(strstr(tail, FORMAT("text/html")));
         g_assert_null(strstr(tail, "owner"));
         g_assert_null(strstr(tail, "extra"));
         g_autoptr(IocCells) merge = ioc_cells_transform(copy, 0, 2, "merge", 0, NULL);
@@ -819,6 +834,11 @@ static void slide_merge(void)
         { "\"jupyter\":{\"source_hidden\":false}", "\"jupyter\":{\"source_hidden\":false}", NULL },
         { LATEX, "", "raw" }, { "", LATEX, "raw" },
         { LATEX, "\"raw_mimetype\":\"text/html\"", "raw" },
+        { FORMAT(""), "", "raw" }, { "", FORMAT(""), "raw" },
+        { FORMAT("text/latex"), LATEX, "raw" },
+        { FORMAT("text/plain"), FORMAT("text/plain") ",\"raw_mimetype\":\"\"", "raw" },
+        { LATEX "," FORMAT(""), LATEX "," FORMAT("text/plain"), "raw" },
+        { FORMAT("text/html"), FORMAT("text/html") ",\"extra\":1", "metadata" },
         { "", "\"slideshow\":{\"slide_type\":\"\",\"owner\":42}", "metadata" },
         { "", "\"jupyter\":{\"other\":null}", "metadata" },
         { "", ROLE("-") ",\"tags\":[]", "metadata" },

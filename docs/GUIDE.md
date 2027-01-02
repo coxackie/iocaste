@@ -99,6 +99,11 @@ Open [How tall is the wreck?](slides.ipynb) and press **F5**. Advance through fi
 | Scroll within a tall slide | Down / Up or the wheel |
 | First / last step | Home / End |
 | Blank to black / white | B / W; press again or click to resume |
+| Focus slide content / switch between slide and toolbar | Tab / F6 |
+| Return from a control to navigation / end the show from navigation | Escape |
+| Show presentation shortcuts | Ctrl+? |
+
+You can also start from **Ctrl+Shift+P**: search for `presentation` or `slideshow`. During the show, focused controls keep their own arrow and Space keys. Press **Escape** to return to slide navigation.
 
 Slides reserve space for later reveals. A new step scrolls into view if needed; going back restores your earlier position. The arrows at the bottom work even when another control has keyboard focus. **Auto** uses one zoom for the whole presentation based on window width. Use **Ctrl++** and **Ctrl+−** to adjust it (50–400%) or **Ctrl+0** to return to Auto. Notebook zoom is independent.
 
@@ -138,7 +143,7 @@ Right-click either margin beside a single editable cell and choose **Slide Role*
 
 A leading fragment is visible immediately. To start blank, mark an empty cell **Slide** before it. Explicit empty steps are kept, but a presentation must have something to show. Save roles in the notebook with **Ctrl+S**. They use Jupyter’s `metadata.slideshow.slide_type`. **Undo Cell Operation** reverses role changes. Splitting keeps the boundary on the first half and exclusions on both. Copying a whole cell copies its role. Merging cannot discard another boundary or combine different exclusions or visibility flags.
 
-**Review before projecting.** Presenting takes a read-only snapshot of unsaved edits and committed results. It never starts a kernel, reconnects widgets or follows later updates. Images, math and small Data Resource or CSV tables can appear directly; other results use saved alternatives or a notice. Untyped and `text/plain` raw cells appear literally; target-specific raw content is omitted. Use embedded images rather than HTML references to external files.
+**Review before projecting.** Presenting takes a read-only snapshot of unsaved edits and committed results. It never starts a kernel, reconnects widgets or follows later updates. Images, math and small Data Resource or CSV tables can appear directly; other results use saved alternatives or a notice. Untyped and `text/plain` raw cells appear literally. A different target in either `metadata.format` or `metadata.raw_mimetype` keeps the raw content out of slides and slide PDFs. Use embedded images rather than HTML references to external files.
 
 Saved hidden sources and outputs stay hidden in either mode; temporary editor folds don’t count. Malformed markers or ambiguous visibility stop playback and identify the cell. **These are not privacy controls.** Notes and excluded material remain in the file and can appear in other viewers or ordinary report exports.
 

@@ -694,7 +694,7 @@ static void slide_visibility(void)
     g_autoptr(GString) tall = g_string_new(NULL);
     for (guint i = 0; i < 100; i++)
         g_string_append(tall, "line\\n\\n");
-    const guint levels[6] = { 0 };
+    const guint levels[7] = { 0 };
     IocSlidePdf slides = { .levels = levels, .count = G_N_ELEMENTS(levels), .depth = 2 };
     const IocReportOptions options = { .format = IOC_REPORT_PDF, .slides = &slides };
     /* Unhide one oversized half at a time, keeping its public counterpart. */
@@ -704,9 +704,10 @@ static void slide_visibility(void)
             "{\"cell_type\":\"code\",\"metadata\":{\"slideshow\":{\"slide_type\":\"subslide\"},\"jupyter\":{\"source_hidden\":%s}},"
             "\"source\":\"%s\",\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"Result\"}]},"
             "{\"cell_type\":\"code\",\"metadata\":{\"slideshow\":{\"slide_type\":\"fragment\"},\"jupyter\":{\"outputs_hidden\":%s}},"
-            "\"source\":\"Code\",\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"%s\"}]}"),
+            "\"source\":\"Code\",\"outputs\":[{\"output_type\":\"stream\",\"name\":\"stdout\",\"text\":\"%s\"}]},"
+            "{\"cell_type\":\"raw\",\"metadata\":{\"format\":\"text/latex\"},\"source\":\"%s\"}"),
             tall->str, tall->str, tall->str, exposed == 1 ? "false" : "true", tall->str,
-            exposed == 2 ? "false" : "true", tall->str);
+            exposed == 2 ? "false" : "true", tall->str, tall->str);
         g_autoptr(IocNotebook) book = parse(json);
         if (!exposed) {
             check_slides(book, &slides, 3, "Intro|Result|ResultCode|");

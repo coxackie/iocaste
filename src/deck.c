@@ -11,6 +11,14 @@ void ioc_deck_free(IocDeck *deck)
     g_free(deck);
 }
 
+static gsize leading_space(const char *text, gsize len)
+{
+    const char *p = text;
+    while (p < text + len && g_unichar_isspace(g_utf8_get_char(p)))
+        p = g_utf8_next_char(p);
+    return p - text;
+}
+
 static gboolean has_source(const IocCell *cell, gboolean code)
 {
     const char *kind = ioc_cell_kind(cell);
@@ -18,11 +26,45 @@ static gboolean has_source(const IocCell *cell, gboolean code)
         (g_str_equal(kind, "raw") && !ioc_cell_raw_plain(cell)))
         return FALSE;
     const GString *text = ioc_cell_source(cell);
-    if (!text)
+    return text && leading_space(text->str, text->len) < text->len;
+}
+
+static gboolean blank_part(yyjson_val *part, gsize *budget)
+{
+    gsize len = yyjson_get_len(part);
+    if (!yyjson_is_str(part) || len >= *budget)
         return FALSE;
-    for (const char *p = text->str; p < text->str + text->len; p = g_utf8_next_char(p))
-        if (!g_unichar_isspace(g_utf8_get_char(p)))
+    gsize spaces = leading_space(yyjson_get_str(part), len);
+    *budget -= spaces + 1;
+    return spaces == len;
+}
+
+static gboolean has_outputs(const IocCell *cell, gsize *budget)
+{
+    yyjson_val *outputs = ioc_cell_outputs(cell);
+    if (!outputs || ioc_cell_outputs_hidden(cell))
+        return FALSE;
+    size_t i, n;
+    yyjson_val *output;
+    yyjson_arr_foreach(outputs, i, n, output) {
+        /* Only a complete stream envelope can be proved blank. */
+        if (*budget < 4 || yyjson_obj_size(output) != 3 ||
+            !yyjson_equals_str(yyjson_obj_get(output, "output_type"), "stream") ||
+            !yyjson_is_str(yyjson_obj_get(output, "name")))
             return TRUE;
+        *budget -= 4;  /* Record and three fields, even for an empty array. */
+        yyjson_val *text = yyjson_obj_get(output, "text");
+        if (yyjson_is_arr(text)) {
+            size_t j, m;
+            yyjson_val *part;
+            yyjson_arr_foreach(text, j, m, part) {
+                if (!blank_part(part, budget))
+                    return TRUE;
+            }
+        } else if (!blank_part(text, budget)) {
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 
@@ -70,14 +112,16 @@ IocDeck *ioc_deck_new(const IocNotebook *book, const guint *levels, guint depth,
     deck->steps = g_new(IocDeckStep, count);
     deck->slides = g_new(IocDeckSlide, count);
     deck->cell_step = g_new(guint, count);
+    /* Regrouping is synchronous. Bound inspected stream bytes, records and
+     * parts across the deck, keeping results when the budget runs out. */
+    gsize stream_budget = 1u << 20;
     for (guint i = 0; i < count; i++) {
         deck->cell_step[i] = deck->n_steps ? deck->n_steps - 1 : 0;
         if (!roles[i])
             continue;
         const IocCell *cell = ioc_notebook_cell(book, i);
         gboolean source = has_source(cell, deck->code);
-        gboolean outputs = g_str_equal(ioc_cell_kind(cell), "code") &&
-                           !ioc_cell_outputs_hidden(cell) && ioc_cell_output_count(cell);
+        gboolean outputs = has_outputs(cell, &stream_budget);
         gboolean boundary = deck->markers && !g_str_equal(roles[i], "-");
         if (!boundary && !source && !outputs)
             continue;

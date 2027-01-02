@@ -4,6 +4,8 @@
 
 - Open [Cell Actions](docs/GUIDE.md#editing-cells) by right-clicking either margin beside a cell, its number or unselected Markdown preview text. Source editors and selected text keep their native menus without an extra submenu.
 - [Present a notebook](docs/GUIDE.md#presenting-a-notebook) offline with **F5** or start at the active cell with **Shift+F5**. Follow Jupyter slides, subslides and incremental reveals, or use Markdown headings. Slides wait for images and equations, keep a consistent zoom and restore your place when stepping back.
+- Search for `presentation` or `slideshow` to start presenting. During a show, **Ctrl+?** lists the shortcuts and **F6** switches between the slide and toolbar. Controls wrap on narrow displays.
+- Show a caption instead of a blank space while a saved PNG waits for image memory. Restore the picture in place when memory becomes available.
 - [Export widescreen slide PDFs](docs/GUIDE.md#exporting-slides-as-pdf) with one page per reveal or one completed slide per handout page. Omit notes and hidden content, and identify slides that need splitting.
 - Rotate and zoom supported saved 3D plots in slides without changing the notebook view. **Page Up / Down** still navigate, and **Escape** returns focus to the slide.
 - Render 3D plots and SVG images at higher resolution when zooming in on notebooks and slides.

@@ -62,8 +62,21 @@ static GtkWindow *open_window(GtkBox **column, GtkAdjustment **adj)
 static GdkPaintable *paintable(GtkWidget *slot)
 {
     GtkWidget *picture = adw_clamp_get_child(ADW_CLAMP(slot));
+    if (GTK_IS_OVERLAY(picture))
+        picture = gtk_overlay_get_child(GTK_OVERLAY(picture));
     g_assert_true(GTK_IS_PICTURE(picture));
     return gtk_picture_get_paintable(GTK_PICTURE(picture));
+}
+
+static const char *caption(GtkWidget *slot)
+{
+    GtkWidget *overlay = adw_clamp_get_child(ADW_CLAMP(slot));
+    g_assert_true(GTK_IS_OVERLAY(overlay));
+    GtkWidget *label = gtk_widget_get_last_child(overlay);
+    g_assert_true(GTK_IS_LABEL(label));
+    g_assert_true(gtk_widget_get_mapped(label));
+    g_assert_true(gtk_overlay_get_clip_overlay(GTK_OVERLAY(overlay), label));
+    return gtk_label_get_text(GTK_LABEL(label));
 }
 
 static GBytes *pixels(GtkWidget *slot)
@@ -144,6 +157,9 @@ static void scroll_restore(void)
             g_object_weak_ref(G_OBJECT(paintable(plots[i])), released, &gone);
     }
     g_autoptr(GBytes) before = pixels(top);
+    g_autofree char *long_alt = g_strnfill(1024, 'x');
+    gtk_picture_set_alternative_text(GTK_PICTURE(adw_clamp_get_child(ADW_CLAMP(top))), long_alt);
+    gtk_picture_set_alternative_text(GTK_PICTURE(adw_clamp_get_child(ADW_CLAMP(folded))), " \t\n ");
     g_object_weak_ref(G_OBJECT(paintable(top)), released, &gone);
     double upper = gtk_adjustment_get_upper(adj), page = gtk_adjustment_get_page_size(adj);
     int height = gtk_widget_get_height(top);
@@ -163,6 +179,9 @@ static void scroll_restore(void)
     g_assert_cmpint(gdk_paintable_get_intrinsic_width(paintable(top)), ==, 1024);
     g_assert_cmpint(gdk_paintable_get_intrinsic_height(paintable(top)), ==, 768);
     g_assert_false(GDK_IS_TEXTURE(paintable(folded)));
+    g_assert_true(g_str_has_prefix(caption(top), "xxx"));
+    g_assert_cmpuint(strlen(caption(top)), <=, 256);
+    g_assert_cmpstr(caption(folded), ==, "[Image unavailable]");
     g_assert_true(GDK_IS_TEXTURE(paintable(live)));
     g_assert_true(GDK_IS_TEXTURE(paintable(plot)));
     g_assert_true(GDK_IS_TEXTURE(paintable(bottom)));
@@ -181,6 +200,7 @@ static void scroll_restore(void)
     gtk_widget_set_visible(row, FALSE);
     gtk_adjustment_set_value(adj, height + page / 2);
     WAIT_UNTIL(GDK_IS_TEXTURE(paintable(top)));
+    g_assert_true(GTK_IS_PICTURE(adw_clamp_get_child(ADW_CLAMP(top))));
     g_assert_cmpfloat(gtk_adjustment_get_value(adj), >, height);
     g_autoptr(GBytes) after = pixels(top);
     g_assert_true(g_bytes_equal(before, after));
@@ -264,6 +284,7 @@ static void initial_pressure(void)
         }
         g_assert_cmpuint(resident, <=, 85);
         g_assert_nonnull(missing);
+        g_assert_cmpstr(caption(missing), ==, "plot");
         if (!pass) {
             g_autoptr(GBytes) before = pixels(top);
             gtk_adjustment_set_value(adj, upper);
@@ -280,6 +301,7 @@ static void initial_pressure(void)
             GdkPaintable *original = paintable(top);
             gtk_box_reorder_child_after(column, missing, NULL);
             WAIT_UNTIL(visible_texture(missing));
+            g_assert_true(GTK_IS_PICTURE(adw_clamp_get_child(ADW_CLAMP(missing))));
             g_assert_cmpfloat(gtk_adjustment_get_value(adj), ==, 0);
             g_assert_true(paintable(top) == original);
         }
@@ -298,6 +320,10 @@ int main(void)
     /* Broadway can warn about duplicate frame timings during long idle
      * periods. Keep the runner's fatal-criticals policy, not g_test_init's
      * fatal warnings. */
+    /* Broadway's renderer can retain the previous window's textures when
+     * the viewport also contains text, even a single plain label. */
+    if (!g_strcmp0(g_getenv("GDK_BACKEND"), "broadway"))
+        g_setenv("GSK_RENDERER", "cairo", TRUE);
     adw_init();
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     low_pressure();

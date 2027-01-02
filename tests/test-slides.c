@@ -303,10 +303,14 @@ static void headings(void)
     g_assert_true(press(screen, GDK_KEY_w, 0));
     g_assert_true(gtk_widget_get_mapped(label));
     g_assert_false(press(screen, GDK_KEY_Return, GDK_CONTROL_MASK));
-    gtk_window_set_focus(GTK_WINDOW(screen), choice);
+    g_assert_true(press(screen, GDK_KEY_F6, 0));
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(screen));
+    g_assert_true(focus == choice || gtk_widget_is_ancestor(focus, choice));
     g_assert_false(press(screen, GDK_KEY_space, 0));
     g_assert_false(press(screen, GDK_KEY_Down, 0));
-    gtk_window_close(GTK_WINDOW(screen));
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
+    g_assert_true(gtk_widget_is_focus(locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL)));
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
     WAIT(!presentation(w));
     screen = launch(w, "win.present");
     WAIT(has(screen, "Slide 1 of 4"));
@@ -317,6 +321,70 @@ static void headings(void)
     g_assert_cmpint(w->phase, ==, IOC_OFF);
     gtk_window_destroy(GTK_WINDOW(w));
     WAIT(!presentation(w));
+}
+
+static void keyboard(void)
+{
+    g_autoptr(GString) list = g_string_new(MD(ROLE("slide"), "Start") "," MD(ROLE("fragment"), "Answer"));
+    for (guint i = 2; i < 10; i++)
+        g_string_append(list, "," MD(ROLE("fragment"), ""));
+    IocWindow *w = cells(list->str);
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Step 1 of 10"));
+    GtkWidget *scroll = locate(screen, GTK_TYPE_SCROLLED_WINDOW, NULL);
+    GtkWidget *code = GTK_WIDGET(code_toggle(screen));
+    GtkWidget *bar = gtk_widget_get_ancestor(code, ADW_TYPE_WRAP_BOX);
+    g_assert_nonnull(bar);
+    g_assert_cmpint(gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(bar)), ==, GTK_ACCESSIBLE_ROLE_TOOLBAR);
+    int minimum, natural, narrow, wide;
+    gtk_widget_measure(bar, GTK_ORIENTATION_HORIZONTAL, -1, &minimum, &natural, NULL, NULL);
+    gtk_widget_measure(bar, GTK_ORIENTATION_VERTICAL, minimum, &narrow, NULL, NULL, NULL);
+    gtk_widget_measure(bar, GTK_ORIENTATION_VERTICAL, natural, &wide, NULL, NULL, NULL);
+    g_assert_cmpint(narrow, >, wide);
+    GtkWidget *hint = locate(bar, GTK_TYPE_LABEL, "3D plot · Esc");
+    gtk_widget_set_visible(hint, TRUE);
+    int focused;
+    gtk_widget_measure(bar, GTK_ORIENTATION_VERTICAL, natural, &focused, NULL, NULL, NULL);
+    g_assert_cmpint(focused, ==, wide);
+    gtk_widget_set_visible(hint, FALSE);
+    g_assert_true(press(screen, GDK_KEY_F6, 0));
+    g_assert_true(gtk_widget_is_focus(code));
+    g_assert_false(press(screen, GDK_KEY_space, 0));
+    g_assert_false(press(screen, GDK_KEY_Right, 0));
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
+    g_assert_true(gtk_widget_is_focus(scroll));
+    g_assert_true(press(screen, GDK_KEY_F6, 0));
+    g_assert_true(press(screen, GDK_KEY_F6, 0));
+    g_assert_true(gtk_widget_is_focus(scroll));
+    g_assert_true(press(screen, GDK_KEY_question, GDK_CONTROL_MASK | GDK_SHIFT_MASK));
+    AdwDialog *dialog = adw_window_get_visible_dialog(ADW_WINDOW(screen));
+    g_assert_true(ADW_IS_SHORTCUTS_DIALOG(dialog));
+    WAIT(has(GTK_WIDGET(dialog), "Next Step"));
+    g_assert_false(has(GTK_WIDGET(dialog), "Run Selected Cells"));
+    g_assert_false(press(screen, GDK_KEY_F6, 0));
+    g_assert_false(press(screen, GDK_KEY_Escape, 0));
+    g_assert_false(press(screen, GDK_KEY_Right, 0));
+    adw_dialog_close(dialog);
+    WAIT(!adw_window_get_visible_dialog(ADW_WINDOW(screen)) && gtk_widget_is_focus(scroll));
+    g_assert_false(gtk_widget_get_mapped(row(screen, "Answer")));
+    g_assert_true(press(screen, GDK_KEY_b, 0));
+    g_assert_false(press(screen, GDK_KEY_question, GDK_CONTROL_MASK));
+    g_assert_null(adw_window_get_visible_dialog(ADW_WINDOW(screen)));
+    g_assert_false(gtk_widget_get_mapped(scroll));
+    g_assert_true(press(screen, GDK_KEY_b, 0));
+    g_assert_true(press(screen, GDK_KEY_Down, 0));
+    g_assert_true(press(screen, GDK_KEY_Right, 0));
+    g_assert_true(gtk_widget_get_mapped(row(screen, "Answer")));
+    g_assert_true(press(screen, GDK_KEY_End, 0));
+    g_assert_true(has(screen, "Step 10 of 10"));
+    int last;
+    gtk_widget_measure(bar, GTK_ORIENTATION_VERTICAL, natural, &last, NULL, NULL, NULL);
+    g_assert_cmpint(last, ==, wide);
+    g_assert_true(press(screen, GDK_KEY_Escape, 0));
+    WAIT(!presentation(w));
+    g_assert_cmpint(w->phase, ==, IOC_OFF);
+    g_assert_false(ioc_window_needs_save(w));
+    gtk_window_destroy(GTK_WINDOW(w));
 }
 
 static void rejected(void)
@@ -605,6 +673,19 @@ static void plot(void)
     gtk_window_destroy(GTK_WINDOW(w));
 }
 
+static void alternatives(void)
+{
+    IocWindow *w = cells(CODE("", "", "{\"output_type\":\"display_data\",\"metadata\":{},\"data\":{"
+        "\"image/png\":\"invalid\",\"application/vnd.dataresource+json\":{\"schema\":{\"fields\":["
+        "{\"name\":\"Distance\",\"type\":\"number\"}]},\"data\":[{\"Distance\":42}]}}}"));
+    GtkWidget *screen = launch(w, "win.present");
+    WAIT(has(screen, "Slide 1 of 1"));
+    g_assert_true(has(column(screen), "Distance"));
+    g_assert_true(has(column(screen), "42"));
+    g_assert_false(has(column(screen), "No static preview"));
+    gtk_window_destroy(GTK_WINDOW(w));
+}
+
 static void staging(void)
 {
     IocWindow *w = cells(MD("", "# First") "," MD("", "# Middle") ","
@@ -867,6 +948,7 @@ static void visibility(void)
         MD(ROLE("fragment"), "Opening") "," RAW("", "<b>literal</b>") ","
         RAW("\"raw_mimetype\":\"text/plain\"", "Plain text") "," RAW("\"raw_mimetype\":\"text/html\"", "Private HTML") ","
         RAW("\"raw_mimetype\":\"text/latex\"", "Private TeX") "," RAW("\"jupyter\":{\"source_hidden\":true}", "Private raw") ","
+        RAW("\"format\":\"text/latex\"", "Private target") ","
         MD("\"jupyter\":{\"source_hidden\":true}", "Private Markdown") "," CODE("", "No outputs", "") ","
         CODE("\"jupyter\":{\"source_hidden\":true}", "Private input", OUT("Visible result")) ","
         CODE("\"jupyter\":{\"outputs_hidden\":true}", "Visible input", OUT("Private result")) ","
@@ -1001,6 +1083,7 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-enable-animations", FALSE, NULL);
     g_test_add_func("/slides/science", science);
     g_test_add_func("/slides/headings", headings);
+    g_test_add_func("/slides/keyboard", keyboard);
     g_test_add_func("/slides/zoom", zoom);
     g_test_add_func("/slides/rejected", rejected);
     g_test_add_func("/slides/frozen", frozen);
@@ -1008,6 +1091,7 @@ int main(int argc, char **argv)
     g_test_add_func("/slides/plot-pdf", plot_pdf);
     g_test_add_func("/slides/long", long_slide);
     g_test_add_func("/slides/staging", staging);
+    g_test_add_func("/slides/alternatives", alternatives);
     g_test_add_func("/slides/svg-zoom", svg_zoom);
     g_test_add_func("/slides/svg-limit", svg_limit);
     g_test_add_func("/slides/demo", demo);

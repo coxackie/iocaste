@@ -764,12 +764,22 @@ static void command_phrases(void)
         { "run selection", "Run Selected Cells", "run-selected" },
         { "run selected", "Run Selected Cells", "run-selected" },
         { "cell actions", "Cell Actions (Context Menu)", "cell-actions" },
+        { "slideshow current cell", "Present from Current Cell", "present-here" },
+        { "presentation headings", "Present by Headings", "present-headings" },
+        { "slide markers", "Toggle Presentation Markers", "slide-markers" },
+        { "export presentation", "Export Slides as PDF…", "export-slides" },
         { "add to selection", "Go to Cell by Number…", "go-cell" },
         { "add range", "Go to Cell by Number…", "go-cell" },
     };
     for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
         gtk_editable_set_text(GTK_EDITABLE(entry), cases[i].query);
         command_row(entry, cases[i].title, cases[i].action);
+    }
+    const char *start[] = { "presentation", "slideshow", "slides" };
+    for (guint i = 0; i < G_N_ELEMENTS(start); i++) {
+        gtk_editable_set_text(GTK_EDITABLE(entry), start[i]);
+        GtkWidget *row = command_row(entry, "Present from Start", "present");
+        g_assert_true(gtk_list_box_row_is_selected(GTK_LIST_BOX_ROW(row)));
     }
     gtk_editable_set_text(GTK_EDITABLE(entry), "remove from selection");
     GtkWidget *go = command_row(entry, "Go to Cell by Number…", "go-cell");

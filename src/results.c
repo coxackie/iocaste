@@ -467,14 +467,20 @@ static GtkWidget *with_table(GtkWidget *text, GtkWidget *link)
     return box;
 }
 
+gboolean ioc_result_is_text(GtkWidget *child)
+{
+    if (GTK_IS_SCROLLED_WINDOW(child))
+        child = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(child));
+    return GTK_IS_LABEL(child) || GTK_IS_TEXT_VIEW(child);
+}
+
 /* A producer may also offer non-math LaTeX. Keep the same table shortcut
  * when decoding falls back to text as when text was chosen up front. */
 static void table_fallback(GtkWidget *slot, GtkWidget *link)
 {
     AdwClamp *clamp = ADW_CLAMP(slot);
     GtkWidget *child = adw_clamp_get_child(clamp);
-    GtkWidget *content = GTK_IS_SCROLLED_WINDOW(child) ? gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(child)) : child;
-    if (GTK_IS_LABEL(content) || GTK_IS_TEXT_VIEW(content)) {
+    if (ioc_result_is_text(child)) {
         g_object_ref(child);
         adw_clamp_set_child(clamp, NULL);
         adw_clamp_set_child(clamp, with_table(child, link));

@@ -19,6 +19,7 @@ gboolean ioc_result_matches(GtkWidget *slot, const IocBlock *block);
 GtkWidget *ioc_result_render(const IocBlock *block, GtkWidget *old);
 /* Shared literal view, including delayed image/math fallback. Inputs borrowed. */
 GtkWidget *ioc_result_text(const char *text, GArray *spans, const char *plain, GtkWidget *old);
+gboolean ioc_result_is_text(GtkWidget *child);
 void ioc_result_loading(GtkWidget *slot);
 void ioc_result_ready(GtkWidget *slot);
 gboolean ioc_result_pending(GtkWidget *slot);

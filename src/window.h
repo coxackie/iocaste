@@ -123,6 +123,7 @@ guint ioc_page_density(GtkWidget *widget);
 void ioc_page_stage(GtkWidget *page, GtkWidget *column);
 void ioc_page_watch(GtkWidget *child, GCallback changed);
 void ioc_slides_present(IocWindow *self, guint start, gboolean headings);
+AdwShortcutsSection *ioc_slides_shortcuts(void);
 void ioc_editor_toggle_source(IocWindow *self);
 void ioc_editor_highlight(IocWindow *self, const CylleneKernelInfo *info);
 void ioc_editor_status(GtkWidget *card, const char *status);

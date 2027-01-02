@@ -757,12 +757,16 @@ const char *ioc_cell_slide_type(const IocCell *cell)
     return cell->slide ? cell->slide->type : saved_slide_type(cell);
 }
 
+static gboolean plain_target(yyjson_val *value)
+{
+    return !value || yyjson_equals_str(value, "") || yyjson_equals_str(value, "text/plain");
+}
+
 gboolean ioc_cell_raw_plain(const IocCell *cell)
 {
     yyjson_val *meta = cell_metadata(cell);
-    yyjson_val *mime = yyjson_obj_get(meta, "raw_mimetype");
     return g_str_equal(cell->kind, "raw") && unique_fields(meta) &&
-           (!mime || yyjson_equals_str(mime, "") || yyjson_equals_str(mime, "text/plain"));
+           plain_target(yyjson_obj_get(meta, "format")) && plain_target(yyjson_obj_get(meta, "raw_mimetype"));
 }
 
 guint64 ioc_cell_revision(const IocCell *cell)
@@ -1643,7 +1647,7 @@ static gboolean can_transform(const IocCell *cell, guint index, const char *targ
 /* The second half of a split and every absorbed cell of a merge must
  * continue the first cell with the same exclusion, visibility and raw target. */
 typedef struct {
-    const char *role, *mime;
+    const char *role, *format, *mime;
     yyjson_val *source_hidden, *outputs_hidden;
 } Continuation;
 
@@ -1662,14 +1666,17 @@ static gboolean check_continuation(const IocCell *cell, guint index, gboolean la
     yyjson_val *jupyter = yyjson_obj_get(meta, "jupyter");
     yyjson_val *source = yyjson_obj_get(jupyter, "source_hidden");
     yyjson_val *outputs = yyjson_obj_get(jupyter, "outputs_hidden");
-    yyjson_val *mime = g_str_equal(cell->kind, "raw") ? yyjson_obj_get(meta, "raw_mimetype") : NULL;
-    if (mime && !c_string(mime)) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cell %u has an invalid raw MIME type", index + 1);
+    yyjson_val *raw = g_str_equal(cell->kind, "raw") ? meta : NULL;
+    yyjson_val *format_value = yyjson_obj_get(raw, "format");
+    yyjson_val *mime_value = yyjson_obj_get(raw, "raw_mimetype");
+    const char *format = c_string(format_value), *mime = c_string(mime_value);
+    if ((format_value && !format) || (mime_value && !mime)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Cell %u has an invalid raw target", index + 1);
         return FALSE;
     }
     if (!later) {
         gboolean excluded = g_str_equal(role, "notes") || g_str_equal(role, "skip");
-        *tail = (Continuation){ excluded ? role : "-", c_string(mime), source, outputs };
+        *tail = (Continuation){ excluded ? role : "-", format, mime, source, outputs };
         return TRUE;
     }
     if (!g_str_equal(role, tail->role)) {
@@ -1684,14 +1691,14 @@ static gboolean check_continuation(const IocCell *cell, guint index, gboolean la
                     "Cell %u has different saved source or output visibility", index + 1);
         return FALSE;
     }
-    if (g_strcmp0(c_string(mime), tail->mime)) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Cell %u has a different raw MIME type", index + 1);
+    if (g_strcmp0(format, tail->format) || g_strcmp0(mime, tail->mime)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Cell %u has a different raw target", index + 1);
         return FALSE;
     }
     /* Check the original containers, even when a pending edit supplies the
      * effective role. Never discard a sibling or any unrelated metadata. */
     yyjson_val *slides = yyjson_obj_get(meta, "slideshow");
-    gsize fields = (slides != NULL) + (jupyter != NULL) + (mime != NULL);
+    gsize fields = (slides != NULL) + (jupyter != NULL) + (format != NULL) + (mime != NULL);
     gsize flags = (source != NULL) + (outputs != NULL);
     if (yyjson_obj_size(meta) != fields || yyjson_obj_size(jupyter) != flags ||
         yyjson_obj_size(slides) != (yyjson_obj_get(slides, "slide_type") != NULL)) {
@@ -1721,6 +1728,7 @@ static gboolean write_continuation(GString *out, Span raw, yyjson_val *base, gco
     Field fields[] = {
         { g_str_equal(tail->role, "-") ? NULL : "slideshow", write_slideshow, &slide },
         { tail->source_hidden || tail->outputs_hidden ? "jupyter" : NULL, write_visibility, tail },
+        { tail->format ? "format" : NULL, write_name, tail->format },
         { tail->mime ? "raw_mimetype" : NULL, write_name, tail->mime },
     };
     return write_object(out, raw, base, fields, G_N_ELEMENTS(fields));
